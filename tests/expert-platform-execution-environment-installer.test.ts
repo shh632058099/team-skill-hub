@@ -135,13 +135,41 @@ test("installer mutates the live container, snapshots it, and advances only afte
     },
   );
 
-  assert.deepEqual(calls[0], ["exec", "--user", "0", "expert-123", "apt-get", "update", "-qq"]);
+  assert.deepEqual(calls[0], [
+    "exec",
+    "--user",
+    "0",
+    "expert-123",
+    "timeout",
+    "--signal=TERM",
+    "--kill-after=5s",
+    "60s",
+    "apt-get",
+    "-o",
+    "Acquire::Retries=2",
+    "-o",
+    "Acquire::http::Timeout=20",
+    "-o",
+    "Acquire::https::Timeout=20",
+    "update",
+    "-qq",
+  ]);
   assert.deepEqual(calls[1], [
     "exec",
     "--user",
     "0",
     "expert-123",
+    "timeout",
+    "--signal=TERM",
+    "--kill-after=5s",
+    "300s",
     "apt-get",
+    "-o",
+    "Acquire::Retries=2",
+    "-o",
+    "Acquire::http::Timeout=20",
+    "-o",
+    "Acquire::https::Timeout=20",
     "install",
     "-y",
     "--no-install-recommends",
@@ -192,6 +220,65 @@ test("installer mutates the live container, snapshots it, and advances only afte
   assert.equal(snapshots.length, 1);
   assert.equal(snapshots[0].expectedRevision, 1);
   assert.deepEqual(snapshots[0].packages, ["libssl-dev", "pkg-config"]);
+});
+
+test("installer retries a bounded apt update for both live task and clean builder", async () => {
+  const updateAttempts = new Map<string, number>();
+  const updateCalls: string[][] = [];
+  const result = await installPackagesAndSnapshot(
+    {
+      containerName: "expert-retry",
+      workspaceKey: "work-retry-a1",
+      baseImageRef: "team-skill-hub-expert-claude:0.1.1",
+      baseImageDigest: "sha256:" + "1".repeat(64),
+      expectedRevision: 0,
+      packages: ["tree"],
+    },
+    {
+      dockerCommand: async (args) => {
+        if (args[0] === "exec" && args.includes("update")) {
+          updateCalls.push([...args]);
+          const container = args[3]!;
+          const attempt = (updateAttempts.get(container) ?? 0) + 1;
+          updateAttempts.set(container, attempt);
+          if (attempt === 1) return { code: 124, stdout: "", stderr: "timeout" };
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (args[0] === "image" && args[1] === "inspect") {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              User: "expert",
+              Env: ["PATH=/usr/local/bin:/usr/bin"],
+              Entrypoint: ["/usr/local/bin/expert-claude-entrypoint"],
+              WorkingDir: "/workspace",
+            }),
+            stderr: "",
+          };
+        }
+        if (args[0] === "import") {
+          return { code: 0, stdout: "sha256:" + "2".repeat(64), stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      onSnapshot: async () => undefined,
+    },
+  );
+
+  assert.equal(result.revision, 1);
+  assert.equal(updateAttempts.get("expert-retry"), 2);
+  const builderEntry = [...updateAttempts.entries()].find(([container]) =>
+    container.startsWith("skillhub-env-builder-"),
+  );
+  assert.ok(builderEntry);
+  assert.equal(builderEntry[1], 2);
+  assert.equal(updateCalls.length, 4);
+  for (const args of updateCalls) {
+    assert.deepEqual(args.slice(4, 8), ["timeout", "--signal=TERM", "--kill-after=5s", "60s"]);
+    assert.ok(args.includes("Acquire::Retries=2"));
+    assert.ok(args.includes("Acquire::http::Timeout=20"));
+    assert.ok(args.includes("Acquire::https::Timeout=20"));
+  }
 });
 
 test("failed install never snapshots or advances environment", async () => {

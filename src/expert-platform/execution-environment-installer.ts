@@ -13,6 +13,17 @@ const ENVIRONMENT_IMAGE_REF = /^team-skill-hub-env:[A-Za-z0-9_.-]{1,128}$/;
 const DOCKER_NETWORK_NAME = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 const ENVIRONMENT_BUILDER_CAPABILITIES = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "SETFCAP"] as const;
 export const EXECUTION_ENVIRONMENT_INSTALL_TIMEOUT_MS = 15 * 60_000;
+const APT_UPDATE_ATTEMPTS = 2;
+const APT_UPDATE_TIMEOUT_SECONDS = 60;
+const APT_INSTALL_TIMEOUT_SECONDS = 300;
+const APT_NETWORK_OPTIONS = [
+  "-o",
+  "Acquire::Retries=2",
+  "-o",
+  "Acquire::http::Timeout=20",
+  "-o",
+  "Acquire::https::Timeout=20",
+] as const;
 
 export type DockerCommandResult = { code: number; stdout: string; stderr: string };
 
@@ -321,6 +332,46 @@ export async function cleanupExecutionEnvironmentImages(
   }
 }
 
+function aptExecArgs(containerName: string, timeoutSeconds: number, command: readonly string[]): string[] {
+  return [
+    "exec",
+    "--user",
+    "0",
+    containerName,
+    "timeout",
+    "--signal=TERM",
+    "--kill-after=5s",
+    `${timeoutSeconds}s`,
+    "apt-get",
+    ...APT_NETWORK_OPTIONS,
+    ...command,
+  ];
+}
+
+async function runAptUpdate(
+  dockerCommand: (args: string[]) => Promise<DockerCommandResult>,
+  containerName: string,
+  errorCode: string,
+): Promise<void> {
+  for (let attempt = 0; attempt < APT_UPDATE_ATTEMPTS; attempt++) {
+    const result = await dockerCommand(aptExecArgs(containerName, APT_UPDATE_TIMEOUT_SECONDS, ["update", "-qq"]));
+    if (result.code === 0) return;
+  }
+  throw new Error(errorCode);
+}
+
+async function runAptInstall(
+  dockerCommand: (args: string[]) => Promise<DockerCommandResult>,
+  containerName: string,
+  packages: readonly string[],
+  errorCode: string,
+): Promise<void> {
+  const result = await dockerCommand(
+    aptExecArgs(containerName, APT_INSTALL_TIMEOUT_SECONDS, ["install", "-y", "--no-install-recommends", ...packages]),
+  );
+  if (result.code !== 0) throw new Error(errorCode);
+}
+
 export async function installPackagesAndSnapshot(
   input: {
     containerName: string;
@@ -344,21 +395,8 @@ export async function installPackagesAndSnapshot(
   validateInstallInput(input);
   const packages = validateExecutionEnvironmentPackages(input.packages);
 
-  const update = await deps.dockerCommand(["exec", "--user", "0", input.containerName, "apt-get", "update", "-qq"]);
-  if (update.code !== 0) throw new Error("EXECUTION_ENVIRONMENT_APT_UPDATE_FAILED");
-
-  const install = await deps.dockerCommand([
-    "exec",
-    "--user",
-    "0",
-    input.containerName,
-    "apt-get",
-    "install",
-    "-y",
-    "--no-install-recommends",
-    ...packages,
-  ]);
-  if (install.code !== 0) throw new Error("EXECUTION_ENVIRONMENT_INSTALL_FAILED");
+  await runAptUpdate(deps.dockerCommand, input.containerName, "EXECUTION_ENVIRONMENT_APT_UPDATE_FAILED");
+  await runAptInstall(deps.dockerCommand, input.containerName, packages, "EXECUTION_ENVIRONMENT_INSTALL_FAILED");
 
   const revision = input.expectedRevision + 1;
   const imageRef = environmentImageRef(input.workspaceKey, revision);
@@ -422,20 +460,8 @@ export async function installPackagesAndSnapshot(
     if (builderStarted.code !== 0) throw new Error("EXECUTION_ENVIRONMENT_BUILDER_START_FAILED");
     builderRunning = true;
 
-    const builderUpdate = await deps.dockerCommand(["exec", "--user", "0", builderName, "apt-get", "update", "-qq"]);
-    if (builderUpdate.code !== 0) throw new Error("EXECUTION_ENVIRONMENT_BUILDER_APT_UPDATE_FAILED");
-    const builderInstall = await deps.dockerCommand([
-      "exec",
-      "--user",
-      "0",
-      builderName,
-      "apt-get",
-      "install",
-      "-y",
-      "--no-install-recommends",
-      ...packages,
-    ]);
-    if (builderInstall.code !== 0) throw new Error("EXECUTION_ENVIRONMENT_BUILDER_INSTALL_FAILED");
+    await runAptUpdate(deps.dockerCommand, builderName, "EXECUTION_ENVIRONMENT_BUILDER_APT_UPDATE_FAILED");
+    await runAptInstall(deps.dockerCommand, builderName, packages, "EXECUTION_ENVIRONMENT_BUILDER_INSTALL_FAILED");
 
     const pausedResult = await deps.dockerCommand(["pause", builderName]);
     if (pausedResult.code !== 0) throw new Error("EXECUTION_ENVIRONMENT_SNAPSHOT_PAUSE_FAILED");
