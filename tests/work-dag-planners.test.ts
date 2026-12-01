@@ -625,6 +625,76 @@ test("seed planner uses durable snapshot intent even if raw Work description is 
   );
 });
 
+test("json planner exposes exact repository resources and node capabilities to the model", async () => {
+  let observedSystem = "";
+  let observedPayload: Record<string, unknown> | undefined;
+  const planner = new WorkDagJsonPlanner(
+    {
+      async complete(input: { system: string; payload: Record<string, unknown> }) {
+        observedSystem = input.system;
+        observedPayload = input.payload;
+        return JSON.stringify({ nodes: [], edges: [] });
+      },
+    },
+    "model",
+    "1",
+  );
+  const base = context();
+  const resourceCapabilities = {
+    agent: ["*"],
+    verification: ["build", "unit-test", "unit_test"],
+    review: ["review"],
+    approval: ["work_completion", "publish_work_branch"],
+    publication: ["prepare", "push"],
+    change_request: ["create"],
+    wait: ["*"],
+    external_action: [],
+  };
+  await planner.propose(
+    {
+      ...base,
+      work: { ...base.work, repositoryId: "repo-ota" },
+      policyContext: {
+        ...base.policyContext,
+        executorCapabilities: structuredClone(resourceCapabilities),
+        resourcePolicies: {
+          "repo:repo-ota": {
+            repository: {
+              repositoryId: "repo-ota",
+              policyDigest: "repo-policy",
+              verificationCapabilities: ["build", "unit-test", "unit_test"],
+              requiredEvidence: ["build", "unit_test"],
+              publicationPermissions: ["prepare-commit", "push-work-branch", "create-change-request"],
+            },
+            deployment: {
+              deploymentId: "ota-write",
+              configVersion: 1,
+              expertId: "ota",
+              runtimeProfile: "claude-workspace-write",
+              digest: "deployment",
+            },
+            executorCapabilities: structuredClone(resourceCapabilities),
+          },
+        },
+      },
+    } as any,
+    "manual",
+  );
+
+  assert.deepEqual(observedPayload?.planningContract, {
+    currentRepositoryResource: "workspace",
+    repositoryResources: ["repo:repo-ota"],
+    executorCapabilities: resourceCapabilities,
+    resourceExecutorCapabilities: {
+      "repo:repo-ota": resourceCapabilities,
+    },
+  });
+  assert.match(observedSystem, /Never invent repository resource aliases/);
+  assert.match(observedSystem, /Use only capabilities advertised by planningContract/);
+  assert.match(observedSystem, /MR\/PR.*change_request.*create/);
+  assert.match(observedSystem, /apt.*execution detail.*not a DAG node/i);
+});
+
 test("json planner forwards cancellation signal to its model", async () => {
   let observed: AbortSignal | undefined;
   const planner = new WorkDagJsonPlanner(

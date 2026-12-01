@@ -131,7 +131,6 @@ function buildVerificationDockerArgs(
     "--init",
     "--network",
     "none",
-    "--read-only",
     ...(hasRunAsIdentity
       ? ["--user", `${runUid}:${runGid}`]
       : options.primaryGroupId !== undefined

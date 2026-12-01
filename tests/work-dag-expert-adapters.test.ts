@@ -138,6 +138,27 @@ test("agent and verification DAG nodes bridge to durable ExpertTasks with one sh
     assert.match(agentClaim.problem, /Only judge success or blockage for this DAG node/i);
     assert.match(agentClaim.problem, /Downstream build, verification, review, publication, and change-request steps/i);
     assert.match(agentClaim.problem, /Node capability:\s*analysis/i);
+    const sharedWorkspace = workStore.getWorkspaceForResource(attempt.workAttemptId, "workspace")!;
+    workStore.assignWorkspaceOwner(
+      sharedWorkspace.workspaceId,
+      "worker",
+      "/srv/work/" + sharedWorkspace.workspaceKey,
+      120,
+      "a".repeat(40),
+    );
+    const inheritedEnvironment = workStore.advanceWorkspaceExecutionEnvironment(
+      sharedWorkspace.workspaceId,
+      "worker",
+      0,
+      {
+        baseImageRef: "team-skill-hub-expert-codex:0.1.1",
+        baseImageDigest: "sha256:" + "1".repeat(64),
+        imageRef: "team-skill-hub-env:dag-r1",
+        imageDigest: "sha256:" + "2".repeat(64),
+        packages: ["libssl-dev"],
+      },
+      120,
+    );
     tasks.complete(
       agentClaim,
       "analysis complete",
@@ -158,12 +179,19 @@ test("agent and verification DAG nodes bridge to durable ExpertTasks with one sh
       ["unit_test"],
     );
     assert.equal(verification.workAttemptId, attempt.workAttemptId);
+    assert.equal((verification as any).environmentRevision, inheritedEnvironment.revision);
+    assert.equal((verification as any).environmentImage, inheritedEnvironment.imageRef);
+    assert.equal((verification as any).environmentImageDigest, inheritedEnvironment.imageDigest);
+    assert.equal((verification as any).environmentIdentity, inheritedEnvironment.identity);
     assert.equal(workStore.getAttemptByTask(verification.taskId)?.workAttemptId, attempt.workAttemptId);
     const verifyClaim = tasks.claim("worker", 140, 1000, "ota", {
       backend: "codex",
       runtimeProfiles: ["codex-readonly"],
     })!;
     assert.equal(verifyClaim.executionKind, "verification");
+    assert.equal((verifyClaim as any).environmentRevision, inheritedEnvironment.revision);
+    assert.equal((verifyClaim as any).environmentImage, inheritedEnvironment.imageRef);
+    assert.equal((verifyClaim as any).environmentIdentity, inheritedEnvironment.identity);
     const cleanWorkspaceRevision = "c".repeat(64);
     tasks.complete(
       verifyClaim,
@@ -937,8 +965,8 @@ test("agent dispatch after an abandoned Attempt creates a policy_replan Attempt 
     experts.putDeployment({
       id: "new-deployment",
       expertId: "new-expert",
-      repositoryIds: ["repo"],
-      repositories: [{ id: "repo", url: "https://example.test/repo.git", branch: "main" }],
+      repositoryIds: ["repo-new"],
+      repositories: [{ id: "repo-new", url: "https://example.test/new.git", branch: "main" }],
       principals: ["alice"],
       runtimeProfile: "codex-readonly",
       active: true,
@@ -972,7 +1000,7 @@ test("agent dispatch after an abandoned Attempt creates a policy_replan Attempt 
       workflowId: "dynamic-policy-replan",
       expertId: "new-expert",
       deploymentId: "new-deployment",
-      repositoryId: "repo",
+      repositoryId: "repo-new",
     });
     workStore.ensureRequirementSnapshot(work.workItemId);
     const input = workStore.getDagPlannerInput(work.workItemId);
@@ -1018,6 +1046,12 @@ test("agent dispatch after an abandoned Attempt creates a policy_replan Attempt 
       },
       10,
     );
+    const oldWorkspace = workStore.ensureWorkspace(work.workItemId, oldAttempt.workAttemptId, {
+      resourceKey: "workspace",
+      repositoryId: "repo-old",
+      repositoryUrl: "https://example.test/old.git",
+      branch: "main",
+    });
     current = workStore.getWorkInternal(work.workItemId);
     workStore.finishWorkAttempt(
       work.workItemId,
@@ -1041,6 +1075,17 @@ test("agent dispatch after an abandoned Attempt creates a policy_replan Attempt 
     assert.equal(attempts[1]?.parentWorkAttemptId, oldAttempt.workAttemptId);
     assert.equal(attempts[1]?.expertId, "new-expert");
     assert.equal(attempts[1]?.deploymentId, "new-deployment");
+    assert.ok(attempts[1]?.workspaceId, "repository-changing policy replan must allocate a direct workspace");
+    const newWorkspace = workStore.getWorkspace(attempts[1]!.workspaceId!);
+    assert.equal(newWorkspace.repositoryId, "repo-new");
+    assert.equal(newWorkspace.repositoryUrl, "https://example.test/new.git");
+    assert.notEqual(newWorkspace.workspaceId, oldWorkspace.workspaceId);
+    assert.match(newWorkspace.workspaceKey, /-a2$/);
+    const execution = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "agent")!;
+    const task = tasks.getByIdempotency("alice", "team", "dag:" + execution.idempotencyKey)!;
+    assert.equal(task.workAttemptId, attempts[1]!.workAttemptId);
+    assert.equal(task.repositoryId, "repo-new");
+    assert.equal(task.workspaceKey, newWorkspace.workspaceKey);
   } finally {
     workStore.close();
     tasks.close();
@@ -1314,9 +1359,9 @@ test("verification failure context reaches the repair continuation Worker prompt
           type: "command",
           evidenceType: "unit_test",
           status: "failed",
-          exitCode: 1,
+          exitCode: 127,
           durationMs: 1,
-          errorCode: "TEST_FAILED",
+          errorCode: "VERIFICATION_EXIT_NONZERO",
           subjectRevision: "a".repeat(40),
           environmentIdentity: "env",
           verifierIdentity: "worker",
@@ -1326,6 +1371,7 @@ test("verification failure context reaches the repair continuation Worker prompt
     assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 24), true);
     const failed = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "verify")!;
     assert.equal(failed.state, "failed");
+    assert.equal(failed.result?.summary, "VERIFICATION_ENVIRONMENT:unit:VERIFICATION_EXIT_127");
 
     let currentWork = workStore.getWorkInternal(work.workItemId);
     const currentSnapshot = workStore.getRequirementSnapshot(work.workItemId, currentWork.currentRequirementRevision);
@@ -1372,7 +1418,7 @@ test("verification failure context reaches the repair continuation Worker prompt
       runtimeProfiles: ["codex-readonly"],
     })!;
     assert.match(repairClaim.problem, /verify/);
-    assert.match(repairClaim.problem, /verification task completed|unit_test|TEST_FAILED/);
+    assert.match(repairClaim.problem, /VERIFICATION_ENVIRONMENT:unit:VERIFICATION_EXIT_127/);
     assert.match(repairClaim.problem, /RequirementSnapshot revision: 2/);
     assert.match(repairClaim.problem, /repair-snapshot-v2/);
     assert.match(

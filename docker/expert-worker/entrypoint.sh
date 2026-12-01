@@ -17,4 +17,4 @@ if [ -f /run/codex-config.toml ]; then
   install -m 600 /run/codex-config.toml "$CODEX_HOME/config.toml"
 fi
 
-exec codex "$@"
+exec setpriv --no-new-privs -- codex "$@"

@@ -57,6 +57,11 @@ message ClaimTaskResponse {
   string workspace_permission_model = 18;
   uint32 workspace_owner_uid = 19;
   uint32 workspace_owner_gid = 20;
+  uint64 environment_revision = 21;
+  string environment_image = 22;
+  string environment_image_digest = 23;
+  string environment_identity = 24;
+  string work_item_id = 25;
 }
 
 message LeaseRequest {
@@ -108,6 +113,7 @@ message WorkspaceCleanupClaimResponse {
   string permission_model = 5;
   uint32 owner_uid = 6;
   uint32 owner_gid = 7;
+  bool remove_workspace = 8;
 }
 
 message WorkspaceCleanupCompleteRequest {

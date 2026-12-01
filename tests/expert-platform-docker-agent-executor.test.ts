@@ -155,6 +155,65 @@ test("Docker Codex executor runs codex JSONL through docker with read-only sourc
   assert.equal(seen?.signal, signal);
 });
 
+test("workspace-backed Agent is instructed to use the controlled package installer", async () => {
+  let args: readonly string[] = [];
+  const executor = createDockerAgentExecutor({
+    backend: "codex",
+    image: "expert-worker",
+    sourcePath: "/work/repo",
+    network: "bridge",
+    envNames: [],
+    timeoutMs: 1000,
+    runProcess: async (options) => {
+      args = options.args;
+      return "ok";
+    },
+  });
+  await executor(
+    {
+      ...claim,
+      workspaceKey: "work-installer-a1",
+      executionKind: "agent",
+    },
+    new AbortController().signal,
+  );
+  const prompt = args.at(-1) ?? "";
+  assert.match(prompt, /skillhub-install-package <package>/);
+  assert.match(prompt, /Do not run sudo or apt(?:-get)? directly/i);
+  assert.ok(prompt.endsWith(claim.problem));
+});
+
+test("Agent uses the inherited immutable execution environment image", async () => {
+  let args: readonly string[] = [];
+  const environmentImage = "team-skill-hub-env:work-r2";
+  const executor = createDockerAgentExecutor({
+    backend: "codex",
+    image: "expert-worker",
+    sourcePath: "/work/repo",
+    network: "bridge",
+    envNames: [],
+    timeoutMs: 1000,
+    runProcess: async (options) => {
+      args = options.args;
+      return "ok";
+    },
+  });
+  const result = await executor(
+    {
+      ...claim,
+      workspaceKey: "work-env-a1",
+      environmentRevision: 2,
+      environmentImage,
+      environmentImageDigest: "sha256:" + "3".repeat(64),
+      environmentIdentity: "workspace:work-env-a1|rev:2|image:sha256:" + "3".repeat(64),
+    },
+    new AbortController().signal,
+  );
+  assert.equal(result, "ok");
+  assert.ok(args.includes(environmentImage));
+  assert.ok(!args.includes("expert-worker"));
+});
+
 test("new workspace on a non-root v2 Worker runs Agent as Worker uid with git metadata read-only", async () => {
   const { execFileSync } = await import("node:child_process");
   const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
@@ -163,7 +222,7 @@ test("new workspace on a non-root v2 Worker runs Agent as Worker uid with git me
   const root = mkdtempSync(path.join(os.tmpdir(), "single-uid-executor-"));
   const repo = path.join(root, "repo");
   const checkouts = path.join(root, "checkouts");
-  let previousGitConfigGlobal: string | undefined;
+  let previousHome: string | undefined;
   try {
     execFileSync("git", ["init", "-b", "main", repo]);
     writeFileSync(path.join(repo, "README.md"), "base\n");
@@ -182,10 +241,9 @@ test("new workspace on a non-root v2 Worker runs Agent as Worker uid with git me
     const commitSha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     if (typeof process.getuid === "function" && process.getuid() === 0) {
       execFileSync("chown", ["-R", "999:988", repo]);
-      const safeConfig = path.join(root, "git-safe-config");
-      writeFileSync(safeConfig, `[safe]\n\tdirectory = ${repo}\n`);
-      previousGitConfigGlobal = process.env.GIT_CONFIG_GLOBAL;
-      process.env.GIT_CONFIG_GLOBAL = safeConfig;
+      previousHome = process.env.HOME;
+      process.env.HOME = root;
+      execFileSync("git", ["config", "--global", "--add", "safe.directory", repo]);
     }
     const modelConfig = {
       providerId: "router",
@@ -255,8 +313,8 @@ test("new workspace on a non-root v2 Worker runs Agent as Worker uid with git me
       ownerGid: 988,
     });
   } finally {
-    if (previousGitConfigGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
-    else process.env.GIT_CONFIG_GLOBAL = previousGitConfigGlobal;
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -469,6 +527,7 @@ test("verification-only execution skips the model and runs pinned verification",
     const commitSha = execFileSync("git", ["-C", origin, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
     let modelCalls = 0;
     let verificationCalls = 0;
+    let verificationImage = "";
     const executor = createDockerAgentExecutor({
       backend: "codex",
       image: "expert-worker",
@@ -481,8 +540,9 @@ test("verification-only execution skips the model and runs pinned verification",
         modelCalls++;
         throw new Error("MODEL_MUST_NOT_RUN");
       },
-      runVerificationPolicy: async (_workspace, policy) => {
+      runVerificationPolicy: async (_workspace, policy, _signal, options) => {
         verificationCalls++;
+        verificationImage = options.image;
         return policy.map((step) => ({
           stepId: step.id,
           type: step.type,
@@ -503,6 +563,10 @@ test("verification-only execution skips the model and runs pinned verification",
         repositoryUrl: origin,
         repositoryBranch: "main",
         workspaceKey: "work-verify-a1",
+        environmentRevision: 2,
+        environmentImage: "team-skill-hub-env:verify-r2",
+        environmentImageDigest: "sha256:" + "5".repeat(64),
+        environmentIdentity: "workspace:work-verify-a1|rev:2|image:sha256:" + "5".repeat(64),
         validationSnapshot: [
           { id: "ctest", type: "command", argv: ["ctest"], timeoutMs: 2_000, evidenceType: "ctest" },
         ],
@@ -511,12 +575,18 @@ test("verification-only execution skips the model and runs pinned verification",
     );
     assert.equal(modelCalls, 0);
     assert.equal(verificationCalls, 1);
+    assert.equal(verificationImage, "team-skill-hub-env:verify-r2");
     assert.equal(typeof result, "object");
     assert.equal((result as { result: string }).result, "Verification completed");
     assert.equal((result as { source: { commitSha: string } }).source.commitSha, commitSha);
     assert.equal(
       (result as { verificationResults: Array<{ subjectRevision: string }> }).verificationResults[0]!.subjectRevision,
       commitSha,
+    );
+    assert.equal(
+      (result as { verificationResults: Array<{ environmentIdentity: string }> }).verificationResults[0]!
+        .environmentIdentity,
+      "workspace:work-verify-a1|rev:2|image:sha256:" + "5".repeat(64),
     );
   } finally {
     rmSync(root, { recursive: true, force: true });

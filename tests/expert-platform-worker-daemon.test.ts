@@ -42,6 +42,51 @@ test("daemon composes client, Docker executor and one worker iteration", async (
   assert.deepEqual(calls, ["claim", "close"]);
 });
 
+test("daemon runs orphan execution-environment GC on startup and rate-limits subsequent polls", async () => {
+  const calls: string[] = [];
+  const runtime = createExpertWorkerRuntime(
+    {
+      hubAddress: "hub:7443",
+      workerId: "ota-worker-01",
+      workerCredential: "ewc_test",
+      capability: "ota",
+      sourcePath: "/srv/ota",
+      repositoryRoot: "/srv/expert-repositories",
+      sharedTempRoot: "/srv/expert-repositories/.runtime-tmp",
+      gitCredentialConfigs: {},
+      dockerImage: "expert-worker",
+      dockerNetwork: "expert-egress",
+      dockerSeccompProfile: "default",
+      modelEnvNames: [],
+      modelCredentialEnvNames: {},
+      heartbeatMs: 1000,
+      pollMs: 50,
+      taskTimeoutMs: 60_000,
+    },
+    {
+      createClient: () => ({
+        claimTask: async () => {
+          calls.push("claim");
+          return null;
+        },
+        renewLease: async () => undefined,
+        completeTask: async () => undefined,
+        failTask: async () => undefined,
+        close: () => undefined,
+      }),
+      createExecutor: () => async () => "unused",
+      cleanupOrphanedExecutionEnvironment: async (input) => {
+        calls.push("gc:" + input.ownerWorkerId + ":" + input.repositoryRoot);
+        return [];
+      },
+    },
+  );
+  assert.equal(await runtime.runOnce(), false);
+  assert.equal(await runtime.runOnce(), false);
+  assert.deepEqual(calls, ["gc:ota-worker-01:/srv/expert-repositories", "claim", "claim"]);
+  runtime.close();
+});
+
 test("daemon forwards executor verification results when completing a task", async () => {
   const verification = [
     {
@@ -223,6 +268,7 @@ test("daemon processes owner workspace cleanup before claiming another task", as
             ownerUid: null,
             ownerGid: null,
             fencing: 1,
+            removeWorkspace: true,
           };
         },
         completeWorkspaceCleanup: async (_claim, success) => {
@@ -238,12 +284,79 @@ test("daemon processes owner workspace cleanup before claiming another task", as
         close: () => calls.push("close"),
       }),
       createExecutor: () => async () => "unused",
+      cleanupExecutionEnvironment: async (key) => {
+        calls.push("environment-cleanup:" + key);
+      },
     },
   );
 
   assert.equal(await runtime.runOnce(), true);
   await assert.rejects(stat(path.join(root, workspaceKey)));
-  assert.deepEqual(calls, ["cleanup-claim", "cleanup-complete:true"]);
+
+  assert.deepEqual(calls, ["cleanup-claim", "environment-cleanup:" + workspaceKey, "cleanup-complete:true"]);
+  runtime.close();
+});
+
+test("daemon environment-only cleanup preserves a retained workspace directory", async () => {
+  const { mkdtemp, mkdir, stat } = await import("node:fs/promises");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const root = await mkdtemp(path.join(os.tmpdir(), "worker-env-cleanup-"));
+  const workspaceKey = "work-retained-a1";
+  const target = path.join(root, workspaceKey);
+  await mkdir(target);
+  const calls: string[] = [];
+  const runtime = createExpertWorkerRuntime(
+    {
+      hubAddress: "hub:7443",
+      workerId: "ota-worker-01",
+      workerCredential: "ewc_test",
+      capability: "ota",
+      sourcePath: "/srv/ota",
+      repositoryRoot: root,
+      sharedTempRoot: path.join(root, ".runtime-tmp"),
+      gitCredentialConfigs: {},
+      dockerImage: "expert-worker",
+      dockerNetwork: "expert-egress",
+      dockerSeccompProfile: "default",
+      modelEnvNames: [],
+      modelCredentialEnvNames: {},
+      heartbeatMs: 1000,
+      pollMs: 50,
+      taskTimeoutMs: 60_000,
+    },
+    {
+      createClient: () => ({
+        claimWorkspaceCleanup: async () => ({
+          workspaceId: "workspace-retained",
+          workspaceKey,
+          ownerWorkerId: "ota-worker-01",
+          permissionModel: "single-uid-v2" as const,
+          ownerUid: 12345,
+          ownerGid: 12345,
+          fencing: 1,
+          removeWorkspace: false,
+        }),
+        completeWorkspaceCleanup: async (_claim, success) => {
+          calls.push("complete:" + String(success));
+        },
+        claimTask: async () => null,
+        renewLease: async () => undefined,
+        completeTask: async () => undefined,
+        failTask: async () => undefined,
+        close: () => undefined,
+      }),
+      createExecutor: () => async () => "unused",
+      workerIdentity: { uid: 999, gid: 988 },
+      cleanupExecutionEnvironment: async (key) => {
+        calls.push("environment:" + key);
+      },
+    },
+  );
+
+  assert.equal(await runtime.runOnce(), true);
+  assert.ok(await stat(target));
+  assert.deepEqual(calls, ["environment:" + workspaceKey, "complete:true"]);
   runtime.close();
 });
 
@@ -286,6 +399,7 @@ test("daemon rejects v2 cleanup on Worker uid drift before deleting workspace", 
           ownerUid: 999,
           ownerGid: 988,
           fencing: 1,
+          removeWorkspace: true,
         }),
         completeWorkspaceCleanup: async (_claim, success, errorCode) => {
           completed = { success, errorCode };
@@ -373,6 +487,57 @@ test("daemon forwards runtime configuration to Docker executor factory", () => {
     workerIdentity: { uid: 999, gid: 988 },
     verificationTmpfsMb: 2048,
   });
+  runtime.close();
+});
+
+test("daemon treats environment install request as authoritative and retries transient reporting", async () => {
+  let onStage: ((claim: any, stage: string, details?: string) => Promise<void>) | undefined;
+  let attempts = 0;
+  const runtime = createExpertWorkerRuntime(
+    {
+      hubAddress: "hub:7443",
+      workerId: "ota-worker-01",
+      workerCredential: "ewc_test",
+      capability: "ota",
+      sourcePath: "/srv/ota",
+      repositoryRoot: "/srv/expert-repositories",
+      sharedTempRoot: "/srv/expert-repositories/.runtime-tmp",
+      gitCredentialConfigs: {},
+      dockerImage: "expert-worker",
+      dockerNetwork: "expert-egress",
+      dockerSeccompProfile: "default",
+      modelEnvNames: [],
+      modelCredentialEnvNames: {},
+      heartbeatMs: 1000,
+      pollMs: 50,
+      taskTimeoutMs: 60_000,
+    },
+    {
+      createClient: () => ({
+        claimTask: async () => null,
+        renewLease: async () => undefined,
+        completeTask: async () => undefined,
+        failTask: async () => undefined,
+        reportTaskStage: async () => {
+          attempts++;
+          if (attempts === 1) throw new Error("TRANSIENT_REPORT_FAILURE");
+          return undefined;
+        },
+        close: () => undefined,
+      }),
+      createExecutor: (options) => {
+        onStage = options.onStage;
+        return async () => "unused";
+      },
+    },
+  );
+  assert.ok(onStage);
+  await onStage!(
+    { workerId: "ota-worker-01", taskId: "task-1", runId: "run-1", fencing: 1, problem: "x" } as any,
+    "environment.install.requested",
+    "{}",
+  );
+  assert.equal(attempts, 2);
   runtime.close();
 });
 

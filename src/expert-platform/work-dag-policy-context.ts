@@ -259,6 +259,14 @@ function preferredBackend(work: WorkItemRecord): "claude" | "codex" | undefined 
   return undefined;
 }
 
+function requiredWorkspaceAccess(workflow: WorkflowDefinition): "read-only" | "read-write" | undefined {
+  if (workflow.change?.mode === "code_change" || workflow.change?.mode === "conditional_code_change") {
+    return "read-write";
+  }
+  if (workflow.change?.mode === "readonly") return "read-only";
+  return undefined;
+}
+
 function boundedCode(error: unknown): string {
   if (!(error instanceof Error)) return "POLICY_CONTEXT_UNAVAILABLE";
   const code = error.message.trim().split(/[:\s]/, 1)[0] ?? "";
@@ -430,6 +438,9 @@ export class WorkDagPolicyContextResolver {
         ...(work.repositoryId ? { repositoryId: work.repositoryId } : {}),
         ...(work.requestedDeploymentId ? { deploymentId: work.requestedDeploymentId } : {}),
         ...(preferredBackend(work) ? { preferredBackend: preferredBackend(work) } : {}),
+        ...(requiredWorkspaceAccess(workflow.definition)
+          ? { requiredWorkspaceAccess: requiredWorkspaceAccess(workflow.definition) }
+          : {}),
       });
     let resolved: ResolvedDispatch;
     try {

@@ -15,6 +15,7 @@ RUN node -e "require('fs').writeFileSync('/tmp/ca-bundle.crt', require('tls').ro
         patch \
         file \
         unzip \
+        util-linux \
         python3 \
         build-essential \
         cmake \

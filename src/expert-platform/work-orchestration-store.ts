@@ -66,6 +66,9 @@ import {
   type WorkRequirement,
 } from "./work-dag-requirements.js";
 
+const MAX_EXECUTION_ENVIRONMENT_PACKAGES = 128;
+const MAX_EXECUTION_ENVIRONMENT_REVISIONS = 32;
+
 export type WorkStatus =
   "queued" | "running" | "blocked" | "waiting_review" | "rework" | "completed" | "failed" | "cancelled";
 
@@ -283,6 +286,22 @@ export interface WorkAttemptRecord {
 
 export type WorkspacePermissionModel = "shared-gid-v1" | "single-uid-v2";
 
+export interface WorkspaceExecutionEnvironmentRecord {
+  workspaceId: string;
+  workspaceKey: string;
+  workItemId: string;
+  resourceKey: string;
+  ownerWorkerId: string | null;
+  revision: number;
+  baseImageRef: string | null;
+  baseImageDigest: string | null;
+  imageRef: string | null;
+  imageDigest: string | null;
+  identity: string | null;
+  packages: string[];
+  updatedAt: number | null;
+}
+
 export interface WorkspaceRecord {
   workspaceId: string;
   workspaceKey: string;
@@ -298,6 +317,14 @@ export interface WorkspaceRecord {
   repositoryUrl: string | null;
   branch: string | null;
   baseCommit: string | null;
+  environmentRevision: number;
+  environmentBaseImageRef: string | null;
+  environmentBaseImageDigest: string | null;
+  environmentImage: string | null;
+  environmentImageDigest: string | null;
+  environmentIdentity: string | null;
+  environmentPackages: string[];
+  environmentUpdatedAt: number | null;
   state: "allocating" | "ready" | "in_use" | "retained" | "cleaning" | "removed" | "failed";
   cleanupPolicy: "on_terminal" | "retain";
   createdAt: number;
@@ -312,6 +339,7 @@ export interface WorkspaceCleanupClaim {
   ownerUid: number | null;
   ownerGid: number | null;
   fencing: number;
+  removeWorkspace: boolean;
 }
 
 export interface WorkEvidenceRecord {
@@ -912,6 +940,18 @@ export class WorkOrchestrationStore {
         "  repository_url TEXT,",
         "  branch TEXT,",
         "  base_commit TEXT,",
+        "  environment_revision INTEGER NOT NULL DEFAULT 0,",
+        "  environment_base_image TEXT,",
+        "  environment_base_digest TEXT,",
+        "  environment_image TEXT,",
+        "  environment_image_digest TEXT,",
+        "  environment_identity TEXT,",
+        "  environment_packages_json TEXT NOT NULL DEFAULT '[]',",
+        "  environment_updated_at INTEGER,",
+        "  environment_lease_worker_id TEXT,",
+        "  environment_lease_run_id TEXT,",
+        "  environment_lease_task_fencing INTEGER,",
+        "  environment_lease_until INTEGER,",
         "  state TEXT NOT NULL CHECK(state IN ('allocating','ready','in_use','retained','cleaning','removed','failed')),",
         "  cleanup_policy TEXT NOT NULL CHECK(cleanup_policy IN ('on_terminal','retain')),",
         "  created_at INTEGER NOT NULL,",
@@ -1288,6 +1328,30 @@ export class WorkOrchestrationStore {
         );
       if (!columns.has("owner_uid")) this.db.exec("ALTER TABLE work_workspaces ADD COLUMN owner_uid INTEGER");
       if (!columns.has("owner_gid")) this.db.exec("ALTER TABLE work_workspaces ADD COLUMN owner_gid INTEGER");
+      if (!columns.has("environment_revision"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_revision INTEGER NOT NULL DEFAULT 0");
+      if (!columns.has("environment_base_image"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_base_image TEXT");
+      if (!columns.has("environment_base_digest"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_base_digest TEXT");
+      if (!columns.has("environment_image"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_image TEXT");
+      if (!columns.has("environment_image_digest"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_image_digest TEXT");
+      if (!columns.has("environment_identity"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_identity TEXT");
+      if (!columns.has("environment_packages_json"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_packages_json TEXT NOT NULL DEFAULT '[]'");
+      if (!columns.has("environment_updated_at"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_updated_at INTEGER");
+      if (!columns.has("environment_lease_worker_id"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_lease_worker_id TEXT");
+      if (!columns.has("environment_lease_run_id"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_lease_run_id TEXT");
+      if (!columns.has("environment_lease_task_fencing"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_lease_task_fencing INTEGER");
+      if (!columns.has("environment_lease_until"))
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_lease_until INTEGER");
       this.db.exec(
         "CREATE INDEX IF NOT EXISTS idx_work_workspace_attempt_resource ON work_workspaces(work_attempt_id,resource_key)",
       );
@@ -1318,6 +1382,10 @@ export class WorkOrchestrationStore {
           " resource_key TEXT NOT NULL DEFAULT 'workspace', repository_id TEXT,",
           " owner_worker_id TEXT, permission_model TEXT NOT NULL DEFAULT 'shared-gid-v1' CHECK(permission_model IN ('shared-gid-v1','single-uid-v2')), owner_uid INTEGER, owner_gid INTEGER,",
           " path TEXT, repository_url TEXT, branch TEXT, base_commit TEXT,",
+          " environment_revision INTEGER NOT NULL DEFAULT 0, environment_base_image TEXT, environment_base_digest TEXT,",
+          " environment_image TEXT, environment_image_digest TEXT, environment_identity TEXT,",
+          " environment_packages_json TEXT NOT NULL DEFAULT '[]', environment_updated_at INTEGER,",
+          " environment_lease_worker_id TEXT, environment_lease_run_id TEXT, environment_lease_task_fencing INTEGER, environment_lease_until INTEGER,",
           " state TEXT NOT NULL CHECK(state IN ('allocating','ready','in_use','retained','cleaning','removed','failed')),",
           " cleanup_policy TEXT NOT NULL CHECK(cleanup_policy IN ('on_terminal','retain')),",
           " created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,",
@@ -1359,12 +1427,23 @@ export class WorkOrchestrationStore {
         " lease_until INTEGER,",
         " fencing INTEGER NOT NULL DEFAULT 0,",
         " error_code TEXT,",
+        " remove_workspace INTEGER NOT NULL DEFAULT 1,",
         " created_at INTEGER NOT NULL,",
         " updated_at INTEGER NOT NULL",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_workspace_cleanup_claim ON work_workspace_cleanup_requests(owner_worker_id,status,lease_until);",
       ].join("\n"),
     );
+    const cleanupColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_workspace_cleanup_requests)").all() as Array<{ name: string }>).map(
+        (row) => row.name,
+      ),
+    );
+    if (!cleanupColumns.has("remove_workspace")) {
+      this.db.exec(
+        "ALTER TABLE work_workspace_cleanup_requests ADD COLUMN remove_workspace INTEGER NOT NULL DEFAULT 1",
+      );
+    }
   }
 
   private ensureDefaultWorkflow(): void {
@@ -2582,6 +2661,363 @@ export class WorkOrchestrationStore {
     if (!row) throw new Error("WORKSPACE_NOT_FOUND");
     return this.fromWorkspaceRow(row);
   }
+  getWorkspaceExecutionEnvironment(workspaceId: string): WorkspaceExecutionEnvironmentRecord {
+    const workspace = this.getWorkspace(workspaceId);
+    return {
+      workspaceId: workspace.workspaceId,
+      workspaceKey: workspace.workspaceKey,
+      workItemId: workspace.workItemId,
+      resourceKey: workspace.resourceKey,
+      ownerWorkerId: workspace.ownerWorkerId,
+      revision: workspace.environmentRevision,
+      baseImageRef: workspace.environmentBaseImageRef,
+      baseImageDigest: workspace.environmentBaseImageDigest,
+      imageRef: workspace.environmentImage,
+      imageDigest: workspace.environmentImageDigest,
+      identity: workspace.environmentIdentity,
+      packages: [...workspace.environmentPackages],
+      updatedAt: workspace.environmentUpdatedAt,
+    };
+  }
+
+  acquireWorkspaceExecutionEnvironmentMutation(
+    workspaceId: string,
+    workerId: string,
+    runId: string,
+    taskFencing: number,
+    expectedRevision: number,
+    now = Date.now(),
+    leaseMs = 120_000,
+  ): WorkspaceExecutionEnvironmentRecord {
+    const normalizedWorker = requiredText(workerId, 200);
+    const normalizedRun = requiredText(runId, 200);
+    if (
+      !normalizedWorker ||
+      !normalizedRun ||
+      !Number.isSafeInteger(taskFencing) ||
+      taskFencing < 1 ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 0 ||
+      !Number.isFinite(leaseMs) ||
+      leaseMs <= 0
+    ) {
+      throw new Error("INVALID_EXECUTION_ENVIRONMENT_LEASE");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare("SELECT * FROM work_workspaces WHERE workspace_id=?").get(workspaceId) as
+        Row | undefined;
+      if (!row) throw new Error("WORKSPACE_NOT_FOUND");
+      if (String(row.owner_worker_id ?? "") !== normalizedWorker) {
+        throw new Error("EXECUTION_ENVIRONMENT_OWNER_MISMATCH");
+      }
+      const currentRevision = Number(row.environment_revision ?? 0);
+      if (currentRevision !== expectedRevision) throw new Error("STALE_EXECUTION_ENVIRONMENT");
+      const leaseUntil = row.environment_lease_until == null ? 0 : Number(row.environment_lease_until);
+      const sameLease =
+        String(row.environment_lease_worker_id ?? "") === normalizedWorker &&
+        String(row.environment_lease_run_id ?? "") === normalizedRun &&
+        Number(row.environment_lease_task_fencing ?? 0) === taskFencing;
+      if (leaseUntil >= now && !sameLease) throw new Error("EXECUTION_ENVIRONMENT_BUSY");
+      const changed = this.db
+        .prepare(
+          "UPDATE work_workspaces SET environment_lease_worker_id=?,environment_lease_run_id=?,environment_lease_task_fencing=?,environment_lease_until=?,last_used_at=? WHERE workspace_id=? AND owner_worker_id=? AND environment_revision=?",
+        )
+        .run(
+          normalizedWorker,
+          normalizedRun,
+          taskFencing,
+          now + Math.floor(leaseMs),
+          now,
+          workspaceId,
+          normalizedWorker,
+          expectedRevision,
+        );
+      if (changed.changes !== 1) throw new Error("STALE_EXECUTION_ENVIRONMENT");
+      if (!sameLease) {
+        this.event(
+          String(row.work_item_id),
+          String(row.work_attempt_id),
+          "environment.install.started",
+          JSON.stringify({ workspaceId, expectedRevision, runId: normalizedRun }),
+          now,
+        );
+      }
+      this.db.exec("COMMIT");
+      return this.getWorkspaceExecutionEnvironment(workspaceId);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  releaseWorkspaceExecutionEnvironmentMutation(
+    workspaceId: string,
+    workerId: string,
+    runId: string,
+    taskFencing: number,
+    expectedRevision: number,
+    now = Date.now(),
+  ): void {
+    const normalizedWorker = requiredText(workerId, 200);
+    const normalizedRun = requiredText(runId, 200);
+    if (
+      !normalizedWorker ||
+      !normalizedRun ||
+      !Number.isSafeInteger(taskFencing) ||
+      taskFencing < 1 ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 0
+    ) {
+      throw new Error("INVALID_EXECUTION_ENVIRONMENT_LEASE");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare("SELECT * FROM work_workspaces WHERE workspace_id=?").get(workspaceId) as
+        Row | undefined;
+      if (!row) throw new Error("WORKSPACE_NOT_FOUND");
+      if (
+        String(row.environment_lease_worker_id ?? "") !== normalizedWorker ||
+        String(row.environment_lease_run_id ?? "") !== normalizedRun ||
+        Number(row.environment_lease_task_fencing ?? 0) !== taskFencing ||
+        Number(row.environment_revision ?? 0) !== expectedRevision
+      ) {
+        throw new Error("STALE_EXECUTION_ENVIRONMENT_LEASE");
+      }
+      this.db
+        .prepare(
+          "UPDATE work_workspaces SET environment_lease_worker_id=NULL,environment_lease_run_id=NULL,environment_lease_task_fencing=NULL,environment_lease_until=NULL,last_used_at=? WHERE workspace_id=?",
+        )
+        .run(now, workspaceId);
+      this.event(
+        String(row.work_item_id),
+        String(row.work_attempt_id),
+        "environment.install.failed",
+        JSON.stringify({ workspaceId, expectedRevision, runId: normalizedRun }),
+        now,
+      );
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  advanceWorkspaceExecutionEnvironment(
+    workspaceId: string,
+    workerId: string,
+    expectedRevision: number,
+    input: {
+      baseImageRef: string;
+      baseImageDigest: string;
+      imageRef: string;
+      imageDigest: string;
+      packages: readonly string[];
+    },
+    now = Date.now(),
+    lease?: { runId: string; taskFencing: number },
+  ): WorkspaceExecutionEnvironmentRecord {
+    const normalizedWorker = requiredText(workerId, 200);
+    const baseImageRef = requiredText(input.baseImageRef, 500);
+    const imageRef = requiredText(input.imageRef, 500);
+    const baseImageDigest = input.baseImageDigest.trim();
+    const imageDigest = input.imageDigest.trim();
+    if (
+      !normalizedWorker ||
+      !Number.isSafeInteger(expectedRevision) ||
+      expectedRevision < 0 ||
+      !baseImageRef ||
+      !imageRef ||
+      !/^sha256:[a-f0-9]{64}$/.test(baseImageDigest) ||
+      !/^sha256:[a-f0-9]{64}$/.test(imageDigest) ||
+      input.packages.length > MAX_EXECUTION_ENVIRONMENT_PACKAGES
+    ) {
+      throw new Error("INVALID_EXECUTION_ENVIRONMENT");
+    }
+    const requestedPackages = input.packages.map((item) => item.trim());
+    if (requestedPackages.some((item) => !/^[a-z0-9][a-z0-9+.-]{0,127}(?::[a-z0-9][a-z0-9-]{0,31})?$/.test(item))) {
+      throw new Error("INVALID_EXECUTION_ENVIRONMENT");
+    }
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare("SELECT * FROM work_workspaces WHERE workspace_id=?").get(workspaceId) as
+        Row | undefined;
+      if (!row) throw new Error("WORKSPACE_NOT_FOUND");
+      const ownerWorkerId = row.owner_worker_id == null ? null : String(row.owner_worker_id);
+      if (!ownerWorkerId || ownerWorkerId !== normalizedWorker) {
+        throw new Error("EXECUTION_ENVIRONMENT_OWNER_MISMATCH");
+      }
+      const currentRevision = Number(row.environment_revision ?? 0);
+      const workspaceKey = String(row.workspace_key);
+      const replayIdentity = `workspace:${workspaceKey}|rev:${expectedRevision + 1}|image:${imageDigest}`;
+      if (
+        currentRevision === expectedRevision + 1 &&
+        String(row.environment_image ?? "") === imageRef &&
+        String(row.environment_image_digest ?? "") === imageDigest &&
+        String(row.environment_identity ?? "") === replayIdentity &&
+        String(row.environment_base_image ?? "") === baseImageRef
+      ) {
+        this.db.exec("COMMIT");
+        const workspace = this.fromWorkspaceRow(row);
+        return {
+          workspaceId: workspace.workspaceId,
+          workspaceKey: workspace.workspaceKey,
+          workItemId: workspace.workItemId,
+          resourceKey: workspace.resourceKey,
+          ownerWorkerId: workspace.ownerWorkerId,
+          revision: workspace.environmentRevision,
+          baseImageRef: workspace.environmentBaseImageRef,
+          baseImageDigest: workspace.environmentBaseImageDigest,
+          imageRef: workspace.environmentImage,
+          imageDigest: workspace.environmentImageDigest,
+          identity: workspace.environmentIdentity,
+          packages: [...workspace.environmentPackages],
+          updatedAt: workspace.environmentUpdatedAt,
+        };
+      }
+      if (currentRevision !== expectedRevision) throw new Error("STALE_EXECUTION_ENVIRONMENT");
+      const workItemEnvironmentRows = this.db
+        .prepare(
+          "SELECT workspace_id,environment_revision,environment_packages_json FROM work_workspaces WHERE work_item_id=?",
+        )
+        .all(String(row.work_item_id)) as Array<{
+        workspace_id: string;
+        environment_revision: number;
+        environment_packages_json: string;
+      }>;
+      const workItemRevisionCount = workItemEnvironmentRows.reduce(
+        (total, environmentRow) => total + Number(environmentRow.environment_revision ?? 0),
+        0,
+      );
+      if (workItemRevisionCount >= MAX_EXECUTION_ENVIRONMENT_REVISIONS) {
+        throw new Error("EXECUTION_ENVIRONMENT_QUOTA_EXCEEDED");
+      }
+      const workItemPackages = new Set<string>();
+      for (const environmentRow of workItemEnvironmentRows) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(String(environmentRow.environment_packages_json ?? "[]"));
+        } catch {
+          throw new Error("EXECUTION_ENVIRONMENT_STATE_INVALID");
+        }
+        if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
+          throw new Error("EXECUTION_ENVIRONMENT_STATE_INVALID");
+        }
+        for (const item of parsed) workItemPackages.add(item);
+      }
+      for (const item of requestedPackages) workItemPackages.add(item);
+      if (workItemPackages.size > MAX_EXECUTION_ENVIRONMENT_PACKAGES) {
+        throw new Error("EXECUTION_ENVIRONMENT_QUOTA_EXCEEDED");
+      }
+      if (lease) {
+        if (
+          String(row.environment_lease_worker_id ?? "") !== normalizedWorker ||
+          String(row.environment_lease_run_id ?? "") !== lease.runId ||
+          Number(row.environment_lease_task_fencing ?? 0) !== lease.taskFencing ||
+          Number(row.environment_lease_until ?? 0) < now
+        ) {
+          throw new Error("STALE_EXECUTION_ENVIRONMENT_LEASE");
+        }
+      }
+      const currentBaseImage = row.environment_base_image == null ? null : String(row.environment_base_image);
+      const currentBaseDigest = row.environment_base_digest == null ? null : String(row.environment_base_digest);
+      if (currentBaseImage !== null && currentBaseImage !== baseImageRef) {
+        throw new Error("EXECUTION_ENVIRONMENT_BASE_MISMATCH");
+      }
+      // The base digest is immutable once the WorkItem/resource environment lineage is created.
+      // A mutable local tag may be rebuilt while an older WorkItem still owns rN; later mutations
+      // therefore keep the persisted lineage digest instead of adopting the tag's new digest.
+      void currentBaseDigest;
+      let previousPackages: string[] = [];
+      try {
+        const parsed = JSON.parse(String(row.environment_packages_json ?? "[]"));
+        if (Array.isArray(parsed)) previousPackages = parsed.filter((item): item is string => typeof item === "string");
+      } catch {
+        throw new Error("EXECUTION_ENVIRONMENT_STATE_INVALID");
+      }
+      const packages = [...new Set([...previousPackages, ...requestedPackages])];
+      const revision = currentRevision + 1;
+      const identity = `workspace:${workspaceKey}|rev:${revision}|image:${imageDigest}`;
+      const changed = this.db
+        .prepare(
+          "UPDATE work_workspaces SET environment_revision=?,environment_base_image=COALESCE(environment_base_image,?),environment_base_digest=COALESCE(environment_base_digest,?),environment_image=?,environment_image_digest=?,environment_identity=?,environment_packages_json=?,environment_updated_at=?,last_used_at=?,environment_lease_worker_id=CASE WHEN ? THEN NULL ELSE environment_lease_worker_id END,environment_lease_run_id=CASE WHEN ? THEN NULL ELSE environment_lease_run_id END,environment_lease_task_fencing=CASE WHEN ? THEN NULL ELSE environment_lease_task_fencing END,environment_lease_until=CASE WHEN ? THEN NULL ELSE environment_lease_until END WHERE workspace_id=? AND owner_worker_id=? AND environment_revision=?",
+        )
+        .run(
+          revision,
+          baseImageRef,
+          baseImageDigest,
+          imageRef,
+          imageDigest,
+          identity,
+          JSON.stringify(packages),
+          now,
+          now,
+          lease ? 1 : 0,
+          lease ? 1 : 0,
+          lease ? 1 : 0,
+          lease ? 1 : 0,
+          workspaceId,
+          normalizedWorker,
+          expectedRevision,
+        );
+      if (changed.changes !== 1) throw new Error("STALE_EXECUTION_ENVIRONMENT");
+      const prefix = `workspace:${workspaceKey}|rev:`;
+      const stale = this.db
+        .prepare(
+          "UPDATE work_evidence SET stale=1 WHERE work_item_id=? AND stale=0 AND source<>'agent_reported' AND environment_identity<>? AND substr(environment_identity,1,?)=?",
+        )
+        .run(String(row.work_item_id), identity, prefix.length, prefix);
+      if (stale.changes > 0) {
+        this.event(
+          String(row.work_item_id),
+          String(row.work_attempt_id),
+          "evidence.staled",
+          JSON.stringify({
+            count: stale.changes,
+            reason: "environment_revision_changed",
+            environmentIdentity: identity,
+          }),
+          now,
+        );
+      }
+      this.event(
+        String(row.work_item_id),
+        String(row.work_attempt_id),
+        "environment.snapshot.created",
+        JSON.stringify({
+          workspaceId,
+          revision,
+          imageDigest,
+          packages: requestedPackages,
+          runId: lease?.runId ?? null,
+        }),
+        now,
+      );
+      const updated = this.db.prepare("SELECT * FROM work_workspaces WHERE workspace_id=?").get(workspaceId) as Row;
+      this.db.exec("COMMIT");
+      const workspace = this.fromWorkspaceRow(updated);
+      return {
+        workspaceId: workspace.workspaceId,
+        workspaceKey: workspace.workspaceKey,
+        workItemId: workspace.workItemId,
+        resourceKey: workspace.resourceKey,
+        ownerWorkerId: workspace.ownerWorkerId,
+        revision: workspace.environmentRevision,
+        baseImageRef: workspace.environmentBaseImageRef,
+        baseImageDigest: workspace.environmentBaseImageDigest,
+        imageRef: workspace.environmentImage,
+        imageDigest: workspace.environmentImageDigest,
+        identity: workspace.environmentIdentity,
+        packages: [...workspace.environmentPackages],
+        updatedAt: workspace.environmentUpdatedAt,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   requestTerminalWorkspaceCleanup(workItemId: string, now = Date.now()): WorkspaceRecord[] {
     const rows = this.db
       .prepare("SELECT * FROM work_workspaces WHERE work_item_id=? ORDER BY created_at")
@@ -2594,15 +3030,33 @@ export class WorkOrchestrationStore {
         continue;
       }
       if (workspace.cleanupPolicy === "retain") {
-        this.db
-          .prepare("UPDATE work_workspaces SET state='retained',last_used_at=? WHERE workspace_id=?")
-          .run(now, workspace.workspaceId);
+        if (workspace.environmentRevision > 0 && workspace.ownerWorkerId && workspace.path) {
+          this.db.exec("BEGIN IMMEDIATE");
+          try {
+            this.db
+              .prepare(
+                "INSERT INTO work_workspace_cleanup_requests(workspace_id,workspace_key,owner_worker_id,status,remove_workspace,created_at,updated_at) VALUES(?,?,?,'pending',0,?,?) ON CONFLICT(workspace_id) DO UPDATE SET owner_worker_id=excluded.owner_worker_id,remove_workspace=0,status=CASE WHEN work_workspace_cleanup_requests.status='succeeded' THEN 'succeeded' ELSE 'pending' END,lease_until=NULL,error_code=NULL,updated_at=excluded.updated_at",
+              )
+              .run(workspace.workspaceId, workspace.workspaceKey, workspace.ownerWorkerId, now, now);
+            this.db
+              .prepare("UPDATE work_workspaces SET state='retained',last_used_at=? WHERE workspace_id=?")
+              .run(now, workspace.workspaceId);
+            this.db.exec("COMMIT");
+          } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+          }
+        } else {
+          this.db
+            .prepare("UPDATE work_workspaces SET state='retained',last_used_at=? WHERE workspace_id=?")
+            .run(now, workspace.workspaceId);
+        }
       } else if (workspace.ownerWorkerId && workspace.path) {
         this.db.exec("BEGIN IMMEDIATE");
         try {
           this.db
             .prepare(
-              "INSERT INTO work_workspace_cleanup_requests(workspace_id,workspace_key,owner_worker_id,status,created_at,updated_at) VALUES(?,?,?,'pending',?,?) ON CONFLICT(workspace_id) DO UPDATE SET owner_worker_id=excluded.owner_worker_id,status=CASE WHEN work_workspace_cleanup_requests.status='succeeded' THEN 'succeeded' ELSE 'pending' END,lease_until=NULL,error_code=NULL,updated_at=excluded.updated_at",
+              "INSERT INTO work_workspace_cleanup_requests(workspace_id,workspace_key,owner_worker_id,status,remove_workspace,created_at,updated_at) VALUES(?,?,?,'pending',1,?,?) ON CONFLICT(workspace_id) DO UPDATE SET owner_worker_id=excluded.owner_worker_id,remove_workspace=1,status=CASE WHEN work_workspace_cleanup_requests.status='succeeded' THEN 'succeeded' ELSE 'pending' END,lease_until=NULL,error_code=NULL,updated_at=excluded.updated_at",
             )
             .run(workspace.workspaceId, workspace.workspaceKey, workspace.ownerWorkerId, now, now);
           this.db
@@ -2655,6 +3109,7 @@ export class WorkOrchestrationStore {
         ownerUid: row.owner_uid == null ? null : Number(row.owner_uid),
         ownerGid: row.owner_gid == null ? null : Number(row.owner_gid),
         fencing,
+        removeWorkspace: Number(row.remove_workspace ?? 1) !== 0,
       };
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -2691,9 +3146,17 @@ export class WorkOrchestrationStore {
           fencing,
         );
       if (changed.changes !== 1) throw new Error("STALE_WORKSPACE_CLEANUP");
+      const request = this.db
+        .prepare("SELECT remove_workspace FROM work_workspace_cleanup_requests WHERE workspace_id=?")
+        .get(workspaceId) as { remove_workspace?: number } | undefined;
+      const removeWorkspace = Number(request?.remove_workspace ?? 1) !== 0;
       this.db
         .prepare("UPDATE work_workspaces SET state=?,last_used_at=? WHERE workspace_id=?")
-        .run(success ? "removed" : "failed", now, workspaceId);
+        .run(
+          success ? (removeWorkspace ? "removed" : "retained") : removeWorkspace ? "failed" : "retained",
+          now,
+          workspaceId,
+        );
       const row = this.db.prepare("SELECT * FROM work_workspaces WHERE workspace_id=?").get(workspaceId) as Row;
       this.db.exec("COMMIT");
       return this.fromWorkspaceRow(row);
@@ -6231,6 +6694,21 @@ export class WorkOrchestrationStore {
       repositoryUrl: row.repository_url == null ? null : String(row.repository_url),
       branch: row.branch == null ? null : String(row.branch),
       baseCommit: row.base_commit == null ? null : String(row.base_commit),
+      environmentRevision: Number(row.environment_revision ?? 0),
+      environmentBaseImageRef: row.environment_base_image == null ? null : String(row.environment_base_image),
+      environmentBaseImageDigest: row.environment_base_digest == null ? null : String(row.environment_base_digest),
+      environmentImage: row.environment_image == null ? null : String(row.environment_image),
+      environmentImageDigest: row.environment_image_digest == null ? null : String(row.environment_image_digest),
+      environmentIdentity: row.environment_identity == null ? null : String(row.environment_identity),
+      environmentPackages: (() => {
+        try {
+          const parsed = JSON.parse(String(row.environment_packages_json ?? "[]"));
+          return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === "string") : [];
+        } catch {
+          return [];
+        }
+      })(),
+      environmentUpdatedAt: row.environment_updated_at == null ? null : Number(row.environment_updated_at),
       state: String(row.state) as WorkspaceRecord["state"],
       cleanupPolicy: String(row.cleanup_policy) as WorkspaceRecord["cleanupPolicy"],
       createdAt: Number(row.created_at),

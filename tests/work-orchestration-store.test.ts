@@ -456,6 +456,494 @@ test("workspace identity is deterministic and records owner affinity", () => {
   });
 });
 
+test("workspace execution environment advances by CAS and stales older environment-bound evidence", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "workspace-env-cas",
+      sourceType: "mcp",
+      title: "Mutable env",
+      description: "persist environment revisions",
+    });
+    const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
+      reason: "initial",
+      expertId: "ota",
+      deploymentId: "ota-claude",
+      deploymentConfigVersion: 1,
+    });
+    const workspace = store.ensureWorkspace(work.workItemId, attempt.workAttemptId, {});
+    store.assignWorkspaceOwner(workspace.workspaceId, "worker-a", "/srv/work/env", 100, "a".repeat(40));
+
+    const initial = (store as any).getWorkspaceExecutionEnvironment(workspace.workspaceId);
+    assert.equal(initial.revision, 0);
+    assert.equal(initial.imageRef, null);
+    assert.equal(initial.imageDigest, null);
+
+    const first = (store as any).advanceWorkspaceExecutionEnvironment(
+      workspace.workspaceId,
+      "worker-a",
+      0,
+      {
+        baseImageRef: "team-skill-hub-expert-claude:0.1.1",
+        baseImageDigest: "sha256:" + "1".repeat(64),
+        imageRef: "team-skill-hub-env:work-r1",
+        imageDigest: "sha256:" + "2".repeat(64),
+        packages: ["libssl-dev"],
+      },
+      110,
+    );
+    assert.equal(first.revision, 1);
+    assert.match(first.identity, new RegExp("^workspace:" + workspace.workspaceKey + "\\|rev:1\\|image:sha256:"));
+    assert.deepEqual(first.packages, ["libssl-dev"]);
+    const replayed = (store as any).advanceWorkspaceExecutionEnvironment(
+      workspace.workspaceId,
+      "worker-a",
+      0,
+      {
+        baseImageRef: "team-skill-hub-expert-claude:0.1.1",
+        baseImageDigest: "sha256:" + "1".repeat(64),
+        imageRef: "team-skill-hub-env:work-r1",
+        imageDigest: "sha256:" + "2".repeat(64),
+        packages: ["libssl-dev"],
+      },
+      111,
+      { runId: "already-acked", taskFencing: 99 },
+    );
+    assert.equal(replayed.revision, 1);
+    assert.equal(replayed.identity, first.identity);
+
+    const current = store.getWork(work.workItemId, "alice", "team-a");
+    store.setCurrentSubjectRevision(work.workItemId, "alice", "team-a", current.stateRevision, "a".repeat(40));
+
+    store.recordEvidence(work.workItemId, "alice", "team-a", {
+      workAttemptId: attempt.workAttemptId,
+      type: "unit_test",
+      status: "passed",
+      source: "worker_verified",
+      subjectRevision: "a".repeat(40),
+      environmentIdentity: first.identity,
+      verifierIdentity: "worker@1",
+    });
+
+    const second = (store as any).advanceWorkspaceExecutionEnvironment(
+      workspace.workspaceId,
+      "worker-a",
+      1,
+      {
+        baseImageRef: first.baseImageRef,
+        baseImageDigest: "sha256:" + "9".repeat(64),
+        imageRef: "team-skill-hub-env:work-r2",
+        imageDigest: "sha256:" + "3".repeat(64),
+        packages: ["clang-tidy"],
+      },
+      120,
+    );
+    assert.equal(second.revision, 2);
+    assert.equal(second.baseImageDigest, first.baseImageDigest);
+    assert.deepEqual(second.packages, ["libssl-dev", "clang-tidy"]);
+    assert.equal(store.listEvidence(work.workItemId)[0]?.stale, true);
+
+    assert.throws(
+      () =>
+        (store as any).advanceWorkspaceExecutionEnvironment(
+          workspace.workspaceId,
+          "worker-a",
+          1,
+          {
+            baseImageRef: first.baseImageRef,
+            baseImageDigest: first.baseImageDigest,
+            imageRef: "team-skill-hub-env:stale",
+            imageDigest: "sha256:" + "4".repeat(64),
+            packages: ["cmake"],
+          },
+          130,
+        ),
+      /STALE_EXECUTION_ENVIRONMENT/,
+    );
+    assert.throws(
+      () =>
+        (store as any).advanceWorkspaceExecutionEnvironment(
+          workspace.workspaceId,
+          "worker-b",
+          2,
+          {
+            baseImageRef: first.baseImageRef,
+            baseImageDigest: first.baseImageDigest,
+            imageRef: "team-skill-hub-env:wrong-worker",
+            imageDigest: "sha256:" + "5".repeat(64),
+            packages: ["cmake"],
+          },
+          140,
+        ),
+      /EXECUTION_ENVIRONMENT_OWNER_MISMATCH/,
+    );
+  });
+});
+
+test("workspace execution environment enforces cumulative package and revision quotas", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "workspace-env-quota",
+      sourceType: "mcp",
+      title: "Mutable env quota",
+      description: "bound environment growth",
+    });
+    const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
+      reason: "initial",
+      expertId: "ota",
+      deploymentId: "ota-claude",
+      deploymentConfigVersion: 1,
+    });
+    const workspace = store.ensureWorkspace(work.workItemId, attempt.workAttemptId, {});
+    store.assignWorkspaceOwner(workspace.workspaceId, "worker-a", "/srv/work/env-quota", 100, "a".repeat(40));
+
+    const packages = Array.from({ length: 128 }, (_, index) => `pkg${index}`);
+    const first = store.advanceWorkspaceExecutionEnvironment(
+      workspace.workspaceId,
+      "worker-a",
+      0,
+      {
+        baseImageRef: "team-skill-hub-expert-claude:0.1.1",
+        baseImageDigest: "sha256:" + "1".repeat(64),
+        imageRef: "team-skill-hub-env:quota-r1",
+        imageDigest: "sha256:" + "2".repeat(64),
+        packages,
+      },
+      110,
+    );
+    assert.equal(first.revision, 1);
+    assert.equal(first.packages.length, 128);
+
+    assert.throws(
+      () =>
+        store.advanceWorkspaceExecutionEnvironment(
+          workspace.workspaceId,
+          "worker-a",
+          1,
+          {
+            baseImageRef: first.baseImageRef!,
+            baseImageDigest: first.baseImageDigest!,
+            imageRef: "team-skill-hub-env:quota-r2",
+            imageDigest: "sha256:" + "3".repeat(64),
+            packages: ["one-more-package"],
+          },
+          120,
+        ),
+      /EXECUTION_ENVIRONMENT_QUOTA_EXCEEDED/,
+    );
+
+    const revisionWork = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "workspace-env-revision-quota",
+      sourceType: "mcp",
+      title: "Mutable env revision quota",
+      description: "bound snapshot count",
+    });
+    const revisionAttempt = store.createWorkAttempt(
+      revisionWork.workItemId,
+      "alice",
+      "team-a",
+      revisionWork.stateRevision,
+      {
+        reason: "initial",
+        expertId: "ota",
+        deploymentId: "ota-claude",
+        deploymentConfigVersion: 1,
+      },
+    );
+    const revisionWorkspace = store.ensureWorkspace(revisionWork.workItemId, revisionAttempt.workAttemptId, {});
+    store.assignWorkspaceOwner(
+      revisionWorkspace.workspaceId,
+      "worker-a",
+      "/srv/work/env-revision-quota",
+      130,
+      "b".repeat(40),
+    );
+    let revision = 0;
+    for (let index = 1; index <= 32; index++) {
+      const advanced = store.advanceWorkspaceExecutionEnvironment(
+        revisionWorkspace.workspaceId,
+        "worker-a",
+        revision,
+        {
+          baseImageRef: "team-skill-hub-expert-claude:0.1.1",
+          baseImageDigest: "sha256:" + "4".repeat(64),
+          imageRef: `team-skill-hub-env:revision-r${index}`,
+          imageDigest: "sha256:" + index.toString(16).padStart(64, "0"),
+          packages: ["jq"],
+        },
+        130 + index,
+      );
+      revision = advanced.revision;
+    }
+    assert.equal(revision, 32);
+    assert.throws(
+      () =>
+        store.advanceWorkspaceExecutionEnvironment(
+          revisionWorkspace.workspaceId,
+          "worker-a",
+          revision,
+          {
+            baseImageRef: "team-skill-hub-expert-claude:0.1.1",
+            baseImageDigest: "sha256:" + "4".repeat(64),
+            imageRef: "team-skill-hub-env:revision-r33",
+            imageDigest: "sha256:" + "f".repeat(64),
+            packages: ["jq"],
+          },
+          200,
+        ),
+      /EXECUTION_ENVIRONMENT_QUOTA_EXCEEDED/,
+    );
+  });
+});
+
+test("execution environment quota is aggregated across all resources in one WorkItem", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "workitem-env-quota",
+      sourceType: "mcp",
+      title: "WorkItem mutable env quota",
+      description: "bound all resource environments together",
+      repositoryId: "repo-a",
+    });
+    const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
+      reason: "initial",
+      expertId: "multi",
+      deploymentId: "multi-write",
+      deploymentConfigVersion: 1,
+    });
+    const repoA = store.ensureWorkspace(work.workItemId, attempt.workAttemptId, {
+      resourceKey: "repo:repo-a",
+      repositoryId: "repo-a",
+    });
+    const repoB = store.ensureWorkspace(work.workItemId, attempt.workAttemptId, {
+      resourceKey: "repo:repo-b",
+      repositoryId: "repo-b",
+    });
+    store.assignWorkspaceOwner(repoA.workspaceId, "worker-a", "/srv/work/quota-a", 100, "a".repeat(40));
+    store.assignWorkspaceOwner(repoB.workspaceId, "worker-b", "/srv/work/quota-b", 101, "b".repeat(40));
+
+    const repoAPackages = Array.from({ length: 127 }, (_, index) => `pkg${index}`);
+    const a1 = store.advanceWorkspaceExecutionEnvironment(
+      repoA.workspaceId,
+      "worker-a",
+      0,
+      {
+        baseImageRef: "worker-a-base",
+        baseImageDigest: "sha256:" + "1".repeat(64),
+        imageRef: "team-skill-hub-env:workitem-a-r1",
+        imageDigest: "sha256:" + "2".repeat(64),
+        packages: repoAPackages,
+      },
+      110,
+    );
+    const b1 = store.advanceWorkspaceExecutionEnvironment(
+      repoB.workspaceId,
+      "worker-b",
+      0,
+      {
+        baseImageRef: "worker-b-base",
+        baseImageDigest: "sha256:" + "3".repeat(64),
+        imageRef: "team-skill-hub-env:workitem-b-r1",
+        imageDigest: "sha256:" + "4".repeat(64),
+        packages: ["pkg127"],
+      },
+      111,
+    );
+    assert.equal(a1.revision, 1);
+    assert.equal(b1.revision, 1);
+
+    assert.throws(
+      () =>
+        store.advanceWorkspaceExecutionEnvironment(
+          repoA.workspaceId,
+          "worker-a",
+          1,
+          {
+            baseImageRef: a1.baseImageRef!,
+            baseImageDigest: a1.baseImageDigest!,
+            imageRef: "team-skill-hub-env:workitem-a-r2",
+            imageDigest: "sha256:" + "5".repeat(64),
+            packages: ["pkg128"],
+          },
+          112,
+        ),
+      /EXECUTION_ENVIRONMENT_QUOTA_EXCEEDED/,
+      "package quota must be shared by all resources in the WorkItem",
+    );
+
+    const revisionWork = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "workitem-revision-quota",
+      sourceType: "mcp",
+      title: "WorkItem revision quota",
+      description: "bound revision count across resources",
+      repositoryId: "repo-a",
+    });
+    const revisionAttempt = store.createWorkAttempt(
+      revisionWork.workItemId,
+      "alice",
+      "team-a",
+      revisionWork.stateRevision,
+      {
+        reason: "initial",
+        expertId: "multi",
+        deploymentId: "multi-write",
+        deploymentConfigVersion: 1,
+      },
+    );
+    const revA = store.ensureWorkspace(revisionWork.workItemId, revisionAttempt.workAttemptId, {
+      resourceKey: "repo:repo-a",
+      repositoryId: "repo-a",
+    });
+    const revB = store.ensureWorkspace(revisionWork.workItemId, revisionAttempt.workAttemptId, {
+      resourceKey: "repo:repo-b",
+      repositoryId: "repo-b",
+    });
+    store.assignWorkspaceOwner(revA.workspaceId, "worker-a", "/srv/work/rev-a", 120, "c".repeat(40));
+    store.assignWorkspaceOwner(revB.workspaceId, "worker-b", "/srv/work/rev-b", 121, "d".repeat(40));
+
+    let revisionA = 0;
+    for (let index = 1; index <= 31; index++) {
+      revisionA = store.advanceWorkspaceExecutionEnvironment(
+        revA.workspaceId,
+        "worker-a",
+        revisionA,
+        {
+          baseImageRef: "worker-a-base",
+          baseImageDigest: "sha256:" + "6".repeat(64),
+          imageRef: `team-skill-hub-env:workitem-rev-a-r${index}`,
+          imageDigest: "sha256:" + (index + 100).toString(16).padStart(64, "0"),
+          packages: ["jq"],
+        },
+        130 + index,
+      ).revision;
+    }
+    const revisionB = store.advanceWorkspaceExecutionEnvironment(
+      revB.workspaceId,
+      "worker-b",
+      0,
+      {
+        baseImageRef: "worker-b-base",
+        baseImageDigest: "sha256:" + "7".repeat(64),
+        imageRef: "team-skill-hub-env:workitem-rev-b-r1",
+        imageDigest: "sha256:" + "8".repeat(64),
+        packages: ["cmake"],
+      },
+      170,
+    );
+    assert.equal(revisionA + revisionB.revision, 32);
+
+    assert.throws(
+      () =>
+        store.advanceWorkspaceExecutionEnvironment(
+          revB.workspaceId,
+          "worker-b",
+          1,
+          {
+            baseImageRef: revisionB.baseImageRef!,
+            baseImageDigest: revisionB.baseImageDigest!,
+            imageRef: "team-skill-hub-env:workitem-rev-b-r2",
+            imageDigest: "sha256:" + "9".repeat(64),
+            packages: ["cmake"],
+          },
+          171,
+        ),
+      /EXECUTION_ENVIRONMENT_QUOTA_EXCEEDED/,
+      "revision quota must be shared by all resources in the WorkItem",
+    );
+  });
+});
+
+test("workspace execution environment mutation lease serializes installers and expires safely", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "workspace-env-lease",
+      sourceType: "mcp",
+      title: "Mutable env lease",
+      description: "serialize environment mutation",
+    });
+    const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
+      reason: "initial",
+      expertId: "ota",
+      deploymentId: "ota-claude",
+      deploymentConfigVersion: 1,
+    });
+    const workspace = store.ensureWorkspace(work.workItemId, attempt.workAttemptId, {});
+    store.assignWorkspaceOwner(workspace.workspaceId, "worker-a", "/srv/work/env-lease", 100, "a".repeat(40));
+
+    const first = (store as any).acquireWorkspaceExecutionEnvironmentMutation(
+      workspace.workspaceId,
+      "worker-a",
+      "run-a",
+      7,
+      0,
+      110,
+      100,
+    );
+    assert.equal(first.revision, 0);
+    assert.throws(
+      () =>
+        (store as any).acquireWorkspaceExecutionEnvironmentMutation(
+          workspace.workspaceId,
+          "worker-a",
+          "run-b",
+          8,
+          0,
+          120,
+          100,
+        ),
+      /EXECUTION_ENVIRONMENT_BUSY/,
+    );
+
+    (store as any).releaseWorkspaceExecutionEnvironmentMutation(workspace.workspaceId, "worker-a", "run-a", 7, 0, 130);
+    assert.doesNotThrow(() =>
+      (store as any).acquireWorkspaceExecutionEnvironmentMutation(
+        workspace.workspaceId,
+        "worker-a",
+        "run-b",
+        8,
+        0,
+        140,
+        20,
+      ),
+    );
+
+    assert.doesNotThrow(() =>
+      (store as any).acquireWorkspaceExecutionEnvironmentMutation(
+        workspace.workspaceId,
+        "worker-a",
+        "run-c",
+        9,
+        0,
+        161,
+        20,
+      ),
+    );
+    assert.throws(
+      () =>
+        (store as any).releaseWorkspaceExecutionEnvironmentMutation(
+          workspace.workspaceId,
+          "worker-a",
+          "run-b",
+          8,
+          0,
+          162,
+        ),
+      /STALE_EXECUTION_ENVIRONMENT_LEASE/,
+    );
+  });
+});
+
 test("single-uid-v2 workspace owner identity is persisted and immutable", () => {
   withStore((store) => {
     const work = store.createOrReuseWork({
@@ -671,6 +1159,7 @@ test("terminal workspace cleanup is durable, owner-scoped and fenced", () => {
     assert.equal((cleanup as any).ownerUid, 999);
     assert.equal((cleanup as any).ownerGid, 988);
     assert.equal(cleanup.fencing, 1);
+    assert.equal((cleanup as any).removeWorkspace, true);
 
     store.completeWorkspaceCleanup(cleanup.workspaceId, "worker-a", cleanup.fencing, true, null, 400);
     assert.equal(store.getWorkspace(workspace.workspaceId).state, "removed");
@@ -703,6 +1192,57 @@ test("retain workspace policy does not enqueue deletion", () => {
     store.requestTerminalWorkspaceCleanup(work.workItemId, 200);
     assert.equal(store.getWorkspace(workspace.workspaceId).state, "retained");
     assert.equal(store.claimWorkspaceCleanup("worker-a", 300, 30_000), null);
+  });
+});
+
+test("retain workspace policy cleans mutable environment without deleting the workspace", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "workspace-retain-env",
+      sourceType: "mcp",
+      title: "retain env",
+      description: "retain source but clean task environment",
+    });
+    const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
+      reason: "initial",
+      expertId: "ota",
+      deploymentId: "ota-default",
+      deploymentConfigVersion: 1,
+    });
+    const workspace = store.ensureWorkspace(work.workItemId, attempt.workAttemptId, {
+      cleanupPolicy: "retain",
+    });
+    store.assignWorkspaceOwner(
+      workspace.workspaceId,
+      "worker-a",
+      "/srv/workspaces/" + workspace.workspaceKey,
+      100,
+      "a".repeat(40),
+    );
+    store.advanceWorkspaceExecutionEnvironment(
+      workspace.workspaceId,
+      "worker-a",
+      0,
+      {
+        baseImageRef: "team-skill-hub-expert-claude:0.1.1",
+        baseImageDigest: "sha256:" + "1".repeat(64),
+        imageRef: "team-skill-hub-env:retain-r1",
+        imageDigest: "sha256:" + "2".repeat(64),
+        packages: ["libssl-dev"],
+      },
+      110,
+    );
+
+    store.requestTerminalWorkspaceCleanup(work.workItemId, 200);
+    assert.equal(store.getWorkspace(workspace.workspaceId).state, "retained");
+    const cleanup = store.claimWorkspaceCleanup("worker-a", 300, 30_000)!;
+    assert.equal(cleanup.workspaceId, workspace.workspaceId);
+    assert.equal((cleanup as any).removeWorkspace, false);
+
+    store.completeWorkspaceCleanup(cleanup.workspaceId, "worker-a", cleanup.fencing, true, null, 400);
+    assert.equal(store.getWorkspace(workspace.workspaceId).state, "retained");
   });
 });
 

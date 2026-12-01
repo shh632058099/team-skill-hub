@@ -90,7 +90,7 @@ test("Claude executor uses existing Docker isolation and selected model without 
   });
   assert.equal(await executor(claim, new AbortController().signal), "claude report");
   assert.equal(args[args.indexOf("--max-turns") + 1], "64");
-  assert.ok(args.includes("--read-only"));
+  assert.ok(!args.includes("--read-only"), "Expert rootfs must be writable for runtime dependencies");
   assert.ok(args.includes("type=bind,src=/repo,dst=/workspace,readonly"));
   assert.equal(args[args.indexOf("--tools") + 1], "Bash,Read,Glob,Grep");
   assert.ok(args.includes("CLAUDE_CONFIG_DIR=/home/expert/.claude"));
@@ -237,7 +237,7 @@ test("Claude workspace-write explicitly exposes core read/write workspace tools"
   assert.ok(!args.includes("--allowedTools"));
 });
 
-test("Claude workspace-write profile gets rw workspace while keeping container root read-only", async () => {
+test("Claude workspace-write profile gets rw workspace and writable rootfs for runtime dependencies", async () => {
   const previous = process.env.ANTHROPIC_API_KEY;
   process.env.ANTHROPIC_API_KEY = "synthetic";
   const root = mkdtempSync(path.join(os.tmpdir(), "expert-claude-write-"));
@@ -299,7 +299,7 @@ test("Claude workspace-write profile gets rw workspace while keeping container r
       },
       new AbortController().signal,
     );
-    assert.ok(args.includes("--read-only"), "rootfs stays read-only");
+    assert.ok(!args.includes("--read-only"), "rootfs is writable for runtime dependencies");
     const workspaceMount = args.find((arg) => arg.includes(",dst=/workspace"));
     assert.ok(workspaceMount);
     assert.match(workspaceMount!, /work-claude-write-a1/);

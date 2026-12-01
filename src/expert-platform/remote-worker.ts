@@ -28,6 +28,7 @@ export type WorkspaceCleanupLease = {
   ownerUid: number | null;
   ownerGid: number | null;
   fencing: number;
+  removeWorkspace: boolean;
 };
 
 export interface RemoteWorkerClient {

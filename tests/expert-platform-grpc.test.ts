@@ -24,6 +24,10 @@ test("approved remote worker claims, renews and completes over real gRPC TCP", a
       expertId: "ota",
       workspaceKey: "grpc-work-a1",
       executionWorkspaceAccess: "read-only",
+      environmentRevision: 2,
+      environmentImage: "team-skill-hub-env:grpc-r2",
+      environmentImageDigest: "sha256:" + "3".repeat(64),
+      environmentIdentity: "workspace:grpc-work-a1|rev:2|image:sha256:" + "3".repeat(64),
     });
 
     const server = await startExpertWorkerGrpcServer(tasks, workers, "127.0.0.1:0");
@@ -32,6 +36,10 @@ test("approved remote worker claims, renews and completes over real gRPC TCP", a
     assert.equal(claim?.problem, "investigate OTA failure");
     assert.equal(claim?.taskId, submitted.taskId);
     assert.equal(claim?.executionWorkspaceAccess, "read-only");
+    assert.equal((claim as any)?.environmentRevision, 2);
+    assert.equal((claim as any)?.environmentImage, "team-skill-hub-env:grpc-r2");
+    assert.equal((claim as any)?.environmentImageDigest, "sha256:" + "3".repeat(64));
+    assert.equal((claim as any)?.environmentIdentity, "workspace:grpc-work-a1|rev:2|image:sha256:" + "3".repeat(64));
     await client.renewLease(claim!);
     await client.reportTaskStage(claim!, "repository.started");
     await client.reportTaskStage(claim!, "repository.completed");
@@ -190,6 +198,7 @@ test("workspace.ready updates the durable Workspace and stale reports are fenced
     } as any);
     const claim = await client.claimTask("worker-1", "ota");
     assert.equal(claim?.workspaceKey, workspace.workspaceKey);
+    assert.equal((claim as any)?.workItemId, item.workItemId);
     assert.equal((claim as any)?.workspacePermissionModel, "single-uid-v2");
     assert.equal((claim as any)?.workspaceOwnerUid, null);
     assert.equal((claim as any)?.workspaceOwnerGid, null);
@@ -227,6 +236,46 @@ test("workspace.ready updates the durable Workspace and stale reports are fenced
     assert.equal((ready as any).permissionModel, "single-uid-v2");
     assert.equal((ready as any).ownerUid, 999);
     assert.equal((ready as any).ownerGid, 988);
+
+    await client.reportTaskStage(
+      claim!,
+      "environment.install.requested",
+      JSON.stringify({ expectedRevision: 0, workspaceKey: workspace.workspaceKey }),
+    );
+    assert.throws(
+      () =>
+        work.acquireWorkspaceExecutionEnvironmentMutation(
+          workspace.workspaceId,
+          "worker-1",
+          "competing-run",
+          99,
+          0,
+          Date.now(),
+          30_000,
+        ),
+      /EXECUTION_ENVIRONMENT_BUSY/,
+    );
+
+    await client.reportTaskStage(
+      claim!,
+      "environment.snapshot.created",
+      JSON.stringify({
+        expectedRevision: 0,
+        revision: 1,
+        workspaceKey: workspace.workspaceKey,
+        baseImageRef: "team-skill-hub-expert-claude:0.1.1",
+        baseImageDigest: "sha256:" + "1".repeat(64),
+        imageRef: "team-skill-hub-env:grpc-r1",
+        imageDigest: "sha256:" + "2".repeat(64),
+        identity: "workspace:" + workspace.workspaceKey + "|rev:1|image:sha256:" + "2".repeat(64),
+        packages: ["libssl-dev"],
+      }),
+    );
+    const environment = work.getWorkspaceExecutionEnvironment(workspace.workspaceId);
+    assert.equal(environment.revision, 1);
+    assert.equal(environment.ownerWorkerId, "worker-1");
+    assert.equal(environment.imageRef, "team-skill-hub-env:grpc-r1");
+    assert.deepEqual(environment.packages, ["libssl-dev"]);
 
     await client.completeTask(claim!, "done");
 
@@ -292,6 +341,7 @@ test("cleanup client treats old Hub responses without permission identity as sha
     assert.equal(cleanup?.permissionModel, "shared-gid-v1");
     assert.equal(cleanup?.ownerUid, null);
     assert.equal(cleanup?.ownerGid, null);
+    assert.equal((cleanup as any)?.removeWorkspace, true);
   } finally {
     client.close();
   }
@@ -345,6 +395,7 @@ test("workspace cleanup RPC is owner-scoped and fenced", async () => {
     assert.equal((cleanup as any)?.permissionModel, "single-uid-v2");
     assert.equal((cleanup as any)?.ownerUid, 999);
     assert.equal((cleanup as any)?.ownerGid, 988);
+    assert.equal((cleanup as any)?.removeWorkspace, true);
     await clientA.completeWorkspaceCleanup(cleanup!, true);
     assert.equal(work.getWorkspace(workspace.workspaceId).state, "removed");
     await assert.rejects(() => clientA.completeWorkspaceCleanup(cleanup!, true), /STALE_WORKSPACE_CLEANUP/);

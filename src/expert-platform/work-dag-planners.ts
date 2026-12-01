@@ -59,6 +59,21 @@ function outstandingObligations(input: WorkDagPlannerContext) {
   });
 }
 
+function plannerPolicyContract(input: WorkDagPlannerContext) {
+  const repositoryResources = Object.keys(input.policyContext.resourcePolicies ?? {}).sort();
+  return {
+    currentRepositoryResource: input.work.repositoryId ? "workspace" : null,
+    repositoryResources,
+    executorCapabilities: structuredClone(input.policyContext.executorCapabilities),
+    resourceExecutorCapabilities: Object.fromEntries(
+      repositoryResources.map((resource) => [
+        resource,
+        structuredClone(input.policyContext.resourcePolicies![resource]!.executorCapabilities),
+      ]),
+    ),
+  };
+}
+
 export class WorkDagSeedPlanner implements WorkDagPlanner {
   readonly identity = "team-skill-hub-seed-planner";
   readonly version = "1";
@@ -303,7 +318,10 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
           "If a pending node's semantics, subject, capability, resource, or mutation intent changes, replace it with a new node id rather than redefining the old id.",
           "Bind verification/review/publication/approval/change_request nodes to the current subject revision. Agent nodes may use subject=null because they may create a new subject.",
           "Never propose two unordered mutating nodes for the same resource.",
-          "For external_action nodes, choose only capabilities advertised by policyContext.executorCapabilities.external_action; never invent URLs, commands, credentials, or low-level action configuration.",
+          "Use node.resource=workspace for the Work's current repository. Use repo:* resources only when the exact value appears in planningContract.repositoryResources. Never invent repository resource aliases from names or prose in the user request.",
+          "Use only capabilities advertised by planningContract for the node kind and resource. For MR/PR creation use change_request capability=create when advertised; never invent merge_request, pull_request, create_mr, or similar capability names. For publication use only advertised prepare/push capabilities.",
+          "Requests to install packages with apt or apt-get are execution details inside an agent task, not a DAG node or capability. Never turn package installation into an external_action unless the exact external_action capability is advertised.",
+          "For external_action nodes, choose only capabilities advertised by planningContract.executorCapabilities.external_action; never invent URLs, commands, credentials, or low-level action configuration.",
           "For a wait node that waits on the Work source, use work.sourceEventResource exactly as node.resource; never invent a source-event correlation key.",
           "The platform will independently validate policy, predicates, subject binding, and completion.",
         ].join("\n"),
@@ -323,6 +341,7 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
           workflow: input.workflow,
           requirementSnapshot: input.requirementSnapshot,
           policyContext: input.policyContext,
+          planningContract: plannerPolicyContract(input),
           frozen: input.frozen,
           currentGraph: input.currentGraph,
           obligations: input.obligations,

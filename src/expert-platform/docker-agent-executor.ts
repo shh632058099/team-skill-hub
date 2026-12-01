@@ -33,6 +33,24 @@ import { runVerificationPolicy } from "./verification-runner.js";
 import { assertRuntimeProfileBackend } from "./runtime-profile-policy.js";
 import { computeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
 import { assertWorkspaceProcessIdentity, supportsSingleUidWorkspace } from "./workspace-process-identity.js";
+import {
+  EXECUTION_ENVIRONMENT_INSTALL_TIMEOUT_MS,
+  startExecutionEnvironmentInstallerBroker,
+  type DockerCommandResult,
+  type ExecutionEnvironmentInstallerBroker,
+} from "./execution-environment-installer.js";
+
+const EXECUTION_ENVIRONMENT_GUIDANCE = [
+  "Team Skill Hub execution environment:",
+  "If a required Debian/Ubuntu system package is missing, use skillhub-install-package <package> [...] with exact package names.",
+  "Do not run sudo or apt directly; do not run apt-get directly.",
+  "Do not pass package-manager flags, URLs, local package paths, repository changes, or shell expressions to the installer.",
+  "After the installer succeeds, continue the current Task; the dependency is also persisted for later Tasks on the same WorkItem resource.",
+].join("\n");
+
+function withExecutionEnvironmentGuidance(problem: string, enabled: boolean): string {
+  return enabled ? EXECUTION_ENVIRONMENT_GUIDANCE + "\n\n" + problem : problem;
+}
 
 export interface DockerAgentExecutorOptions {
   image: string;
@@ -191,6 +209,48 @@ async function dockerCommand(
   });
 }
 
+async function inspectDockerImageId(image: string): Promise<string> {
+  const inspected = await dockerCommand(["image", "inspect", "-f", "{{.Id}}", image], 5_000, 512);
+  if (inspected.code !== 0 || !/^sha256:[a-f0-9]{64}$/.test(inspected.stdout)) {
+    throw new Error("EXECUTION_ENVIRONMENT_IMAGE_UNAVAILABLE");
+  }
+  return inspected.stdout;
+}
+
+function resolveClaimExecutionEnvironment(
+  claim: Claim,
+  baseImage: string,
+): {
+  revision: number;
+  image: string;
+  imageDigest: string | null;
+  identity: string | null;
+} {
+  const revision = claim.environmentRevision ?? 0;
+  const hasAny =
+    claim.environmentImage != null || claim.environmentImageDigest != null || claim.environmentIdentity != null;
+  if (revision === 0) {
+    if (hasAny) throw new Error("INVALID_EXECUTION_ENVIRONMENT");
+    return { revision: 0, image: baseImage, imageDigest: null, identity: null };
+  }
+  if (
+    !Number.isSafeInteger(revision) ||
+    revision < 1 ||
+    !claim.environmentImage ||
+    !claim.environmentImageDigest ||
+    !/^sha256:[a-f0-9]{64}$/.test(claim.environmentImageDigest) ||
+    !claim.environmentIdentity
+  ) {
+    throw new Error("INVALID_EXECUTION_ENVIRONMENT");
+  }
+  return {
+    revision,
+    image: claim.environmentImage,
+    imageDigest: claim.environmentImageDigest,
+    identity: claim.environmentIdentity,
+  };
+}
+
 async function stopDockerContainer(name: string): Promise<void> {
   // Cancellation can arrive while `docker run` is still creating the container.
   // Retry briefly so the create request cannot win a race against a one-shot stop.
@@ -267,6 +327,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
   > => {
     const backend = options.backend ?? "claude";
     if (backend !== "codex" && backend !== "claude") throw new Error("INVALID_EXECUTOR_BACKEND");
+    const inheritedEnvironment = resolveClaimExecutionEnvironment(claim, options.image);
     let runtimePolicy: {
       workspaceAccess: "read-only" | "read-write";
       agentPermissions: "read-only" | "workspace-write";
@@ -321,17 +382,21 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
     const runtimeSession = claim.workspaceKey
       ? { persist: true, ...(claim.runtimeSessionId ? { resumeId: claim.runtimeSessionId } : {}) }
       : undefined;
+    const executionProblem = withExecutionEnvironmentGuidance(
+      claim.problem,
+      Boolean(claim.workspaceKey) && claim.executionKind !== "verification",
+    );
     let commandArgs =
       backend === "claude"
         ? buildClaudeArgs(
-            claim.problem,
+            executionProblem,
             claim.deploymentSnapshot?.executor.modelConfig.model ?? options.claudeModel ?? "sonnet",
             streaming,
             options.claudeMaxTurns ?? 100,
             agentPermissions,
             runtimeSession,
           )
-        : buildCodexArgs(claim.problem, agentPermissions, runtimeSession);
+        : buildCodexArgs(executionProblem, agentPermissions, runtimeSession);
     // URL-backed repository IDs are the new source-repository contract. If the
     // Hub cannot resolve their URL/branch, fail the task instead of analyzing the
     // worker's unrelated default sourcePath. Legacy IDs retain compatibility.
@@ -404,13 +469,19 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           grantExecutionContainerAccess(preparedRepository.path, "read-only");
         }
       }
+      if (!options.runVerificationPolicy && inheritedEnvironment.revision > 0) {
+        const localImageDigest = await inspectDockerImageId(inheritedEnvironment.image);
+        if (localImageDigest !== inheritedEnvironment.imageDigest) {
+          throw new Error("EXECUTION_ENVIRONMENT_IMAGE_MISMATCH");
+        }
+      }
       const verificationRunner = options.runVerificationPolicy ?? runVerificationPolicy;
       const rawVerification = await verificationRunner(
         preparedRepository.path,
         claim.validationSnapshot ?? [],
         signal,
         {
-          image: options.image,
+          image: inheritedEnvironment.image,
           containerNamePrefix: `task-${createHash("sha256").update(`${claim.taskId}:${claim.runId}`).digest("hex").slice(0, 20)}`,
           ...(workspacePermissionModel === "single-uid-v2"
             ? { runAsUid: workerUid, runAsGid: workerGid }
@@ -422,12 +493,14 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         .update(JSON.stringify(claim.validationSnapshot ?? []))
         .digest("hex")
         .slice(0, 16);
-      const verificationEnvironmentIdentity = [
-        `worker:${claim.workerId}`,
-        `backend:${backend}`,
-        `profile:${runtimeProfile ?? "legacy"}`,
-        `image:${options.image}`,
-      ].join("|");
+      const verificationEnvironmentIdentity =
+        inheritedEnvironment.identity ??
+        [
+          `worker:${claim.workerId}`,
+          `backend:${backend}`,
+          `profile:${runtimeProfile ?? "legacy"}`,
+          `image:${inheritedEnvironment.image}`,
+        ].join("|");
       const verifierIdentity = `team-skill-hub-worker@1|policy:${validationPolicyHash}`;
       const verificationSubject =
         workspaceChangeSummary && workspaceChangeSummary.diffStat.filesChanged > 0
@@ -474,7 +547,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
     }
     if (backend === "claude" && claim.modelConfig) {
       commandArgs = buildClaudeArgs(
-        claim.problem,
+        executionProblem,
         claim.modelConfig.model,
         streaming,
         options.claudeMaxTurns ?? 100,
@@ -528,6 +601,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
     let mcpConfigFilePath: string | undefined;
     let mcpChildEnv: NodeJS.ProcessEnv | undefined;
     let mcpProxyBypassEnv: NodeJS.ProcessEnv | undefined;
+    let installerBroker: ExecutionEnvironmentInstallerBroker | undefined;
     try {
       const mcp = claim.deploymentSnapshot?.mcp;
       if (mcp) {
@@ -606,10 +680,59 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         }
       }
       const containerName = `expert-${createHash("sha256").update(`${claim.taskId}:${claim.runId}:${claim.fencing}`).digest("hex").slice(0, 24)}`;
+      if (!options.runProcess && claim.workspaceKey) {
+        const baseImageDigest = await inspectDockerImageId(options.image);
+        if (inheritedEnvironment.revision > 0) {
+          const localEnvironmentDigest = await inspectDockerImageId(inheritedEnvironment.image);
+          if (localEnvironmentDigest !== inheritedEnvironment.imageDigest) {
+            throw new Error("EXECUTION_ENVIRONMENT_IMAGE_MISMATCH");
+          }
+        }
+        const installerDockerCommand = async (dockerArgs: string[]): Promise<DockerCommandResult> => {
+          const result = await dockerCommand(dockerArgs, EXECUTION_ENVIRONMENT_INSTALL_TIMEOUT_MS, 128 * 1024);
+          return { code: result.code ?? 1, stdout: result.stdout, stderr: "" };
+        };
+        if (!options.onStage) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        installerBroker = await startExecutionEnvironmentInstallerBroker({
+          containerName,
+          workspaceKey: claim.workspaceKey,
+          workItemId: claim.workItemId ?? undefined,
+          ownerWorkerId: claim.workerId,
+          baseImageRef: options.image,
+          baseImageDigest,
+          builderNetwork: options.network,
+          initialRevision: inheritedEnvironment.revision,
+          initialImageRef: inheritedEnvironment.revision > 0 ? inheritedEnvironment.image : null,
+          initialImageDigest: inheritedEnvironment.imageDigest,
+          initialIdentity: inheritedEnvironment.identity,
+          onInstallRequested: async (request) => {
+            await options.onStage!(
+              claim,
+              "environment.install.requested",
+              JSON.stringify({ expectedRevision: request.expectedRevision, workspaceKey: request.workspaceKey }),
+            );
+          },
+          onInstallFailed: async (request) => {
+            await options.onStage!(
+              claim,
+              "environment.install.failed",
+              JSON.stringify({
+                expectedRevision: request.expectedRevision,
+                workspaceKey: request.workspaceKey,
+                errorCode: request.errorCode,
+              }),
+            );
+          },
+          dockerCommand: installerDockerCommand,
+          onSnapshot: async (snapshot) => {
+            await options.onStage!(claim, "environment.snapshot.created", JSON.stringify(snapshot));
+          },
+        });
+      }
 
       const workerGroupId = typeof process.getgid === "function" && process.getgid() > 0 ? process.getgid() : 10001;
       const args = buildAgentDockerArgs({
-        image: options.image,
+        image: inheritedEnvironment.image,
         containerName,
         ...(/^[a-f0-9-]{36}$/.test(claim.taskId) && /^[a-f0-9-]{36}$/.test(claim.runId)
           ? { taskLabels: { taskId: claim.taskId, runId: claim.runId, fencing: claim.fencing } }
@@ -632,6 +755,12 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         commandArgs,
         runtimeStatePath,
         runtimeStateTarget,
+        ...(installerBroker
+          ? {
+              installerSocketDirPath: installerBroker.socketDirPath,
+              installerHelperPath: installerBroker.helperPath,
+            }
+          : {}),
       });
       if (backend === "claude") {
         // Docker entrypoint is the Claude CLI for Claude-specific images.
@@ -784,7 +913,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           claim.validationSnapshot ?? [],
           signal,
           {
-            image: options.image,
+            image: installerBroker?.current().imageRef ?? inheritedEnvironment.image,
             containerNamePrefix: `task-${createHash("sha256").update(`${claim.taskId}:${claim.runId}`).digest("hex").slice(0, 20)}`,
             ...(workspacePermissionModel === "single-uid-v2"
               ? { runAsUid: workerUid, runAsGid: workerGid }
@@ -796,12 +925,15 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           .update(JSON.stringify(claim.validationSnapshot ?? []))
           .digest("hex")
           .slice(0, 16);
-        const verificationEnvironmentIdentity = [
-          `worker:${claim.workerId}`,
-          `backend:${backend}`,
-          `profile:${runtimeProfile ?? "legacy"}`,
-          `image:${options.image}`,
-        ].join("|");
+        const verificationEnvironmentIdentity =
+          installerBroker?.current().identity ??
+          inheritedEnvironment.identity ??
+          [
+            `worker:${claim.workerId}`,
+            `backend:${backend}`,
+            `profile:${runtimeProfile ?? "legacy"}`,
+            `image:${inheritedEnvironment.image}`,
+          ].join("|");
         const verifierIdentity = `team-skill-hub-worker@1|policy:${validationPolicyHash}`;
         verificationResults = rawVerification.map((verification) => ({
           ...verification,
@@ -830,6 +962,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           ? { result, executionOutcome }
           : result;
     } finally {
+      if (installerBroker) await installerBroker.close();
       if (generatedConfigDir) rmSync(generatedConfigDir, { recursive: true, force: true });
     }
   };

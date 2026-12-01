@@ -611,6 +611,110 @@ test("configured reviewerExpertId dispatches a read-only reviewer task and recor
   }
 });
 
+test("review inherits Agent environment changes and rework Agent inherits Review-installed packages", async () => {
+  const f = fixture("reviewer");
+  try {
+    const workspace = f.works.getWorkspaceForResource(f.attemptId, "workspace")!;
+    const agentEnvironment = f.works.advanceWorkspaceExecutionEnvironment(
+      workspace.workspaceId,
+      "worker-1",
+      0,
+      {
+        baseImageRef: "team-skill-hub-expert-codex:0.1.1",
+        baseImageDigest: "sha256:" + "1".repeat(64),
+        imageRef: "team-skill-hub-env:review-r1",
+        imageDigest: "sha256:" + "2".repeat(64),
+        packages: ["libssl-dev"],
+      },
+      20,
+    );
+
+    installReview(f.works, f.workId);
+    const scheduler = new WorkDagScheduler(f.works, createExpertTaskDagAdapters(f.works, f.tasks, f.dispatch));
+    assert.equal(await scheduler.runOne(f.workId, "alice", "team", "hub", 30), true);
+    const execution = f.works.listDagExecutions(f.workId).find((item) => item.nodeId === "review")!;
+    const reviewTask = f.tasks.getByIdempotency("alice", "team", "dag:" + execution.idempotencyKey)!;
+    assert.equal(reviewTask.environmentRevision, agentEnvironment.revision);
+    assert.equal(reviewTask.environmentImage, agentEnvironment.imageRef);
+    assert.equal(reviewTask.environmentIdentity, agentEnvironment.identity);
+
+    const reviewClaim = f.tasks.claim("worker-1", 31, 1000, "reviewer", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
+    assert.equal(reviewClaim.environmentRevision, agentEnvironment.revision);
+    assert.equal(reviewClaim.environmentImage, agentEnvironment.imageRef);
+
+    const reviewEnvironment = f.works.advanceWorkspaceExecutionEnvironment(
+      workspace.workspaceId,
+      "worker-1",
+      agentEnvironment.revision,
+      {
+        baseImageRef: agentEnvironment.baseImageRef!,
+        baseImageDigest: agentEnvironment.baseImageDigest!,
+        imageRef: "team-skill-hub-env:review-r2",
+        imageDigest: "sha256:" + "3".repeat(64),
+        packages: ["clang-tidy"],
+      },
+      32,
+    );
+    assert.deepEqual(reviewEnvironment.packages, ["libssl-dev", "clang-tidy"]);
+
+    f.tasks.complete(reviewClaim, JSON.stringify({ decision: "rework", reason: "fix review issue" }), 33);
+    assert.equal(await scheduler.reconcileOne(f.workId, "alice", "team", "hub", 34), true);
+    assert.equal(f.works.getWorkInternal(f.workId).status, "rework");
+
+    const nextInput = f.works.getDagPlannerInput(f.workId);
+    const nextGraph: DagGraph = {
+      nodes: [
+        {
+          id: "agent-rework-env",
+          kind: "agent",
+          capability: "analysis",
+          subject: null,
+          resource: "workspace",
+          mutates: false,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    };
+    const proposal = f.works.submitDagProposal(
+      {
+        workItemId: f.workId,
+        principalId: "alice",
+        scope: "team",
+        expectedWorkRevision: nextInput.frozen.workRevision,
+        expectedDagRevision: nextInput.frozen.dagRevision,
+        expectedRequirementRevision: nextInput.frozen.requirementRevision,
+        plannerIdentity: "p",
+        plannerVersion: "1",
+        plannerInputDigest: nextInput.digest,
+        reasonCode: "review_rework",
+        graph: nextGraph,
+      },
+      40,
+    );
+    assert.equal(proposal.status, "accepted");
+    assert.equal(await scheduler.runOne(f.workId, "alice", "team", "hub", 41), true);
+
+    const reworkClaim = f.tasks.claim("worker-1", 42, 1000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
+    assert.equal(reworkClaim.environmentRevision, reviewEnvironment.revision);
+    assert.equal(reworkClaim.environmentImage, reviewEnvironment.imageRef);
+    assert.equal(reworkClaim.environmentImageDigest, reviewEnvironment.imageDigest);
+    assert.equal(reworkClaim.environmentIdentity, reviewEnvironment.identity);
+    assert.equal(reworkClaim.workspaceKey, workspace.workspaceKey);
+  } finally {
+    f.works.close();
+    f.tasks.close();
+    f.experts.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test("agent review result is rejected when the reviewed subject changes before reconciliation", async () => {
   const f = fixture("reviewer");
   try {

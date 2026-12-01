@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildAgentDockerArgs } from "../src/expert-platform/agent-container-executor.js";
 
-test("Docker Codex executor builds a constrained read-only invocation", () => {
+test("Docker Codex executor builds a constrained writable-rootfs invocation", () => {
   const args = buildAgentDockerArgs({
     image: "team-skill-hub-expert-worker-prototype",
     sourcePath: "/work/repo",
@@ -12,18 +12,10 @@ test("Docker Codex executor builds a constrained read-only invocation", () => {
     envNames: ["OPENAI_API_KEY", "HTTPS_PROXY"],
     commandArgs: ["exec", "--sandbox", "read-only", "--json", "inspect"],
   });
-  assert.deepEqual(args.slice(0, 10), [
-    "run",
-    "--rm",
-    "--init",
-    "--network",
-    "expert-egress",
-    "--read-only",
-    "--user",
-    "10001:988",
-    "--cap-drop",
-    "ALL",
-  ]);
+  assert.deepEqual(args.slice(0, 5), ["run", "--rm", "--init", "--network", "expert-egress"]);
+  assert.ok(!args.includes("--read-only"), "execution rootfs must be writable for runtime dependencies");
+  assert.ok(args.some((arg, index) => arg === "--user" && args[index + 1] === "10001:988"));
+  assert.ok(args.some((arg, index) => arg === "--cap-drop" && args[index + 1] === "ALL"));
   assert.ok(args.includes("type=bind,src=/work/repo,dst=/workspace,readonly"));
   assert.ok(!args.includes("--group-add"), "primary shared GID does not need a duplicate supplemental group");
   assert.ok(args.includes("OPENAI_API_KEY"));
@@ -157,7 +149,7 @@ test("Docker executor rejects unsafe per-task container names", () => {
   );
 });
 
-test("Docker Codex executor makes only workspace writable while root and config mounts remain read-only", () => {
+test("Docker Codex executor keeps config mounts read-only while workspace and rootfs can be writable", () => {
   const args = buildAgentDockerArgs({
     image: "worker",
     sourcePath: "/work/repo",
@@ -169,12 +161,49 @@ test("Docker Codex executor makes only workspace writable while root and config 
     mcpConfigFilePath: "/etc/expert/mcp.json",
     commandArgs: ["exec", "--sandbox", "workspace-write", "--json", "edit"],
   });
-  assert.ok(args.includes("--read-only"), "container rootfs must remain read-only");
+  assert.ok(!args.includes("--read-only"), "container rootfs must be writable");
+  assert.ok(
+    args.includes("/var/tmp:rw,exec,uid=10001,gid=10001,size=32m"),
+    "world-writable /var/tmp must be tmpfs so task scratch cannot enter environment snapshots",
+  );
   assert.ok(args.includes("type=bind,src=/work/repo,dst=/workspace"));
   assert.ok(!args.includes("type=bind,src=/work/repo,dst=/workspace,readonly"));
   assert.ok(args.includes("type=bind,src=/etc/expert/auth.json,dst=/run/codex-auth.json,readonly"));
   assert.ok(args.includes("type=bind,src=/etc/expert/config.toml,dst=/run/codex-config.toml,readonly"));
   assert.ok(args.includes("type=bind,src=/etc/expert/mcp.json,dst=/run/expert-mcp.json,readonly"));
+});
+
+test("dynamic installer mount retains only minimal package-manager capabilities and review scratch", () => {
+  const args = buildAgentDockerArgs({
+    image: "worker",
+    sourcePath: "/work/repo",
+    workspaceAccess: "read-only",
+    network: "expert-egress",
+    primaryGroupId: 988,
+    runAsUid: 999,
+    runAsGid: 988,
+    envNames: [],
+    installerSocketDirPath: "/run/worker/install-123",
+    installerHelperPath: "/run/worker/install-123/skillhub-install-package",
+    commandArgs: ["exec", "review"],
+  } as any);
+
+  assert.ok(!args.includes("--read-only"));
+  assert.ok(args.includes("type=bind,src=/run/worker/install-123,dst=/run/team-skill-hub-installer,readonly"));
+  assert.ok(
+    args.includes(
+      "type=bind,src=/run/worker/install-123/skillhub-install-package,dst=/usr/local/bin/skillhub-install-package,readonly",
+    ),
+  );
+  for (const capability of ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID", "SETFCAP"]) {
+    assert.ok(args.some((arg, index) => arg === "--cap-add" && args[index + 1] === capability));
+  }
+  assert.ok(!args.includes("--privileged"));
+  assert.ok(
+    !args.includes("no-new-privileges"),
+    "installer-enabled containers must leave container-level NNP off so root docker exec can run apt/dpkg",
+  );
+  assert.ok(args.includes("/workbuild:rw,exec,uid=999,gid=988,size=256m"));
 });
 
 test("Docker executor bind-mounts only an explicit runtime session directory", () => {

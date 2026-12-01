@@ -15,6 +15,10 @@ import {
 import { createGitChangeRequestProvider } from "./git-change-request-provider.js";
 import type { ChangeRequestProvider } from "./change-request-provider.js";
 import { assertWorkspaceProcessIdentity, supportsSingleUidWorkspace } from "./workspace-process-identity.js";
+import {
+  cleanupExecutionEnvironmentImages,
+  cleanupOrphanedExecutionEnvironmentImages,
+} from "./execution-environment-installer.js";
 
 interface ClosableRemoteWorkerClient extends RemoteWorkerClient {
   close(): void;
@@ -30,6 +34,13 @@ export interface ExpertWorkerRuntimeDependencies {
     credentials: ExpertWorkerRuntimeConfig["gitCredentialConfigs"],
   ) => ChangeRequestProvider;
   workerIdentity?: { uid: number; gid: number };
+  cleanupExecutionEnvironment?: (workspaceKey: string) => Promise<void>;
+  cleanupOrphanedExecutionEnvironment?: (input: {
+    repositoryRoot: string;
+    ownerWorkerId: string;
+    now?: number;
+    ttlMs?: number;
+  }) => Promise<string[]>;
 }
 
 export function workspacePermissionModelsForWorkerIdentity(identity: {
@@ -48,6 +59,14 @@ export function createExpertWorkerRuntime(
     gid: typeof process.getgid === "function" ? process.getgid() : 0,
   };
   const supportedWorkspacePermissionModels = workspacePermissionModelsForWorkerIdentity(workerIdentity);
+  const environmentGc =
+    dependencies.cleanupOrphanedExecutionEnvironment ??
+    (dependencies.createClient
+      ? null
+      : (input: { repositoryRoot: string; ownerWorkerId: string; now?: number; ttlMs?: number }) =>
+          cleanupOrphanedExecutionEnvironmentImages(input));
+  const environmentGcIntervalMs = 10 * 60 * 1000;
+  let lastEnvironmentGcAt = 0;
   const tls =
     config.tlsCaPath && config.tlsCertPath && config.tlsKeyPath
       ? {
@@ -91,6 +110,31 @@ export function createExpertWorkerRuntime(
     await client.reportTaskStage?.(claim, stage, details ?? "", activity);
   };
 
+  const onStage: NonNullable<DockerAgentExecutorOptions["onStage"]> = async (claim, stage, details) => {
+    const authoritative =
+      stage === "workspace.ready" ||
+      stage === "environment.install.requested" ||
+      stage === "environment.snapshot.created";
+    if (authoritative) {
+      if (!client.reportTaskStage) throw new Error("AUTHORITATIVE_STAGE_REPORT_UNAVAILABLE");
+      let lastError: unknown;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          await client.reportTaskStage(claim, stage, details);
+          return;
+        } catch (error) {
+          lastError = error;
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error("AUTHORITATIVE_STAGE_REPORT_FAILED");
+    }
+    try {
+      await client.reportTaskStage?.(claim, stage, details);
+    } catch {
+      /* Best effort; failed environment-release reports are recovered by the Hub lease TTL. */
+    }
+  };
+
   const executor =
     dependencies.createExecutor?.({
       image: config.dockerImage,
@@ -115,18 +159,7 @@ export function createExpertWorkerRuntime(
       verificationTmpfsMb: config.verificationTmpfsMb ?? 1024,
       ...(config.taskIdleTimeoutMs !== undefined ? { idleTimeoutMs: config.taskIdleTimeoutMs } : {}),
       onActivity,
-      onStage: async (claim, stage, details) => {
-        if (stage === "workspace.ready") {
-          if (!client.reportTaskStage) throw new Error("WORKSPACE_REPORT_UNAVAILABLE");
-          await client.reportTaskStage(claim, stage, details);
-          return;
-        }
-        try {
-          await client.reportTaskStage?.(claim, stage, details);
-        } catch {
-          /* Best effort */
-        }
-      },
+      onStage,
     }) ??
     createDockerAgentExecutor({
       image: config.dockerImage,
@@ -151,18 +184,7 @@ export function createExpertWorkerRuntime(
       verificationTmpfsMb: config.verificationTmpfsMb ?? 1024,
       ...(config.taskIdleTimeoutMs !== undefined ? { idleTimeoutMs: config.taskIdleTimeoutMs } : {}),
       onActivity,
-      onStage: async (claim, stage, details) => {
-        if (stage === "workspace.ready") {
-          if (!client.reportTaskStage) throw new Error("WORKSPACE_REPORT_UNAVAILABLE");
-          await client.reportTaskStage(claim, stage, details);
-          return;
-        }
-        try {
-          await client.reportTaskStage?.(claim, stage, details);
-        } catch {
-          /* Best effort */
-        }
-      },
+      onStage,
     });
 
   const preparePublication = dependencies.preparePublication ?? prepareGitPublication;
@@ -263,28 +285,46 @@ export function createExpertWorkerRuntime(
 
   return {
     runOnce: async () => {
+      const now = Date.now();
+      if (environmentGc && now - lastEnvironmentGcAt >= environmentGcIntervalMs) {
+        lastEnvironmentGcAt = now;
+        try {
+          await environmentGc({
+            repositoryRoot: config.repositoryRoot,
+            ownerWorkerId: config.workerId,
+            now,
+          });
+        } catch {
+          /* Best effort: terminal cleanup remains authoritative and GC retries on a later interval. */
+        }
+      }
       if (await runPublicationOperation()) return true;
       if (await runChangeRequestOperation()) return true;
       if (client.claimWorkspaceCleanup && client.completeWorkspaceCleanup) {
         const cleanup = await client.claimWorkspaceCleanup(config.workerId);
         if (cleanup) {
           try {
-            assertWorkspaceProcessIdentity(
-              {
-                permissionModel: cleanup.permissionModel,
-                ownerUid: cleanup.ownerUid,
-                ownerGid: cleanup.ownerGid,
-              },
-              workerIdentity,
-            );
+            if (cleanup.removeWorkspace) {
+              assertWorkspaceProcessIdentity(
+                {
+                  permissionModel: cleanup.permissionModel,
+                  ownerUid: cleanup.ownerUid,
+                  ownerGid: cleanup.ownerGid,
+                },
+                workerIdentity,
+              );
+            }
             const workerGroupId =
               typeof process.getgid === "function" && process.getgid() > 0 ? process.getgid() : 10001;
-            await removeWorkspaceDirectory(config.repositoryRoot, cleanup.workspaceKey, {
-              image: config.dockerImage,
-              workerGroupId,
-              permissionModel: cleanup.permissionModel,
-              workerUid: workerIdentity.uid,
-            });
+            await (dependencies.cleanupExecutionEnvironment ?? cleanupExecutionEnvironmentImages)(cleanup.workspaceKey);
+            if (cleanup.removeWorkspace) {
+              await removeWorkspaceDirectory(config.repositoryRoot, cleanup.workspaceKey, {
+                image: config.dockerImage,
+                workerGroupId,
+                permissionModel: cleanup.permissionModel,
+                workerUid: workerIdentity.uid,
+              });
+            }
             await client.completeWorkspaceCleanup(cleanup, true);
           } catch (error) {
             const raw = error instanceof Error ? error.message : "WORKSPACE_CLEANUP_FAILED";

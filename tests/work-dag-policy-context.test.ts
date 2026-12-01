@@ -223,6 +223,75 @@ test("policy context prefers caller backend when explicit expert and repository 
   }
 });
 
+test("policy context auto routing selects a workspace-write deployment for code-change workflows", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-workspace-access-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const workStore = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({
+      id: "ota",
+      displayName: "OTA",
+      capabilities: ["ota"],
+      keywords: ["ota"],
+      active: true,
+    });
+    const common = {
+      expertId: "ota",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo.git", branch: "main" }],
+      principals: ["alice"],
+      active: true,
+      executor: {
+        backend: "claude" as const,
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "anthropic-messages" as const,
+          allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"],
+        },
+      },
+    };
+    experts.putDeployment({ ...common, id: "ota-ro", runtimeProfile: "claude-readonly" });
+    experts.putDeployment({ ...common, id: "ota-rw", runtimeProfile: "claude-workspace-write" });
+
+    const work = workStore.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "policy-workspace-access",
+      sourceType: "mcp",
+      sourceScope: "claude-code_2.1.333 (sdk-cli)/session-1",
+      sourceRef: "request-1",
+      title: "Fix OTA",
+      description: "在 OTA 仓库实现 CRC 查表",
+      workflowId: "feature-change",
+    });
+    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
+    const resolver = new WorkDagPolicyContextResolver(
+      workStore,
+      new ExpertDispatchService(experts, tasks),
+      experts,
+      tasks,
+    );
+
+    const context = resolver.resolve(work, workflow);
+
+    assert.equal(context.routingIssue, undefined);
+    assert.equal(context.deployment?.expertId, "ota");
+    assert.equal(context.deployment?.deploymentId, "ota-rw");
+    assert.equal(context.deployment?.runtimeProfile, "claude-workspace-write");
+    assert.equal(context.repository?.repositoryId, "repo");
+    assert.deepEqual(context.executorCapabilities.agent, ["*"]);
+  } finally {
+    workStore.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("policy context auto routing follows current RequirementSnapshot before original request", () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-policy-requirement-routing-"));
   const file = join(dir, "runtime.db");

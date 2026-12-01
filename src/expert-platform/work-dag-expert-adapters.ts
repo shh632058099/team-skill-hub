@@ -1,7 +1,12 @@
 import { createHash } from "node:crypto";
 import type { ExpertDispatchService, ResolvedDispatch } from "./expert-dispatch-service.js";
-import type { ExpertTaskStore, TaskRecord } from "./task-store.js";
-import type { WorkAttemptRecord, WorkItemRecord, WorkOrchestrationStore } from "./work-orchestration-store.js";
+import type { ExpertTaskStore, TaskExecutionEnvironmentOverride, TaskRecord } from "./task-store.js";
+import type {
+  WorkAttemptRecord,
+  WorkItemRecord,
+  WorkOrchestrationStore,
+  WorkspaceRecord,
+} from "./work-orchestration-store.js";
 import type { VerificationPolicyStep } from "./verification-policy.js";
 import { normalizeVerificationPolicy } from "./verification-policy.js";
 import {
@@ -16,6 +21,26 @@ import { agentOutcomeProtocolInstructions } from "./agent-execution-outcome.js";
 
 function nodeWorkspaceAccess(context: WorkDagExecutionContext): "read-only" | "read-write" {
   return context.node.mutates ? "read-write" : "read-only";
+}
+
+function workspaceExecutionEnvironment(
+  workspace: WorkspaceRecord | null | undefined,
+): TaskExecutionEnvironmentOverride | undefined {
+  if (
+    !workspace ||
+    workspace.environmentRevision < 1 ||
+    !workspace.environmentImage ||
+    !workspace.environmentImageDigest ||
+    !workspace.environmentIdentity
+  ) {
+    return undefined;
+  }
+  return {
+    revision: workspace.environmentRevision,
+    image: workspace.environmentImage,
+    imageDigest: workspace.environmentImageDigest,
+    identity: workspace.environmentIdentity,
+  };
 }
 
 function preferredBackend(work: WorkItemRecord): "claude" | "codex" | undefined {
@@ -218,6 +243,13 @@ class ExpertTaskDagAdapterBase {
     protected readonly dispatch: ExpertDispatchService,
   ) {}
 
+  protected workspaceForAttempt(attempt: WorkAttemptRecord, resourceKey: string): WorkspaceRecord | null {
+    if (resourceKey === "workspace") {
+      return attempt.workspaceId ? this.workStore.getWorkspace(attempt.workspaceId) : null;
+    }
+    return this.workStore.getWorkspaceForResource(attempt.workAttemptId, resourceKey);
+  }
+
   protected taskMatchesResource(
     context: WorkDagExecutionContext,
     attempt: WorkAttemptRecord,
@@ -225,11 +257,7 @@ class ExpertTaskDagAdapterBase {
   ): boolean {
     const resource = repositoryResource(context);
     if (task.repositoryId !== (resource.repositoryId ?? null)) return false;
-    const workspace =
-      this.workStore.getWorkspaceForResource(attempt.workAttemptId, resource.resourceKey) ??
-      (resource.resourceKey === "workspace" && attempt.workspaceId
-        ? this.workStore.getWorkspace(attempt.workspaceId)
-        : null);
+    const workspace = this.workspaceForAttempt(attempt, resource.resourceKey);
     if (!workspace) return false;
     return task.workspaceKey === workspace.workspaceKey;
   }
@@ -310,7 +338,7 @@ class ExpertTaskDagAdapterBase {
         nodeWorkspaceAccess(context),
       );
       const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
-      if (!this.workStore.getWorkspaceForResource(attempt.workAttemptId, resource.resourceKey)) {
+      if (!this.workspaceForAttempt(attempt, resource.resourceKey)) {
         this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
           resourceKey: resource.resourceKey,
           repositoryId: resolved.repositoryId,
@@ -356,7 +384,7 @@ class ExpertTaskDagAdapterBase {
       },
     );
     const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
-    if (!this.workStore.getWorkspaceForResource(attempt.workAttemptId, resource.resourceKey)) {
+    if (!this.workspaceForAttempt(attempt, resource.resourceKey)) {
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
         resourceKey: resource.resourceKey,
         repositoryId: resolved.repositoryId,
@@ -382,7 +410,7 @@ class ExpertTaskDagAdapterBase {
   ): TaskRecord {
     const resource = repositoryResource(context);
     const workspace =
-      this.workStore.getWorkspaceForResource(attempt.workAttemptId, resource.resourceKey) ??
+      this.workspaceForAttempt(attempt, resource.resourceKey) ??
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
         resourceKey: resource.resourceKey,
         repositoryId: resolved.repositoryId,
@@ -409,6 +437,17 @@ class ExpertTaskDagAdapterBase {
         workflowId: attempt.workflowId,
         workflowVersion: attempt.workflowVersion,
         workspaceKey: workspace.workspaceKey,
+        ...(workspace.environmentRevision > 0 &&
+        workspace.environmentImage &&
+        workspace.environmentImageDigest &&
+        workspace.environmentIdentity
+          ? {
+              environmentRevision: workspace.environmentRevision,
+              environmentImage: workspace.environmentImage,
+              environmentImageDigest: workspace.environmentImageDigest,
+              environmentIdentity: workspace.environmentIdentity,
+            }
+          : {}),
         ...(workspace.ownerWorkerId
           ? {
               workspacePermissionModel: workspace.permissionModel,
@@ -542,11 +581,7 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
     if (!task && !expectsKeyedTask && attempt.taskId) {
       const primary = this.tasks.get(attempt.taskId, context.work.principalId, context.work.scope);
       const resource = repositoryResource(context);
-      const targetWorkspace =
-        this.workStore.getWorkspaceForResource(attempt.workAttemptId, resource.resourceKey) ??
-        (resource.resourceKey === "workspace" && attempt.workspaceId
-          ? this.workStore.getWorkspace(attempt.workspaceId)
-          : null);
+      const targetWorkspace = this.workspaceForAttempt(attempt, resource.resourceKey);
       const canReusePrimary =
         this.taskMatchesResource(context, attempt, primary) && !this.taskHasOtherActiveDagExecution(context, primary);
       if (!canReusePrimary && this.correlationPinsTask(context, primary)) {
@@ -563,6 +598,7 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
           targetWorkspace?.ownerWorkerId ?? undefined,
           agentProblem,
           context.execution.idempotencyKey,
+          workspaceExecutionEnvironment(targetWorkspace),
         );
       } else if (canReusePrimary && primary.status === "failed") {
         this.assertAgentTurnAvailable(attempt);
@@ -573,6 +609,7 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
           Date.now(),
           agentProblem,
           context.execution.idempotencyKey,
+          workspaceExecutionEnvironment(targetWorkspace),
         );
       } else {
         task = submitNew();
@@ -671,10 +708,27 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
         const result = task.verificationResults.find((candidate) => candidate.stepId === step.id);
         return !result || result.status !== "passed";
       });
+      const environmentFailure = task.validationSnapshot
+        .map((step) => ({
+          step,
+          result: task.verificationResults.find((candidate) => candidate.stepId === step.id),
+        }))
+        .find(
+          ({ result }) =>
+            result?.status === "failed" &&
+            (result.exitCode === 127 || result.errorCode === "VERIFICATION_PROCESS_FAILED"),
+        );
+      const failureSummary = environmentFailure
+        ? `VERIFICATION_ENVIRONMENT:${environmentFailure.step.id}:${
+            environmentFailure.result?.exitCode === 127
+              ? "VERIFICATION_EXIT_127"
+              : (environmentFailure.result?.errorCode ?? "VERIFICATION_PROCESS_FAILED")
+          }`
+        : "VERIFICATION_FAILED";
       if (subject) updateDagSubject(this.workStore, context, subject);
       return {
         status: failed ? "failed" : "succeeded",
-        summary: failed ? "VERIFICATION_FAILED" : "Verification passed",
+        summary: failed ? failureSummary : "Verification passed",
         evidence,
         facts: [{ key: "verification.completed", value: true }],
       };
@@ -853,6 +907,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
               Date.now(),
               reviewProblem,
               context.execution.idempotencyKey,
+              workspaceExecutionEnvironment(workspace),
             );
           } else if (existing.status === "succeeded" && existing.runId) {
             existing = this.tasks.scheduleContinuation(
@@ -863,6 +918,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
               workspace.ownerWorkerId ?? undefined,
               reviewProblem,
               context.execution.idempotencyKey,
+              workspaceExecutionEnvironment(workspace),
             );
           }
           return existing;
@@ -879,6 +935,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
                 Date.now(),
                 reviewProblem,
                 context.execution.idempotencyKey,
+                workspaceExecutionEnvironment(workspace),
               );
             }
             return this.tasks.scheduleContinuation(
@@ -889,6 +946,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
               workspace.ownerWorkerId ?? undefined,
               reviewProblem,
               context.execution.idempotencyKey,
+              workspaceExecutionEnvironment(workspace),
             );
           }
         }
@@ -926,6 +984,17 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         workflowId: attempt.workflowId,
         workflowVersion: attempt.workflowVersion,
         workspaceKey: workspace.workspaceKey,
+        ...(workspace.environmentRevision > 0 &&
+        workspace.environmentImage &&
+        workspace.environmentImageDigest &&
+        workspace.environmentIdentity
+          ? {
+              environmentRevision: workspace.environmentRevision,
+              environmentImage: workspace.environmentImage,
+              environmentImageDigest: workspace.environmentImageDigest,
+              environmentIdentity: workspace.environmentIdentity,
+            }
+          : {}),
         ...(workspace.ownerWorkerId
           ? {
               workspacePermissionModel: workspace.permissionModel,

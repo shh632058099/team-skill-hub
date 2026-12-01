@@ -5,7 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { runVerificationPolicy } from "../src/expert-platform/verification-runner.js";
 
-test("verification runner executes steps only through an isolated read-only Docker container", async () => {
+test("verification runner executes steps with writable rootfs but isolated read-only workspace", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "verification-runner-"));
   try {
     const calls: string[][] = [];
@@ -49,7 +49,7 @@ test("verification runner executes steps only through an isolated read-only Dock
       assert.deepEqual(args.slice(0, 4), ["run", "--rm", "--name", args[3]!]);
       assert.ok(args.includes("--network"));
       assert.equal(args[args.indexOf("--network") + 1], "none");
-      assert.ok(args.includes("--read-only"));
+      assert.ok(!args.includes("--read-only"), "verification rootfs must be writable");
       assert.ok(args.some((arg, index) => arg === "--user" && args[index + 1] === "10001:988"));
       assert.ok(!args.includes("--group-add"));
       assert.ok(args.includes("/home/expert:rw,uid=10001,gid=988,size=64m"));

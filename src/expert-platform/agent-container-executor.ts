@@ -52,6 +52,8 @@ export interface AgentDockerConfig {
   mcpConfigFilePath?: string;
   runtimeStatePath?: string;
   runtimeStateTarget?: string;
+  installerSocketDirPath?: string;
+  installerHelperPath?: string;
   commandArgs: readonly string[];
 }
 
@@ -130,6 +132,19 @@ export function buildAgentDockerArgs(config: AgentDockerConfig): string[] {
     throw new Error("INVALID_RUNTIME_STATE_TARGET");
   if ((config.runtimeStatePath === undefined) !== (config.runtimeStateTarget === undefined))
     throw new Error("INVALID_RUNTIME_STATE_MOUNT");
+  if ((config.installerSocketDirPath === undefined) !== (config.installerHelperPath === undefined)) {
+    throw new Error("INVALID_INSTALLER_MOUNT");
+  }
+  if (
+    config.installerSocketDirPath &&
+    (!path.isAbsolute(config.installerSocketDirPath) ||
+      config.installerSocketDirPath === path.parse(config.installerSocketDirPath).root ||
+      !config.installerHelperPath ||
+      !path.isAbsolute(config.installerHelperPath) ||
+      path.dirname(config.installerHelperPath) !== path.resolve(config.installerSocketDirPath))
+  ) {
+    throw new Error("INVALID_INSTALLER_MOUNT");
+  }
   if (config.envNames.some((name) => !isAllowedEnvName(name))) {
     throw new Error("INVALID_ENV_NAME");
   }
@@ -159,7 +174,6 @@ export function buildAgentDockerArgs(config: AgentDockerConfig): string[] {
     "--init",
     "--network",
     config.network,
-    "--read-only",
     ...(hasRunAsIdentity
       ? ["--user", `${runUid}:${runGid}`]
       : config.primaryGroupId !== undefined
@@ -172,8 +186,23 @@ export function buildAgentDockerArgs(config: AgentDockerConfig): string[] {
       : []),
     "--cap-drop",
     "ALL",
-    "--security-opt",
-    "no-new-privileges",
+    ...(config.installerSocketDirPath
+      ? [
+          "--cap-add",
+          "CHOWN",
+          "--cap-add",
+          "DAC_OVERRIDE",
+          "--cap-add",
+          "FOWNER",
+          "--cap-add",
+          "SETUID",
+          "--cap-add",
+          "SETGID",
+          "--cap-add",
+          "SETFCAP",
+        ]
+      : []),
+    ...(!config.installerSocketDirPath ? ["--security-opt", "no-new-privileges"] : []),
     "--pids-limit",
     "128",
     "--memory",
@@ -188,9 +217,22 @@ export function buildAgentDockerArgs(config: AgentDockerConfig): string[] {
     "--tmpfs",
     `/tmp:rw,exec,uid=${runUid},gid=${runGid},size=32m`,
     "--tmpfs",
+    `/var/tmp:rw,exec,uid=${runUid},gid=${runGid},size=32m`,
+    ...(config.workspaceAccess === "read-only"
+      ? ["--tmpfs", `/workbuild:rw,exec,uid=${runUid},gid=${runGid},size=256m`]
+      : []),
+    "--tmpfs",
     `/home/expert:rw,uid=${runUid},gid=${runGid},size=64m`,
     ...(config.runtimeStatePath && config.runtimeStateTarget
       ? ["--mount", `type=bind,src=${config.runtimeStatePath},dst=${config.runtimeStateTarget}`]
+      : []),
+    ...(config.installerSocketDirPath && config.installerHelperPath
+      ? [
+          "--mount",
+          `type=bind,src=${config.installerSocketDirPath},dst=/run/team-skill-hub-installer,readonly`,
+          "--mount",
+          `type=bind,src=${config.installerHelperPath},dst=/usr/local/bin/skillhub-install-package,readonly`,
+        ]
       : []),
     "--env",
     "HOME=/home/expert",

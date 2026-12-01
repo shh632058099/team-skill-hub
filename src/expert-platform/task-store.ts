@@ -54,6 +54,36 @@ export type TaskExecutionKind = "agent" | "verification";
 export type TaskWorkspaceAccess = "read-only" | "read-write";
 export type TaskWorkspacePermissionModel = "shared-gid-v1" | "single-uid-v2";
 
+export type TaskExecutionEnvironmentOverride = {
+  revision: number;
+  image: string;
+  imageDigest: string;
+  identity: string;
+};
+
+function normalizeTaskExecutionEnvironmentOverride(
+  value: TaskExecutionEnvironmentOverride | undefined,
+): TaskExecutionEnvironmentOverride | null {
+  if (!value) return null;
+  const image = value.image.trim();
+  const imageDigest = value.imageDigest.trim();
+  const identity = value.identity.trim();
+  if (
+    !Number.isSafeInteger(value.revision) ||
+    value.revision < 1 ||
+    !image ||
+    image.length > 500 ||
+    /[\r\n\0]/.test(image) ||
+    !/^sha256:[a-f0-9]{64}$/.test(imageDigest) ||
+    !identity ||
+    identity.length > 1000 ||
+    /[\r\n\0]/.test(identity)
+  ) {
+    throw new Error("INVALID_EXECUTION_ENVIRONMENT");
+  }
+  return { revision: value.revision, image, imageDigest, identity };
+}
+
 export type Submission = {
   principalId: string;
   scope: string;
@@ -77,6 +107,10 @@ export type Submission = {
   workspacePermissionModel?: TaskWorkspacePermissionModel;
   workspaceOwnerUid?: number;
   workspaceOwnerGid?: number;
+  environmentRevision?: number;
+  environmentImage?: string;
+  environmentImageDigest?: string;
+  environmentIdentity?: string;
   validationSnapshot?: VerificationPolicyStep[];
   executionKind?: TaskExecutionKind;
   executionWorkspaceAccess?: TaskWorkspaceAccess;
@@ -110,6 +144,10 @@ export type TaskRecord = {
   workspacePermissionModel: TaskWorkspacePermissionModel | null;
   workspaceOwnerUid: number | null;
   workspaceOwnerGid: number | null;
+  environmentRevision: number | null;
+  environmentImage: string | null;
+  environmentImageDigest: string | null;
+  environmentIdentity: string | null;
   validationSnapshot: VerificationPolicyStep[];
   verificationResults: VerificationEvidenceResult[];
   workspaceChangeSummary: WorkspaceChangeSummary | null;
@@ -146,6 +184,7 @@ export type Claim = {
   workerId: string;
   fencing: number;
   problem: string;
+  workItemId?: string | null;
   executionKind?: TaskExecutionKind;
   executionWorkspaceAccess?: TaskWorkspaceAccess | null;
   repositoryId?: string | null;
@@ -159,6 +198,10 @@ export type Claim = {
   workspacePermissionModel?: TaskWorkspacePermissionModel | null;
   workspaceOwnerUid?: number | null;
   workspaceOwnerGid?: number | null;
+  environmentRevision?: number | null;
+  environmentImage?: string | null;
+  environmentImageDigest?: string | null;
+  environmentIdentity?: string | null;
   validationSnapshot?: VerificationPolicyStep[];
   runtimeSessionId?: string | null;
 };
@@ -284,6 +327,10 @@ export class ExpertTaskStore {
     }
     this.ensureTaskColumn("workspace_owner_uid", "INTEGER");
     this.ensureTaskColumn("workspace_owner_gid", "INTEGER");
+    this.ensureTaskColumn("environment_revision", "INTEGER");
+    this.ensureTaskColumn("environment_image", "TEXT");
+    this.ensureTaskColumn("environment_image_digest", "TEXT");
+    this.ensureTaskColumn("environment_identity", "TEXT");
     this.ensureTaskColumn("validation_snapshot_json", "TEXT");
     this.ensureTaskColumn("verification_results_json", "TEXT");
     this.ensureTaskColumn("workspace_change_summary_json", "TEXT");
@@ -436,6 +483,29 @@ export class ExpertTaskStore {
     const workspacePermissionModel = input.workspacePermissionModel ?? null;
     const workspaceOwnerUid = input.workspaceOwnerUid ?? null;
     const workspaceOwnerGid = input.workspaceOwnerGid ?? null;
+    const environmentRevision = input.environmentRevision ?? null;
+    const environmentImage = input.environmentImage?.trim() || null;
+    const environmentImageDigest = input.environmentImageDigest?.trim() || null;
+    const environmentIdentity = input.environmentIdentity?.trim() || null;
+    const hasEnvironment = [environmentRevision, environmentImage, environmentImageDigest, environmentIdentity].some(
+      (value) => value !== null,
+    );
+    if (
+      hasEnvironment &&
+      (!input.workspaceKey ||
+        !Number.isSafeInteger(environmentRevision) ||
+        Number(environmentRevision) < 1 ||
+        !environmentImage ||
+        environmentImage.length > 500 ||
+        /[\r\n\0]/.test(environmentImage) ||
+        !environmentImageDigest ||
+        !/^sha256:[a-f0-9]{64}$/.test(environmentImageDigest) ||
+        !environmentIdentity ||
+        environmentIdentity.length > 1000 ||
+        /[\r\n\0]/.test(environmentIdentity))
+    ) {
+      throw new Error("INVALID_EXECUTION_ENVIRONMENT");
+    }
     if (
       (workspacePermissionModel !== null &&
         workspacePermissionModel !== "shared-gid-v1" &&
@@ -480,6 +550,10 @@ export class ExpertTaskStore {
           workspacePermissionModel,
           workspaceOwnerUid,
           workspaceOwnerGid,
+          environmentRevision,
+          environmentImage,
+          environmentImageDigest,
+          environmentIdentity,
           validationSnapshot,
           ...(snapshot
             ? {
@@ -608,6 +682,13 @@ export class ExpertTaskStore {
           JSON.stringify(validationSnapshot),
           Date.now(),
         );
+      if (hasEnvironment) {
+        this.db
+          .prepare(
+            "UPDATE expert_tasks SET environment_revision=?,environment_image=?,environment_image_digest=?,environment_identity=? WHERE task_id=?",
+          )
+          .run(environmentRevision, environmentImage, environmentImageDigest, environmentIdentity, taskId);
+      }
       this.event(taskId, null, "queued");
       const sessionTask = activeSessionTask();
       this.db.exec("COMMIT");
@@ -643,6 +724,11 @@ export class ExpertTaskStore {
         workspaceOwnerUid,
         workspaceOwnerGid,
         validationSnapshot,
+        environmentRevision,
+        environmentImage,
+        environmentImageDigest,
+        environmentIdentity,
+
         verificationResults: [],
         workspaceChangeSummary: null,
         requiredWorkerId: null,
@@ -771,6 +857,7 @@ export class ExpertTaskStore {
         workerId,
         fencing,
         problem: claimProblem,
+        workItemId: row.work_item_id == null ? null : String(row.work_item_id),
         executionKind: (row.execution_kind ?? "agent") as TaskExecutionKind,
         executionWorkspaceAccess:
           row.execution_workspace_access == null
@@ -781,6 +868,10 @@ export class ExpertTaskStore {
         workspacePermissionModel,
         workspaceOwnerUid: row.workspace_owner_uid == null ? null : Number(row.workspace_owner_uid),
         workspaceOwnerGid: row.workspace_owner_gid == null ? null : Number(row.workspace_owner_gid),
+        environmentRevision: row.environment_revision == null ? null : Number(row.environment_revision),
+        environmentImage: row.environment_image == null ? null : String(row.environment_image),
+        environmentImageDigest: row.environment_image_digest == null ? null : String(row.environment_image_digest),
+        environmentIdentity: row.environment_identity == null ? null : String(row.environment_identity),
         validationSnapshot: normalizeVerificationPolicy(
           row.validation_snapshot_json ? JSON.parse(String(row.validation_snapshot_json)) : [],
         ),
@@ -1037,11 +1128,13 @@ export class ExpertTaskStore {
     now = Date.now(),
     problem?: string,
     executionRef?: string,
+    environment?: TaskExecutionEnvironmentOverride,
   ): TaskRecord {
     const workAttemptId = expectedWorkAttemptId.trim();
     if (!workAttemptId || !reason.trim()) throw new Error("INVALID_REQUEST");
     const normalizedProblem = problem?.trim() || null;
     const normalizedExecutionRef = executionRef?.trim() || null;
+    const normalizedEnvironment = normalizeTaskExecutionEnvironmentOverride(environment);
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const row = this.db.prepare("SELECT * FROM expert_tasks WHERE task_id=?").get(taskId) as Row | undefined;
@@ -1050,11 +1143,28 @@ export class ExpertTaskStore {
         throw new Error("STALE_WORK_ATTEMPT");
       }
       if (row.status !== "failed") throw new Error("TASK_RETRY_NOT_ALLOWED");
+      if (
+        normalizedEnvironment &&
+        row.environment_revision != null &&
+        Number(row.environment_revision) > normalizedEnvironment.revision
+      ) {
+        throw new Error("STALE_EXECUTION_ENVIRONMENT");
+      }
       this.db
         .prepare(
-          "UPDATE expert_tasks SET status='queued',result=NULL,run_id=NULL,worker_id=NULL,lease_until=NULL,cancellation_requested=0,execution_problem=COALESCE(?,execution_problem),execution_ref=COALESCE(?,execution_ref),execution_reservation_ref=COALESCE(?,execution_reservation_ref) WHERE task_id=? AND status='failed' AND work_attempt_id=?",
+          "UPDATE expert_tasks SET status='queued',result=NULL,run_id=NULL,worker_id=NULL,lease_until=NULL,cancellation_requested=0,execution_problem=COALESCE(?,execution_problem),execution_ref=COALESCE(?,execution_ref),execution_reservation_ref=COALESCE(?,execution_reservation_ref),environment_revision=COALESCE(?,environment_revision),environment_image=COALESCE(?,environment_image),environment_image_digest=COALESCE(?,environment_image_digest),environment_identity=COALESCE(?,environment_identity) WHERE task_id=? AND status='failed' AND work_attempt_id=?",
         )
-        .run(normalizedProblem, normalizedExecutionRef, normalizedExecutionRef, taskId, workAttemptId);
+        .run(
+          normalizedProblem,
+          normalizedExecutionRef,
+          normalizedExecutionRef,
+          normalizedEnvironment?.revision ?? null,
+          normalizedEnvironment?.image ?? null,
+          normalizedEnvironment?.imageDigest ?? null,
+          normalizedEnvironment?.identity ?? null,
+          taskId,
+          workAttemptId,
+        );
       this.event(taskId, null, "retry_queued");
       const updated = this.db.prepare("SELECT * FROM expert_tasks WHERE task_id=?").get(taskId) as Row;
       this.db.exec("COMMIT");
@@ -1073,12 +1183,14 @@ export class ExpertTaskStore {
     requiredWorkerId?: string,
     problem?: string,
     executionRef?: string,
+    environment?: TaskExecutionEnvironmentOverride,
   ): TaskRecord {
     const runId = expectedRunId.trim();
     if (!runId || !reason.trim()) throw new Error("INVALID_REQUEST");
     const normalizedWorker = requiredWorkerId?.trim() || null;
     const normalizedProblem = problem?.trim() || null;
     const normalizedExecutionRef = executionRef?.trim() || null;
+    const normalizedEnvironment = normalizeTaskExecutionEnvironmentOverride(environment);
     if (normalizedWorker && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(normalizedWorker)) {
       throw new Error("INVALID_WORKER");
     }
@@ -1088,9 +1200,16 @@ export class ExpertTaskStore {
       if (!row) throw new Error("TASK_NOT_FOUND");
       if (row.status !== "succeeded") throw new Error("TASK_CONTINUATION_NOT_ALLOWED");
       if (row.run_id == null || String(row.run_id) !== runId) throw new Error("STALE_RUN");
+      if (
+        normalizedEnvironment &&
+        row.environment_revision != null &&
+        Number(row.environment_revision) > normalizedEnvironment.revision
+      ) {
+        throw new Error("STALE_EXECUTION_ENVIRONMENT");
+      }
       const changed = this.db
         .prepare(
-          "UPDATE expert_tasks SET status='queued',result=NULL,worker_id=NULL,lease_until=NULL,cancellation_requested=0,continuation_count=continuation_count+1,continuation_reason=?,required_worker_id=?,execution_problem=COALESCE(?,execution_problem),execution_ref=COALESCE(?,execution_ref),execution_reservation_ref=COALESCE(?,execution_reservation_ref) WHERE task_id=? AND status='succeeded' AND run_id=?",
+          "UPDATE expert_tasks SET status='queued',result=NULL,worker_id=NULL,lease_until=NULL,cancellation_requested=0,continuation_count=continuation_count+1,continuation_reason=?,required_worker_id=?,execution_problem=COALESCE(?,execution_problem),execution_ref=COALESCE(?,execution_ref),execution_reservation_ref=COALESCE(?,execution_reservation_ref),environment_revision=COALESCE(?,environment_revision),environment_image=COALESCE(?,environment_image),environment_image_digest=COALESCE(?,environment_image_digest),environment_identity=COALESCE(?,environment_identity) WHERE task_id=? AND status='succeeded' AND run_id=?",
         )
         .run(
           reason.trim().slice(0, 200),
@@ -1098,6 +1217,10 @@ export class ExpertTaskStore {
           normalizedProblem,
           normalizedExecutionRef,
           normalizedExecutionRef,
+          normalizedEnvironment?.revision ?? null,
+          normalizedEnvironment?.image ?? null,
+          normalizedEnvironment?.imageDigest ?? null,
+          normalizedEnvironment?.identity ?? null,
           taskId,
           runId,
         );
@@ -1690,6 +1813,16 @@ export class ExpertTaskStore {
     if (!row) throw new Error("STALE_ATTEMPT");
   }
 
+  getActiveClaimTask(claim: Claim, now = Date.now()): TaskRecord {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM expert_tasks WHERE task_id=? AND run_id=? AND worker_id=? AND fencing=? AND status='running' AND lease_until>=?",
+      )
+      .get(claim.taskId, claim.runId, claim.workerId, claim.fencing, now) as Row | undefined;
+    if (!row) throw new Error("STALE_ATTEMPT");
+    return this.fromRow(row);
+  }
+
   /** Accept stage metadata only for the active claimed attempt; no raw model output. */
   recordStage(claim: Claim, stage: string, details = "", now = Date.now()) {
     // Accept only structured stage names and bounded diagnostics. Never persist raw provider logs.
@@ -1836,6 +1969,10 @@ export class ExpertTaskStore {
           : (String(row.workspace_permission_model) as TaskWorkspacePermissionModel),
       workspaceOwnerUid: row.workspace_owner_uid == null ? null : Number(row.workspace_owner_uid),
       workspaceOwnerGid: row.workspace_owner_gid == null ? null : Number(row.workspace_owner_gid),
+      environmentRevision: row.environment_revision == null ? null : Number(row.environment_revision),
+      environmentImage: row.environment_image == null ? null : String(row.environment_image),
+      environmentImageDigest: row.environment_image_digest == null ? null : String(row.environment_image_digest),
+      environmentIdentity: row.environment_identity == null ? null : String(row.environment_identity),
       validationSnapshot: normalizeVerificationPolicy(
         row.validation_snapshot_json ? JSON.parse(String(row.validation_snapshot_json)) : [],
       ),

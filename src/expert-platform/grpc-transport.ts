@@ -64,6 +64,11 @@ interface ClaimTaskResponse {
   workspace_permission_model?: string;
   workspace_owner_uid?: number;
   workspace_owner_gid?: number;
+  environment_revision?: string | number;
+  environment_image?: string;
+  environment_image_digest?: string;
+  environment_identity?: string;
+  work_item_id?: string;
 }
 interface LeaseRequest {
   worker_id: string;
@@ -110,6 +115,7 @@ interface WorkspaceCleanupClaimResponse {
   permission_model?: string;
   owner_uid?: number;
   owner_gid?: number;
+  remove_workspace?: boolean;
 }
 interface WorkspaceCleanupCompleteRequest {
   worker_id: string;
@@ -534,6 +540,11 @@ export async function startExpertWorkerGrpcServer(
                 workspace_permission_model: workspacePermissionModel ?? "",
                 workspace_owner_uid: workspaceOwnerUid ?? 0,
                 workspace_owner_gid: workspaceOwnerGid ?? 0,
+                environment_revision: claim.environmentRevision ?? 0,
+                environment_image: claim.environmentImage ?? "",
+                environment_image_digest: claim.environmentImageDigest ?? "",
+                environment_identity: claim.environmentIdentity ?? "",
+                work_item_id: claim.workItemId ?? "",
               };
             })()
           : { has_task: false },
@@ -717,6 +728,126 @@ export async function startExpertWorkerGrpcServer(
         callback(null, {});
         return;
       }
+      if (call.request.stage === "environment.install.requested") {
+        if (!options.workStore) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        const activeTask = tasks.getActiveClaimTask(claim);
+        const workspaceKey = activeTask.workspaceKey;
+        if (!workspaceKey) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        let report: { expectedRevision?: unknown; workspaceKey?: unknown };
+        try {
+          report = JSON.parse(call.request.details || "{}") as typeof report;
+        } catch {
+          throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        }
+        const expectedRevision = Number(report.expectedRevision);
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || report.workspaceKey !== workspaceKey) {
+          throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        }
+        const workspace = options.workStore.getWorkspaceByKey(workspaceKey);
+        options.workStore.acquireWorkspaceExecutionEnvironmentMutation(
+          workspace.workspaceId,
+          claim.workerId,
+          claim.runId,
+          claim.fencing,
+          expectedRevision,
+        );
+        callback(null, {});
+        return;
+      }
+
+      if (call.request.stage === "environment.install.failed") {
+        if (!options.workStore) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        const activeTask = tasks.getActiveClaimTask(claim);
+        const workspaceKey = activeTask.workspaceKey;
+        if (!workspaceKey) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        let report: { expectedRevision?: unknown; workspaceKey?: unknown };
+        try {
+          report = JSON.parse(call.request.details || "{}") as typeof report;
+        } catch {
+          throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        }
+        const expectedRevision = Number(report.expectedRevision);
+        if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || report.workspaceKey !== workspaceKey) {
+          throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        }
+        const workspace = options.workStore.getWorkspaceByKey(workspaceKey);
+        options.workStore.releaseWorkspaceExecutionEnvironmentMutation(
+          workspace.workspaceId,
+          claim.workerId,
+          claim.runId,
+          claim.fencing,
+          expectedRevision,
+        );
+        callback(null, {});
+        return;
+      }
+
+      if (call.request.stage === "environment.snapshot.created") {
+        if (!options.workStore) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        const activeTask = tasks.getActiveClaimTask(claim);
+        const workspaceKey = activeTask.workspaceKey;
+        if (!workspaceKey) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        let report: {
+          expectedRevision?: unknown;
+          revision?: unknown;
+          workspaceKey?: unknown;
+          baseImageRef?: unknown;
+          baseImageDigest?: unknown;
+          imageRef?: unknown;
+          imageDigest?: unknown;
+          identity?: unknown;
+          packages?: unknown;
+        };
+        try {
+          report = JSON.parse(call.request.details || "{}") as typeof report;
+        } catch {
+          throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        }
+        const expectedRevision = Number(report.expectedRevision);
+        const revision = Number(report.revision);
+        if (
+          !Number.isSafeInteger(expectedRevision) ||
+          expectedRevision < 0 ||
+          revision !== expectedRevision + 1 ||
+          report.workspaceKey !== workspaceKey ||
+          typeof report.baseImageRef !== "string" ||
+          !report.baseImageRef.trim() ||
+          typeof report.baseImageDigest !== "string" ||
+          !/^sha256:[a-f0-9]{64}$/.test(report.baseImageDigest) ||
+          typeof report.imageRef !== "string" ||
+          !report.imageRef.trim() ||
+          typeof report.imageDigest !== "string" ||
+          !/^sha256:[a-f0-9]{64}$/.test(report.imageDigest) ||
+          !Array.isArray(report.packages) ||
+          report.packages.some((item) => typeof item !== "string")
+        ) {
+          throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        }
+        const expectedIdentity =
+          "workspace:" + workspaceKey + "|rev:" + String(revision) + "|image:" + report.imageDigest;
+        if (report.identity !== expectedIdentity) throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        const workspace = options.workStore.getWorkspaceByKey(workspaceKey);
+        const environment = options.workStore.advanceWorkspaceExecutionEnvironment(
+          workspace.workspaceId,
+          claim.workerId,
+          expectedRevision,
+          {
+            baseImageRef: report.baseImageRef,
+            baseImageDigest: report.baseImageDigest,
+            imageRef: report.imageRef,
+            imageDigest: report.imageDigest,
+            packages: report.packages as string[],
+          },
+          Date.now(),
+          { runId: claim.runId, taskFencing: claim.fencing },
+        );
+        if (environment.revision !== revision || environment.identity !== expectedIdentity) {
+          throw new Error("EXECUTION_ENVIRONMENT_STATE_CONFLICT");
+        }
+        callback(null, {});
+        return;
+      }
+
       if (call.request.source_sequence && call.request.source_sequence !== "0") {
         const sequence = Number(call.request.source_sequence);
         tasks.recordActivity(
@@ -760,6 +891,7 @@ export async function startExpertWorkerGrpcServer(
               permission_model: claim.permissionModel,
               owner_uid: claim.ownerUid ?? 0,
               owner_gid: claim.ownerGid ?? 0,
+              remove_workspace: claim.removeWorkspace,
             }
           : { has_cleanup: false },
       );
@@ -1202,6 +1334,18 @@ export class ExpertWorkerClient {
         ? { deploymentSnapshot: parseClaimDeploymentSnapshot(response.deployment_snapshot_json) }
         : {}),
       ...(response.workspace_key ? { workspaceKey: response.workspace_key } : {}),
+      ...(response.work_item_id ? { workItemId: response.work_item_id } : {}),
+      ...(Number(response.environment_revision) > 0 &&
+      response.environment_image &&
+      response.environment_image_digest &&
+      response.environment_identity
+        ? {
+            environmentRevision: Number(response.environment_revision),
+            environmentImage: response.environment_image,
+            environmentImageDigest: response.environment_image_digest,
+            environmentIdentity: response.environment_identity,
+          }
+        : {}),
       ...(response.workspace_permission_model === "shared-gid-v1"
         ? { workspacePermissionModel: "shared-gid-v1" as const, workspaceOwnerUid: null, workspaceOwnerGid: null }
         : response.workspace_permission_model === "single-uid-v2"
@@ -1403,6 +1547,7 @@ export class ExpertWorkerClient {
       permissionModel,
       ownerUid: permissionModel === "single-uid-v2" ? ownerUid : null,
       ownerGid: permissionModel === "single-uid-v2" ? ownerGid : null,
+      removeWorkspace: response.remove_workspace !== false,
       fencing,
     };
   }

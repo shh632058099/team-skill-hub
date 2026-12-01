@@ -70,9 +70,11 @@ function run(env: NodeJS.ProcessEnv, ...args: string[]) {
 
 test("expert image entrypoints preserve shared-group write permissions", () => {
   assert.match(claudeEntrypoint, /umask 0002/);
-  assert.match(claudeEntrypoint, /exec claude "\$@"/);
+  assert.match(claudeEntrypoint, /setpriv --no-new-privs -- claude/);
+  assert.match(claudeDockerfile, /\butil-linux\b/);
   assert.match(codexEntrypoint, /umask 0002/);
-  assert.match(codexEntrypoint, /exec codex "\$@"/);
+  assert.match(codexEntrypoint, /setpriv --no-new-privs -- codex/);
+  assert.match(codexDockerfile, /\butil-linux\b/);
 });
 
 test("Claude and Codex expert images include the common native build toolchain", () => {

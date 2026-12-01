@@ -25,6 +25,10 @@ export interface DispatchInput {
   workspacePermissionModel?: "shared-gid-v1" | "single-uid-v2";
   workspaceOwnerUid?: number;
   workspaceOwnerGid?: number;
+  environmentRevision?: number;
+  environmentImage?: string;
+  environmentImageDigest?: string;
+  environmentIdentity?: string;
   validationSnapshot?: VerificationPolicyStep[];
   executionKind?: TaskExecutionKind;
   executionWorkspaceAccess?: "read-only" | "read-write";
@@ -278,6 +282,10 @@ export class ExpertDispatchService {
       workspacePermissionModel: input.workspacePermissionModel,
       workspaceOwnerUid: input.workspaceOwnerUid,
       workspaceOwnerGid: input.workspaceOwnerGid,
+      environmentRevision: input.environmentRevision,
+      environmentImage: input.environmentImage,
+      environmentImageDigest: input.environmentImageDigest,
+      environmentIdentity: input.environmentIdentity,
       validationSnapshot: input.validationSnapshot,
       executionKind: input.executionKind,
       executionWorkspaceAccess: input.executionWorkspaceAccess,

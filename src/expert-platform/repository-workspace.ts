@@ -237,6 +237,9 @@ export async function prepareRepositoryWorkspace(
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     GIT_TERMINAL_PROMPT: "0",
+    // Code checkouts should not implicitly download arbitrarily large Git LFS objects.
+    // Repositories that need fixture-backed LFS assets can fetch them explicitly in a controlled policy step.
+    GIT_LFS_SKIP_SMUDGE: "1",
     GIT_CONFIG_COUNT: input.gitProxyUrl ? "2" : "1",
     GIT_CONFIG_KEY_0: "http.version",
     GIT_CONFIG_VALUE_0: "HTTP/1.1",

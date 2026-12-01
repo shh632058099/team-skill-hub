@@ -82,6 +82,33 @@ test("workspace permission model selection is durable before owner identity is b
   }
 });
 
+test("execution environment identity is durable through task submission and claim", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-task-env-"));
+  try {
+    const store = new ExpertTaskStore(path.join(dir, "runtime.db"));
+    const task = store.submit({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "env-claim",
+      problem: "build",
+      workspaceKey: "work-env-a1",
+      environmentRevision: 2,
+      environmentImage: "team-skill-hub-env:work-r2",
+      environmentImageDigest: "sha256:" + "3".repeat(64),
+      environmentIdentity: "workspace:work-env-a1|rev:2|image:sha256:" + "3".repeat(64),
+    } as any);
+    assert.equal((task as any).environmentRevision, 2);
+    const claim = store.claim("worker-a", 100, 10)!;
+    assert.equal((claim as any).environmentRevision, 2);
+    assert.equal((claim as any).environmentImage, "team-skill-hub-env:work-r2");
+    assert.equal((claim as any).environmentImageDigest, "sha256:" + "3".repeat(64));
+    assert.equal((claim as any).environmentIdentity, "workspace:work-env-a1|rev:2|image:sha256:" + "3".repeat(64));
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("task execution kind defaults to agent and verification kind is durable through claim", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "expert-task-kind-"));
   try {
@@ -998,15 +1025,26 @@ test("continuation can be pinned to its workspace owner worker", () => {
       workflowId: "work-default",
       workflowVersion: 1,
       workspaceKey: "work-owner-a1",
+      environmentRevision: 1,
+      environmentImage: "team-skill-hub-env:r1",
+      environmentImageDigest: "sha256:" + "1".repeat(64),
+      environmentIdentity: "workspace:work-owner-a1|rev:1|image:sha256:" + "1".repeat(64),
     });
     const first = store.claim("worker-a", 100, 10_000)!;
     store.complete(first, "first result", 200);
 
-    store.scheduleContinuation(task.taskId, first.runId, "verification_failed", 300, "worker-a");
+    store.scheduleContinuation(task.taskId, first.runId, "verification_failed", 300, "worker-a", undefined, undefined, {
+      revision: 2,
+      image: "team-skill-hub-env:r2",
+      imageDigest: "sha256:" + "2".repeat(64),
+      identity: "workspace:work-owner-a1|rev:2|image:sha256:" + "2".repeat(64),
+    });
     assert.equal(store.claim("worker-b", 400, 10_000), null);
     const second = store.claim("worker-a", 401, 10_000)!;
     assert.equal(second.taskId, task.taskId);
     assert.equal(second.workerId, "worker-a");
+    assert.equal(second.environmentRevision, 2);
+    assert.equal(second.environmentImage, "team-skill-hub-env:r2");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -1026,17 +1064,36 @@ test("failed task retry preserves required worker affinity", () => {
       workflowId: "work-default",
       workflowVersion: 1,
       workspaceKey: "work-owner-retry-a1",
+      environmentRevision: 1,
+      environmentImage: "team-skill-hub-env:retry-r1",
+      environmentImageDigest: "sha256:" + "3".repeat(64),
+      environmentIdentity: "workspace:work-owner-retry-a1|rev:1|image:sha256:" + "3".repeat(64),
     });
     store.requireWorker(task.taskId, "worker-a");
     const first = store.claim("worker-a", 100, 10_000)!;
     store.fail(first, "EXECUTION_FAILED", 200);
 
-    const retried = store.requeueForRetry(task.taskId, "attempt-owner-retry", "EXECUTION_FAILED", 300);
+    const retried = store.requeueForRetry(
+      task.taskId,
+      "attempt-owner-retry",
+      "EXECUTION_FAILED",
+      300,
+      undefined,
+      undefined,
+      {
+        revision: 2,
+        image: "team-skill-hub-env:retry-r2",
+        imageDigest: "sha256:" + "4".repeat(64),
+        identity: "workspace:work-owner-retry-a1|rev:2|image:sha256:" + "4".repeat(64),
+      },
+    );
     assert.equal(retried.requiredWorkerId, "worker-a");
     assert.equal(store.claim("worker-b", 400, 10_000), null);
     const second = store.claim("worker-a", 401, 10_000)!;
     assert.equal(second.taskId, task.taskId);
     store.close();
+    assert.equal(second.environmentRevision, 2);
+    assert.equal(second.environmentImage, "team-skill-hub-env:retry-r2");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

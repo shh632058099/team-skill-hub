@@ -140,6 +140,29 @@ test("CMake and CTest template emits isolated build/unit steps and never hides m
     /CONFLICTING_VERIFICATION_CONFIG/,
   );
 });
+test("repository preparation skips automatic Git LFS smudge for code checkouts", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "expert-repository-lfs-skip-"));
+  let observed: NodeJS.ProcessEnv | undefined;
+  try {
+    await assert.rejects(
+      prepareRepositoryWorkspace({
+        id: "repo-lfs-skip",
+        url: "https://example.test/repo.git",
+        branch: "main",
+        root: path.join(root, "workspaces"),
+        runGit: async (_args, _cwd, env) => {
+          observed = { ...env };
+          throw new Error("STOP_AFTER_ENV_CAPTURE");
+        },
+      }),
+      /STOP_AFTER_ENV_CAPTURE/,
+    );
+    assert.equal(observed?.GIT_LFS_SKIP_SMUDGE, "1");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("worker clones configured repositories and refreshes to the configured branch", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "expert-repository-workspace-"));
   try {
