@@ -215,9 +215,9 @@ export function buildAgentDockerArgs(config: AgentDockerConfig): string[] {
       ? ["--mount", `type=bind,src=${config.gitMetadataPath},dst=/workspace/.git,readonly`]
       : []),
     "--tmpfs",
-    `/tmp:rw,exec,uid=${runUid},gid=${runGid},size=32m`,
+    "/tmp:rw,exec,mode=1777,size=32m",
     "--tmpfs",
-    `/var/tmp:rw,exec,uid=${runUid},gid=${runGid},size=32m`,
+    "/var/tmp:rw,exec,mode=1777,size=32m",
     ...(config.workspaceAccess === "read-only"
       ? ["--tmpfs", `/workbuild:rw,exec,uid=${runUid},gid=${runGid},size=256m`]
       : []),

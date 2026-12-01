@@ -41,7 +41,12 @@ test("Docker agent scratch tmpfs permits executing locally built tools and tests
     commandArgs: ["exec", "inspect"],
   });
 
-  assert.ok(args.includes("/tmp:rw,exec,uid=10001,gid=988,size=32m"));
+  assert.ok(args.includes("/tmp:rw,exec,mode=1777,size=32m"));
+  assert.equal(
+    args.some((arg) => arg.startsWith("/tmp:") && (arg.includes("uid=") || arg.includes("gid="))),
+    false,
+    "package-manager scratch must stay root-owned so apt _apt/gpgv sandboxing can complete",
+  );
 });
 
 test("single-uid-v2 agent uses Worker identity, executable scratch, and read-only git metadata", () => {
@@ -63,7 +68,8 @@ test("single-uid-v2 agent uses Worker identity, executable scratch, and read-onl
   assert.ok(!args.includes("--group-add"), "v2 must not inherit supplementary groups");
   assert.ok(args.includes("type=bind,src=/work/repo,dst=/workspace"));
   assert.ok(args.includes("type=bind,src=/work/repo/.git,dst=/workspace/.git,readonly"));
-  assert.ok(args.includes("/tmp:rw,exec,uid=999,gid=988,size=32m"));
+  assert.ok(args.includes("/tmp:rw,exec,mode=1777,size=32m"));
+  assert.ok(args.includes("/var/tmp:rw,exec,mode=1777,size=32m"));
   assert.ok(args.includes("/home/expert:rw,uid=999,gid=988,size=64m"));
   assert.ok(args.some((arg, index) => arg === "--env" && args[index + 1] === "GIT_OPTIONAL_LOCKS=0"));
 });
@@ -163,8 +169,8 @@ test("Docker Codex executor keeps config mounts read-only while workspace and ro
   });
   assert.ok(!args.includes("--read-only"), "container rootfs must be writable");
   assert.ok(
-    args.includes("/var/tmp:rw,exec,uid=10001,gid=10001,size=32m"),
-    "world-writable /var/tmp must be tmpfs so task scratch cannot enter environment snapshots",
+    args.includes("/var/tmp:rw,exec,mode=1777,size=32m"),
+    "world-writable root-owned /var/tmp must be tmpfs so task scratch cannot enter environment snapshots",
   );
   assert.ok(args.includes("type=bind,src=/work/repo,dst=/workspace"));
   assert.ok(!args.includes("type=bind,src=/work/repo,dst=/workspace,readonly"));
@@ -203,6 +209,13 @@ test("dynamic installer mount retains only minimal package-manager capabilities 
     !args.includes("no-new-privileges"),
     "installer-enabled containers must leave container-level NNP off so root docker exec can run apt/dpkg",
   );
+  for (const scratch of ["/tmp:", "/var/tmp:"]) {
+    const mount = args.find((arg) => arg.startsWith(scratch));
+    assert.ok(mount);
+    assert.equal(mount.includes("uid="), false);
+    assert.equal(mount.includes("gid="), false);
+    assert.ok(mount.includes("mode=1777"));
+  }
   assert.ok(args.includes("/workbuild:rw,exec,uid=999,gid=988,size=256m"));
 });
 
