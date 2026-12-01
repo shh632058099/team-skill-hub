@@ -698,6 +698,17 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
         cleanWorkspace && context.execution.subjectRevision !== cleanWorkspaceSubject
           ? cleanWorkspace.baseCommit
           : reportedSubject;
+      if (subject && context.execution.subjectRevision !== null && subject !== context.execution.subjectRevision) {
+        updateDagSubject(this.workStore, context, subject);
+        return {
+          status: "failed",
+          summary: "STALE_VERIFICATION_SUBJECT",
+          facts: [
+            { key: "workspace.changed", value: true },
+            { key: "verification.stale", value: true },
+          ],
+        };
+      }
       const evidence = task.verificationResults.map((result) => ({
         type: result.evidenceType,
         passed: result.status === "passed",

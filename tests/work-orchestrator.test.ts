@@ -1198,6 +1198,50 @@ test("cancelWork cancels the linked task and closes the active WorkAttempt", () 
     f.close();
   }
 });
+
+test("active reconciliation isolates one failing legacy WorkItem and continues with later work", () => {
+  const f = fixture();
+  try {
+    f.work.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-reconcile-isolation-a",
+      sourceType: "mcp",
+      title: "a",
+      description: "a",
+      workflowId: "investigation",
+    });
+    f.work.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-reconcile-isolation-b",
+      sourceType: "mcp",
+      title: "b",
+      description: "b",
+      workflowId: "investigation",
+    });
+    const candidates = f.work.listReconciliationWorkIds(100, 100);
+    assert.equal(candidates.length >= 2, true);
+    const poison = candidates[0]!;
+    const survivor = candidates.find((id) => id !== poison)!;
+    const visited: string[] = [];
+    (f.dynamicOrchestrator as any).reconcileWork = (workItemId: string) => {
+      visited.push(workItemId);
+      if (workItemId === poison) throw new Error("LEGACY_RECONCILE_FAILURE");
+      return {};
+    };
+
+    const processed = f.dynamicOrchestrator.reconcileActive(100, 100);
+
+    assert.ok(visited.includes(poison));
+    assert.ok(visited.includes(survivor));
+    assert.ok(processed.includes(survivor));
+    assert.ok(!processed.includes(poison));
+  } finally {
+    f.close();
+  }
+});
+
 test("active reconciliation advances completed tasks without a client read", () => {
   const f = fixture();
   try {

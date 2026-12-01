@@ -1481,6 +1481,133 @@ test("stale deadlock trigger is revalidated before invoking the planner", async 
   }
 });
 
+test("stale verification subject triggers subject_changed replan instead of repair", async () => {
+  const f = fixture(["unit_test"]);
+  try {
+    const input = f.store.getDagPlannerInput(f.workId);
+    const graph: DagGraph = {
+      nodes: [
+        {
+          id: "verify-old",
+          kind: "verification",
+          capability: "unit_test",
+          subject: null,
+          resource: "workspace",
+          mutates: false,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    };
+    assert.equal(
+      f.store.submitDagProposal({
+        workItemId: f.workId,
+        principalId: "a",
+        scope: "s",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: 0,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "bootstrap",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "initial",
+        graph,
+      }).status,
+      "accepted",
+    );
+    const reasons: string[] = [];
+    const planner = {
+      identity: "test",
+      version: "1",
+      async propose(_input: unknown, reasonCode: string) {
+        reasons.push(reasonCode);
+        return {
+          nodes: [
+            {
+              id: "verify-new",
+              kind: "verification" as const,
+              capability: "unit_test",
+              subject: null,
+              resource: "workspace",
+              mutates: false,
+              requirements: [],
+            },
+          ],
+          edges: [],
+        };
+      },
+    };
+    const verification: WorkDagExecutorAdapter = {
+      kind: "verification",
+      capability: "unit_test",
+      async execute() {
+        return {
+          status: "failed",
+          summary: "STALE_VERIFICATION_SUBJECT",
+          facts: [{ key: "workspace.changed", value: true }],
+        };
+      },
+    };
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, planner),
+      new WorkDagScheduler(f.store, [verification]),
+    );
+
+    assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 101), true);
+    assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 102), true);
+
+    assert.deepEqual(reasons, ["subject_changed"]);
+    assert.equal(f.store.getDagRevision(f.workId, 2).reasonCode, "subject_changed");
+    assert.equal(f.store.getDagRevision(f.workId, 2).graph.nodes[0]?.capability, "unit_test");
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("active reconciliation isolates one failing WorkItem and continues with later work", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    const second = f.store.createOrReuseWork({
+      principalId: "a",
+      scope: "s",
+      idempotencyKey: "reconcile-isolation-second",
+      sourceType: "mcp",
+      title: "second",
+      description: "second work",
+      workflowId: "dynamic-runtime",
+    });
+    f.store.ensureRequirementSnapshot(second.workItemId);
+
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, new WorkDagSeedPlanner()),
+      new WorkDagScheduler(f.store, []),
+    );
+    const candidates = f.store.listReconciliationWorkIds(100, 100);
+    assert.equal(candidates.length >= 2, true);
+    const poison = candidates[0]!;
+    const survivor = candidates.find((id) => id !== poison)!;
+    const visited: string[] = [];
+    (runtime as any).reconcileWork = async (workItemId: string) => {
+      visited.push(workItemId);
+      if (workItemId === poison) throw new Error("DAG_RESULT_SUBJECT_MISMATCH");
+      return true;
+    };
+
+    const processed = await runtime.reconcileActive(100, 100);
+
+    assert.ok(visited.includes(poison));
+    assert.ok(visited.includes(survivor));
+    assert.ok(processed.includes(survivor));
+    assert.ok(!processed.includes(poison));
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test("validator rejection or exhausted replan budget becomes diagnosable blocked state", async () => {
   const f = fixture(["expert_result"], 1, undefined, "readonly");
   try {

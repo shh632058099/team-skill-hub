@@ -851,8 +851,20 @@ export class WorkOrchestrator {
     for (const observationId of this.workStore.listPendingSourceObservationIds(limit)) {
       const observation = this.workStore.getSourceObservation(observationId);
       const work = this.workStore.getWorkInternal(observation.workItemId);
-      this.reconcileSourceObservation(observationId, work.principalId, work.scope, now);
-      processed.push(work.workItemId);
+      try {
+        this.reconcileSourceObservation(observationId, work.principalId, work.scope, now);
+        processed.push(work.workItemId);
+      } catch (error) {
+        console.warn(
+          JSON.stringify({
+            ts: new Date(now).toISOString(),
+            event: "work.source_reconcile_item_failed",
+            workItemId: work.workItemId,
+            observationId,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      }
     }
     return processed;
   }
@@ -865,8 +877,20 @@ export class WorkOrchestrator {
     if (remaining > 0) {
       for (const workItemId of this.workStore.listReconciliationWorkIds(now, remaining)) {
         const work = this.workStore.getWorkInternal(workItemId);
-        this.reconcileWork(workItemId, work.principalId, work.scope, now);
-        processed.add(workItemId);
+        try {
+          this.reconcileWork(workItemId, work.principalId, work.scope, now);
+          processed.add(workItemId);
+        } catch (error) {
+          console.warn(
+            JSON.stringify({
+              ts: new Date(now).toISOString(),
+              event: "work.reconcile_item_failed",
+              workItemId,
+              orchestrationEngine: work.orchestrationEngine,
+              error: error instanceof Error ? error.message : String(error),
+            }),
+          );
+        }
       }
     }
     return [...processed];

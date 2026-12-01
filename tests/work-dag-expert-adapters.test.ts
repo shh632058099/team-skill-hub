@@ -393,6 +393,177 @@ test("expert task dispatch recovers when crash happens after DAG correlation but
   }
 });
 
+test("verification subject drift refreshes the Work subject without poisoning DAG reconciliation", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-verification-subject-drift-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const workStore = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: ["ota"], active: true });
+    experts.putDeployment({
+      id: "ota-write",
+      expertId: "ota",
+      repositoryIds: ["repo"],
+      repositories: [
+        {
+          id: "repo",
+          url: "https://example.test/repo.git",
+          branch: "main",
+          verificationPolicy: {
+            version: 1,
+            required: [{ id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" }],
+          },
+        },
+      ],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const base = workStore.getWorkflow("investigation").definition;
+    workStore.putWorkflow("verification-subject-drift", 1, {
+      ...structuredClone(base),
+      change: { mode: "readonly" },
+      validation: {
+        requiredEvidence: ["unit_test"],
+        required: [{ id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" }],
+      },
+      review: { required: false },
+      publication: { required: false, mode: "work_branch", approvalRequired: false },
+      completion: { require: ["required_evidence_passed", "no_unresolved_blocker"] },
+      graph: { mode: "dynamic-dag" },
+    });
+    const work = workStore.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "verification-subject-drift",
+      sourceType: "mcp",
+      title: "verify",
+      description: "verify ota",
+      workflowId: "verification-subject-drift",
+      expertId: "ota",
+      deploymentId: "ota-write",
+      repositoryId: "repo",
+    });
+    workStore.ensureRequirementSnapshot(work.workItemId);
+    const oldSubject = "workspace:" + "1".repeat(64);
+    const newRevision = "2".repeat(64);
+    workStore.setCurrentSubjectRevision(
+      work.workItemId,
+      "alice",
+      "team",
+      workStore.getWorkInternal(work.workItemId).stateRevision,
+      oldSubject,
+      10,
+    );
+    const graph: DagGraph = {
+      nodes: [
+        {
+          id: "verify",
+          kind: "verification",
+          capability: "unit_test",
+          subject: oldSubject,
+          resource: "workspace",
+          mutates: false,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    };
+    const input = workStore.getDagPlannerInput(work.workItemId);
+    assert.equal(
+      workStore.submitDagProposal({
+        workItemId: work.workItemId,
+        principalId: "alice",
+        scope: "team",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: 0,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "p",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "initial",
+        graph,
+      }).status,
+      "accepted",
+    );
+
+    const scheduler = new WorkDagScheduler(
+      workStore,
+      createExpertTaskDagAdapters(workStore, tasks, new ExpertDispatchService(experts, tasks)),
+    );
+    assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 20), true);
+    const execution = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "verify")!;
+    const task = tasks.getByIdempotency("alice", "team", "dag:" + execution.idempotencyKey)!;
+    const attempt = workStore.getActiveAttempt(work.workItemId)!;
+    const workspace = workStore.getWorkspaceForResource(attempt.workAttemptId, "workspace")!;
+    workStore.assignWorkspaceOwner(
+      workspace.workspaceId,
+      "worker",
+      "/srv/work/" + workspace.workspaceKey,
+      21,
+      "a".repeat(40),
+    );
+    const claim = tasks.claim("worker", 22, 1000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
+    tasks.complete(
+      claim,
+      "Verification completed",
+      23,
+      { repositoryUrl: "https://example.test/repo.git", repositoryBranch: "main", commitSha: "a".repeat(40) },
+      [
+        {
+          stepId: "unit",
+          type: "command",
+          evidenceType: "unit_test",
+          status: "passed",
+          exitCode: 0,
+          durationMs: 1,
+          errorCode: null,
+          subjectRevision: "workspace:" + newRevision,
+          environmentIdentity: "env",
+          verifierIdentity: "worker",
+        },
+      ],
+      {
+        baseCommit: "a".repeat(40),
+        changedFiles: ["src/partial.c"],
+        addedFiles: [],
+        deletedFiles: [],
+        diffStat: { filesChanged: 1, insertions: 1, deletions: 0 },
+        contentRevision: newRevision,
+      },
+    );
+
+    assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 24), true);
+    const reconciled = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "verify")!;
+    assert.equal(reconciled.state, "failed");
+    assert.equal(reconciled.result?.summary, "STALE_VERIFICATION_SUBJECT");
+    assert.equal(workStore.getWorkInternal(work.workItemId).currentSubjectRevision, "workspace:" + newRevision);
+    const changedFact = workStore.listDagFacts(work.workItemId).find((item) => item.key === "workspace.changed");
+    assert.equal(changedFact?.value, true);
+    assert.equal(changedFact?.subjectRevision, "workspace:" + newRevision);
+    assert.equal(workStore.listDagEvidence(work.workItemId).length, 0);
+  } finally {
+    workStore.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("current RequirementSnapshot drives automatic expert routing and agent task context", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-requirement-routing-"));
   const file = join(dir, "runtime.db");

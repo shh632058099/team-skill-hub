@@ -5796,7 +5796,12 @@ export class WorkOrchestrationStore {
       }
 
       const work = this.getWorkInternal(execution.workItemId);
-      const resultFactSubject = claimNode.mutates
+      const bindsFactsToCurrentSubject =
+        claimNode.mutates ||
+        (claimNode.kind === "verification" &&
+          result.status === "failed" &&
+          result.summary === "STALE_VERIFICATION_SUBJECT");
+      const resultFactSubject = bindsFactsToCurrentSubject
         ? subjectForResource(
             {
               subject: work.currentSubjectRevision,

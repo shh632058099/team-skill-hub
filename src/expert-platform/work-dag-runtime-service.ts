@@ -21,6 +21,7 @@ type ReplanTrigger =
   | "failure"
   | "user_update"
   | "new_information"
+  | "subject_changed"
   | "blocker_resolution"
   | "manual"
   | "deadlock";
@@ -68,6 +69,8 @@ function triggerAllowed(definition: WorkflowDefinition, trigger: ReplanTrigger):
       return policy.includes("on_failure");
     case "review_rework":
       return policy.includes("on_review_rework");
+    case "subject_changed":
+      return true;
     case "manual":
       return policy.includes("manual");
     case "blocker_resolution":
@@ -254,7 +257,12 @@ export class WorkDagRuntime {
     for (const node of nodes) {
       const execution = executions.get(node.id);
       if (execution?.state !== "failed") continue;
-      if (node.kind === "verification") return { trigger: "verification_failure", execution, node };
+      if (node.kind === "verification") {
+        if (execution.result?.summary === "STALE_VERIFICATION_SUBJECT") {
+          return { trigger: "subject_changed", execution, node };
+        }
+        return { trigger: "verification_failure", execution, node };
+      }
       if (node.kind === "review" && work.status === "rework") {
         return { trigger: "review_rework", execution, node };
       }
@@ -650,8 +658,20 @@ export class WorkDagRuntime {
     for (const workItemId of this.store.listReconciliationWorkIds(now, bounded)) {
       const work = this.store.getWorkInternal(workItemId);
       if (work.orchestrationEngine !== "dynamic-dag") continue;
-      if (await this.reconcileWork(workItemId, work.principalId, work.scope, now)) {
-        processed.push(workItemId);
+      try {
+        if (await this.reconcileWork(workItemId, work.principalId, work.scope, now)) {
+          processed.push(workItemId);
+        }
+      } catch (error) {
+        console.warn(
+          JSON.stringify({
+            ts: new Date(now).toISOString(),
+            event: "work.reconcile_item_failed",
+            workItemId,
+            dagRevision: work.currentDagRevision,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        );
       }
     }
     return processed;
