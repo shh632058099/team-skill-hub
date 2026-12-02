@@ -87,7 +87,14 @@ test("Codex UserPromptSubmit persists Work source request state", async () => {
     const code = await new Promise<number>((resolve, reject) => {
       child.on("error", reject);
       child.on("close", resolve);
-      child.stdin.end(JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: session, turn_id: "turn-1" }));
+      child.stdin.end(
+        JSON.stringify({
+          hook_event_name: "UserPromptSubmit",
+          session_id: session,
+          turn_id: "turn-1",
+          prompt: "使用 TeamSkillHub 专家执行 OTA 检查",
+        }),
+      );
     });
     assert.equal(code, 0);
     assert.equal(output, "");
@@ -98,6 +105,82 @@ test("Codex UserPromptSubmit persists Work source request state", async () => {
     await rm(temp, { recursive: true, force: true });
   }
 });
+test("Codex submit_work requires an explicit Team Skill Hub expert request on the current turn", async () => {
+  const temp = await mkdtemp(path.join(os.tmpdir(), "codex-explicit-expert-"));
+  const session = "01a18fc5-3678-7ac2-920f-de4a707e5a1b";
+  const env = { ...process.env, TEAM_SKILL_HUB_REQUEST_STATE_DIR: temp, TEAM_SKILL_HUB_API_KEY: "test-secret" };
+  const invoke = async (payload: object) => {
+    const child = spawn("python3", ["scripts/codex/expert-session-hook.py"], { env, stdio: ["pipe", "pipe", "pipe"] });
+    let output = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => (output += chunk));
+    const code = await new Promise<number>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("close", resolve);
+      child.stdin.end(JSON.stringify(payload));
+    });
+    assert.equal(code, 0);
+    return output ? JSON.parse(output).hookSpecificOutput : undefined;
+  };
+  try {
+    await invoke({
+      hook_event_name: "UserPromptSubmit",
+      session_id: session,
+      turn_id: "turn-negated",
+      prompt: "不要使用 TeamSkillHub 专家执行，自己分析 OTA",
+    });
+    const negatedState = JSON.parse(await readFile(path.join(temp, session + ".json"), "utf8"));
+    assert.equal(negatedState.expert_execution_requested, false);
+
+    await invoke({
+      hook_event_name: "UserPromptSubmit",
+      session_id: session,
+      turn_id: "turn-retrieval",
+      prompt: "使用 TeamSkillHub 的 Knowledge 查一下 OTA 资料",
+    });
+    const retrievalState = JSON.parse(await readFile(path.join(temp, session + ".json"), "utf8"));
+    assert.equal(retrievalState.expert_execution_requested, false);
+
+    await invoke({
+      hook_event_name: "UserPromptSubmit",
+      session_id: session,
+      turn_id: "turn-ordinary",
+      prompt: "统计 OTA 仓库代码行数",
+    });
+    const state = JSON.parse(await readFile(path.join(temp, session + ".json"), "utf8"));
+    assert.equal(state.expert_execution_requested, false);
+    assert.equal(state.prompt, undefined);
+
+    const denied = await invoke({
+      hook_event_name: "PreToolUse",
+      session_id: session,
+      turn_id: "turn-ordinary",
+      tool_name: "mcp__teamSkillHub__submit_work",
+      tool_input: { title: "ota", description: "count", idempotencyKey: "ordinary" },
+    });
+    assert.equal(denied.permissionDecision, "deny");
+    assert.match(denied.permissionDecisionReason, /explicitly ask.*Team Skill Hub.*expert/i);
+
+    await invoke({
+      hook_event_name: "UserPromptSubmit",
+      session_id: session,
+      turn_id: "turn-explicit",
+      prompt: "请使用 Team Skill Hub 专家执行 OTA 代码统计",
+    });
+    const allowed = await invoke({
+      hook_event_name: "PreToolUse",
+      session_id: session,
+      turn_id: "turn-explicit",
+      tool_name: "mcp__teamSkillHub__submit_work",
+      tool_input: { title: "ota", description: "count", idempotencyKey: "explicit" },
+    });
+    assert.equal(allowed.permissionDecision, "allow");
+    assert.equal(allowed.updatedInput.clientSessionId, session);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
 test("Codex hook signs submit_work and update_work_source with the native session", async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "codex-work-hook-"));
   const session = "01a18fc5-3678-7ac2-920f-de4a707e5a1b";
@@ -125,7 +208,12 @@ test("Codex hook signs submit_work and update_work_source with the native sessio
         prompt.on("error", reject);
         prompt.on("close", resolve);
         prompt.stdin.end(
-          JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: session, turn_id: "turn-1" }),
+          JSON.stringify({
+            hook_event_name: "UserPromptSubmit",
+            session_id: session,
+            turn_id: "turn-1",
+            prompt: "使用 TeamSkillHub 专家执行 OTA 检查",
+          }),
         );
       });
       assert.equal(code, 0);

@@ -32,7 +32,7 @@ class SessionHookTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as state_dir:
             env = dict(os.environ, TEAM_SKILL_HUB_REQUEST_STATE_DIR=state_dir, TEAM_SKILL_HUB_API_KEY='hook-secret')
             prompt = invoke(
-                {'hook_event_name': 'UserPromptSubmit', 'session_id': SESSION, 'prompt_id': 'turn-1'},
+                {'hook_event_name': 'UserPromptSubmit', 'session_id': SESSION, 'prompt_id': 'turn-1', 'prompt': '使用 TeamSkillHub 专家执行 OTA 检查'},
                 env,
             )
             self.assertEqual(prompt.returncode, 0, prompt.stderr)
@@ -62,7 +62,7 @@ class SessionHookTests(unittest.TestCase):
     def test_user_prompt_persists_turn_identity_and_other_tools_are_untouched(self):
         with tempfile.TemporaryDirectory() as state_dir:
             env = dict(os.environ, TEAM_SKILL_HUB_REQUEST_STATE_DIR=state_dir, TEAM_SKILL_HUB_API_KEY='hook-secret')
-            first = invoke({'hook_event_name': 'UserPromptSubmit', 'session_id': SESSION, 'prompt_id': 'turn-1'}, env)
+            first = invoke({'hook_event_name': 'UserPromptSubmit', 'session_id': SESSION, 'prompt_id': 'turn-1', 'prompt': '使用 TeamSkillHub 专家执行 OTA 检查'}, env)
             self.assertEqual(first.returncode, 0, first.stderr)
             state = json.loads((Path(state_dir) / f'{SESSION}.json').read_text())
             first_id = state['source_request_id']
@@ -75,7 +75,7 @@ class SessionHookTests(unittest.TestCase):
             )
             self.assertEqual(json.loads(submit.stdout)['hookSpecificOutput']['updatedInput']['sourceRequestId'], first_id)
 
-            second = invoke({'hook_event_name': 'UserPromptSubmit', 'session_id': SESSION, 'prompt_id': 'turn-2'}, env)
+            second = invoke({'hook_event_name': 'UserPromptSubmit', 'session_id': SESSION, 'prompt_id': 'turn-2', 'prompt': '使用 Team Skill Hub 专家继续执行 OTA 检查'}, env)
             self.assertEqual(second.returncode, 0, second.stderr)
             second_id = json.loads((Path(state_dir) / f'{SESSION}.json').read_text())['source_request_id']
             self.assertNotEqual(second_id, first_id)
@@ -83,6 +83,112 @@ class SessionHookTests(unittest.TestCase):
         for tool in ('Bash', 'mcp__teamSkillHub__wait_work', 'mcp__other__submit_work'):
             self.assertIsNone(apply({'hook_event_name':'PreToolUse','tool_name': tool,
                 'session_id': SESSION,'tool_input': {}}))
+
+    def test_submit_work_requires_explicit_team_skill_hub_expert_request_per_turn(self):
+        with tempfile.TemporaryDirectory() as state_dir:
+            env = dict(os.environ, TEAM_SKILL_HUB_REQUEST_STATE_DIR=state_dir, TEAM_SKILL_HUB_API_KEY='hook-secret')
+
+            negated = invoke(
+                {
+                    'hook_event_name': 'UserPromptSubmit',
+                    'session_id': SESSION,
+                    'prompt_id': 'turn-negated',
+                    'prompt': '不要使用 TeamSkillHub 专家执行，自己分析 OTA',
+                },
+                env,
+            )
+            self.assertEqual(negated.returncode, 0, negated.stderr)
+            negated_state = json.loads((Path(state_dir) / f'{SESSION}.json').read_text())
+            self.assertIs(negated_state['expert_execution_requested'], False)
+
+            retrieval = invoke(
+                {
+                    'hook_event_name': 'UserPromptSubmit',
+                    'session_id': SESSION,
+                    'prompt_id': 'turn-retrieval',
+                    'prompt': '使用 TeamSkillHub 的知识查一下 OTA 升级资料',
+                },
+                env,
+            )
+            self.assertEqual(retrieval.returncode, 0, retrieval.stderr)
+            retrieval_state = json.loads((Path(state_dir) / f'{SESSION}.json').read_text())
+            self.assertIs(retrieval_state['expert_execution_requested'], False)
+
+            ordinary = invoke(
+                {
+                    'hook_event_name': 'UserPromptSubmit',
+                    'session_id': SESSION,
+                    'prompt_id': 'turn-ordinary',
+                    'prompt': '分析一下 OTA 升级失败原因',
+                },
+                env,
+            )
+            self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+            state = json.loads((Path(state_dir) / f'{SESSION}.json').read_text())
+            self.assertIs(state['expert_execution_requested'], False)
+            self.assertNotIn('prompt', state)
+
+            denied = invoke(
+                {
+                    'hook_event_name': 'PreToolUse',
+                    'tool_name': 'mcp__teamSkillHub__submit_work',
+                    'session_id': SESSION,
+                    'prompt_id': 'turn-ordinary',
+                    'tool_input': {'title': 'ota', 'description': 'analyze ota', 'idempotencyKey': 'ordinary'},
+                },
+                env,
+            )
+            self.assertEqual(denied.returncode, 2)
+            self.assertIn('TEAM_SKILL_HUB_WORK_HOOK_ERROR:EXPERT_EXECUTION_NOT_EXPLICIT', denied.stderr)
+
+            explicit = invoke(
+                {
+                    'hook_event_name': 'UserPromptSubmit',
+                    'session_id': SESSION,
+                    'prompt_id': 'turn-explicit',
+                    'prompt': '使用 TeamSkillHub 专家去执行 OTA 升级失败分析',
+                },
+                env,
+            )
+            self.assertEqual(explicit.returncode, 0, explicit.stderr)
+            state = json.loads((Path(state_dir) / f'{SESSION}.json').read_text())
+            self.assertIs(state['expert_execution_requested'], True)
+
+            allowed = invoke(
+                {
+                    'hook_event_name': 'PreToolUse',
+                    'tool_name': 'mcp__teamSkillHub__submit_work',
+                    'session_id': SESSION,
+                    'prompt_id': 'turn-explicit',
+                    'tool_input': {'title': 'ota', 'description': 'analyze ota', 'idempotencyKey': 'explicit'},
+                },
+                env,
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            self.assertIn('updatedInput', json.loads(allowed.stdout)['hookSpecificOutput'])
+
+            next_turn = invoke(
+                {
+                    'hook_event_name': 'UserPromptSubmit',
+                    'session_id': SESSION,
+                    'prompt_id': 'turn-next',
+                    'prompt': '再看看 OTA 的日志',
+                },
+                env,
+            )
+            self.assertEqual(next_turn.returncode, 0, next_turn.stderr)
+            denied_again = invoke(
+                {
+                    'hook_event_name': 'PreToolUse',
+                    'tool_name': 'mcp__teamSkillHub__submit_work',
+                    'session_id': SESSION,
+                    'prompt_id': 'turn-next',
+                    'tool_input': {'title': 'ota2', 'description': 'logs', 'idempotencyKey': 'next'},
+                },
+                env,
+            )
+            self.assertEqual(denied_again.returncode, 2)
+            self.assertIn('TEAM_SKILL_HUB_WORK_HOOK_ERROR:EXPERT_EXECUTION_NOT_EXPLICIT', denied_again.stderr)
 
     def test_matched_work_tool_fails_closed_on_bad_session_input_or_credential(self):
         cases = (
@@ -112,16 +218,28 @@ class SessionHookTests(unittest.TestCase):
                 self.assertIn(f'TEAM_SKILL_HUB_WORK_HOOK_ERROR:{code}', p.stderr)
                 self.assertEqual(p.stdout, '')
 
-        env = dict(os.environ)
-        env.pop('TEAM_SKILL_HUB_API_KEY', None)
-        p = invoke(
-            {'hook_event_name': 'PreToolUse', 'tool_name': 'mcp__teamSkillHub__submit_work',
-             'session_id': SESSION, 'tool_input': {'idempotencyKey': 'k'}},
-            env,
-        )
-        self.assertEqual(p.returncode, 2)
-        self.assertIn('TEAM_SKILL_HUB_WORK_HOOK_ERROR:CREDENTIAL_UNAVAILABLE', p.stderr)
-        self.assertEqual(p.stdout, '')
+        with tempfile.TemporaryDirectory() as state_dir:
+            env = dict(os.environ, TEAM_SKILL_HUB_REQUEST_STATE_DIR=state_dir)
+            env.pop('TEAM_SKILL_HUB_API_KEY', None)
+            prompt = invoke(
+                {
+                    'hook_event_name': 'UserPromptSubmit',
+                    'session_id': SESSION,
+                    'prompt_id': 'credential-turn',
+                    'prompt': '使用 TeamSkillHub 专家执行检查',
+                },
+                env,
+            )
+            self.assertEqual(prompt.returncode, 0, prompt.stderr)
+            p = invoke(
+                {'hook_event_name': 'PreToolUse', 'tool_name': 'mcp__teamSkillHub__submit_work',
+                 'session_id': SESSION, 'prompt_id': 'credential-turn',
+                 'tool_input': {'idempotencyKey': 'k'}},
+                env,
+            )
+            self.assertEqual(p.returncode, 2)
+            self.assertIn('TEAM_SKILL_HUB_WORK_HOOK_ERROR:CREDENTIAL_UNAVAILABLE', p.stderr)
+            self.assertEqual(p.stdout, '')
 
 
 if __name__ == '__main__':

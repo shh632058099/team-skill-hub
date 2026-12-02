@@ -12,6 +12,46 @@ import uuid
 
 DOMAIN = "team-skill-hub/source-request/v1"
 
+TEAM_SKILL_HUB = r"team[\s_-]*skill[\s_-]*hub"
+NEGATED_EXPERT_REQUEST = re.compile(
+    rf"(?:"
+    rf"(?:不要|不用|无需|别|禁止|不是)\s*(?:(?:使用|用|调用|让|交给|委派(?:给)?|安排)\s*)?{TEAM_SKILL_HUB}"
+    rf"|{TEAM_SKILL_HUB}.{{0,24}}(?:不要|不用|无需|别|禁止)\s*(?:执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试)"
+    rf"|\b(?:do\s+not|don't|dont|never)\s+(?:use|ask|have|delegate)\b.{{0,24}}{TEAM_SKILL_HUB}"
+    rf"|{TEAM_SKILL_HUB}.{{0,24}}\b(?:do\s+not|don't|dont|never)\s+(?:execute|run|review|fix|verify|build|test|analy[sz]e)"
+    rf")",
+    re.IGNORECASE,
+)
+
+EXPLICIT_EXPERT_REQUESTS = (
+    re.compile(rf"(?:请\s*)?(?:使用|用|调用|通过|让|交给|委派(?:给)?|安排)\s*(?:一下\s*)?{TEAM_SKILL_HUB}.{{0,24}}(?:执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试|帮)", re.IGNORECASE),
+    re.compile(rf"\b(?:use|ask|have)\s+(?:the\s+)?{TEAM_SKILL_HUB}\b.{{0,24}}(?:execute|run|review|fix|verify|build|test|analy[sz]e)", re.IGNORECASE),
+    re.compile(rf"\bdelegate(?:\s+\w+){{0,3}}\s+to\s+(?:the\s+)?{TEAM_SKILL_HUB}\b", re.IGNORECASE),
+    re.compile(
+        rf"{TEAM_SKILL_HUB}\s*(?:的\s*)?(?:专家|expert).{{0,24}}"
+        r"(?:执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试|帮|"
+        r"execute|run|review|fix|verify|build|test|analy[sz]e)",
+        re.IGNORECASE,
+    ),
+)
+
+
+def prompt_text(payload: dict) -> str:
+    for key in ("prompt", "user_prompt", "query"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            return value.strip()
+    return ""
+
+
+def explicitly_requests_expert_execution(payload: dict) -> bool:
+    prompt = prompt_text(payload)
+    if not prompt or not re.search(TEAM_SKILL_HUB, prompt, re.IGNORECASE):
+        return False
+    if NEGATED_EXPERT_REQUEST.search(prompt):
+        return False
+    return any(pattern.search(prompt) for pattern in EXPLICIT_EXPERT_REQUESTS)
+
 
 def configuration() -> tuple[str, str]:
     config_path = Path(
@@ -69,11 +109,32 @@ def persist_request_state(session_id: str, payload: dict) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary = target.with_name(f"{target.name}.tmp-{os.getpid()}")
     temporary.write_text(
-        json.dumps({"session_id": session_id, "turn_token": token, "source_request_id": request_id}),
+        json.dumps(
+            {
+                "session_id": session_id,
+                "turn_token": token,
+                "source_request_id": request_id,
+                "expert_execution_requested": explicitly_requests_expert_execution(payload),
+            },
+            ensure_ascii=False,
+        ),
         encoding="utf-8",
     )
     os.chmod(temporary, 0o600)
     temporary.replace(target)
+
+
+def explicit_expert_execution_authorized(session_id: str, payload: dict) -> bool:
+    try:
+        state = json.loads(state_path(session_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError, UnicodeError):
+        return False
+    if state.get("session_id") != session_id:
+        return False
+    token = native_turn_token(payload)
+    if token and state.get("turn_token") != token:
+        return False
+    return state.get("expert_execution_requested") is True
 
 
 def load_source_request_id(session_id: str, payload: dict) -> str | None:
@@ -128,6 +189,13 @@ def main() -> None:
         binding_key = tool_input.get("workItemId") if is_update else tool_input.get("idempotencyKey")
         if not isinstance(binding_key, str) or not binding_key.strip():
             emit("deny", "Team Skill Hub requires a stable binding key before session identity can be attached.")
+            return
+
+        if not is_update and not explicit_expert_execution_authorized(session_id, payload):
+            emit(
+                "deny",
+                "The current user turn did not explicitly ask to use a Team Skill Hub expert; submit_work was blocked.",
+            )
             return
 
         credential = os.environ.get(key_env, "")

@@ -142,6 +142,8 @@ test("bash setup bootstraps shared runtime state with absolute custom homes and 
     assert.match(guidance, /primary requested outcome/i);
     assert.match(guidance, /list_workflows/i);
     assert.match(guidance, /incidental build\/test failures.*do not change/i);
+    assert.match(guidance, /submit_work.*only when.*explicit/i);
+    assert.match(guidance, /OTA.*must not.*submit_work/i);
     assert.match(guidance, /all repositories visible to the current API Token \/ Principal/i);
     assert.match(guidance, /do not pre-list, infer, guess, or pass repository IDs/i);
     assert.match(guidance, /discover_scoped/);
@@ -176,6 +178,8 @@ test("all Codex and Claude setup variants carry caller-visible repository guidan
     assert.match(source, /primary requested outcome/i, relative);
     assert.match(source, /list_workflows/i, relative);
     assert.match(source, /incidental build\/test failures.*do not change/i, relative);
+    assert.match(source, /submit_work.*only when.*explicit/i, relative);
+    assert.match(source, /OTA.*must not.*submit_work/i, relative);
   }
 });
 

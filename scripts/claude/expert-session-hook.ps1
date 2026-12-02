@@ -20,6 +20,36 @@ function Get-NativeTurnToken($Event) {
     }
     return $null
 }
+function Test-ExplicitExpertExecution($Event) {
+    $prompt = ''
+    foreach ($name in @('prompt','user_prompt','query')) {
+        $prop = $Event.PSObject.Properties[$name]
+        if ($null -ne $prop -and $prop.Value -is [string] -and -not [string]::IsNullOrWhiteSpace([string]$prop.Value)) {
+            $prompt = [string]$prop.Value
+            break
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($prompt) -or $prompt -notmatch '(?i)team[\s_-]*skill[\s_-]*hub') { return $false }
+    if ($prompt -match '(?i)((不要|不用|无需|别|禁止|不是)\s*((使用|用|调用|让|交给|委派(给)?|安排)\s*)?team[\s_-]*skill[\s_-]*hub|team[\s_-]*skill[\s_-]*hub.{0,24}(不要|不用|无需|别|禁止)\s*(执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试)|\b(do\s+not|don''t|dont|never)\s+(use|ask|have|delegate)\b.{0,24}team[\s_-]*skill[\s_-]*hub|team[\s_-]*skill[\s_-]*hub.{0,24}\b(do\s+not|don''t|dont|never)\s+(execute|run|review|fix|verify|build|test|analy[sz]e))') { return $false }
+    if ($prompt -match '(?i)(请\s*)?(使用|用|调用|通过|让|交给|委派(给)?|安排)\s*(一下\s*)?team[\s_-]*skill[\s_-]*hub.{0,24}(执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试|帮)') { return $true }
+    if ($prompt -match '(?i)\b(use|ask|have)\s+(the\s+)?team[\s_-]*skill[\s_-]*hub\b.{0,24}(execute|run|review|fix|verify|build|test|analy[sz]e)') { return $true }
+    if ($prompt -match '(?i)\bdelegate(\s+\w+){0,3}\s+to\s+(the\s+)?team[\s_-]*skill[\s_-]*hub\b') { return $true }
+    if ($prompt -match '(?i)team[\s_-]*skill[\s_-]*hub\s*(的\s*)?(专家|expert).{0,24}(执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试|帮|execute|run|review|fix|verify|build|test|analy[sz]e)') { return $true }
+    return $false
+}
+function Read-ExplicitExpertExecution([string]$SessionId, $Event) {
+    $target = Get-StatePath $SessionId
+    if (-not (Test-Path -LiteralPath $target)) { return $false }
+    try {
+        $state = Get-Content -Raw -LiteralPath $target | ConvertFrom-Json -ErrorAction Stop
+        if ([string]$state.session_id -ne $SessionId) { return $false }
+        $token = Get-NativeTurnToken $Event
+        if (-not [string]::IsNullOrWhiteSpace($token) -and [string]$state.turn_token -ne $token) { return $false }
+        return [bool]$state.expert_execution_requested
+    } catch {}
+    return $false
+}
+
 function Get-SourceRequestId([string]$SessionId, [string]$TurnToken) {
     $material = $Domain + $Lf + 'claude_code' + $Lf + $SessionId + $Lf + $TurnToken
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -38,7 +68,7 @@ function Write-RequestState([string]$SessionId, $Event) {
     $target = Get-StatePath $SessionId
     [System.IO.Directory]::CreateDirectory((Split-Path -Parent $target)) | Out-Null
     $temp = $target + '.tmp-' + $PID
-    [System.IO.File]::WriteAllText($temp, (@{session_id=$SessionId;turn_token=$token;source_request_id=$requestId}|ConvertTo-Json -Compress), $utf8)
+    [System.IO.File]::WriteAllText($temp, (@{session_id=$SessionId;turn_token=$token;source_request_id=$requestId;expert_execution_requested=(Test-ExplicitExpertExecution $Event)}|ConvertTo-Json -Compress), $utf8)
     Move-Item -LiteralPath $temp -Destination $target -Force
 }
 function Read-SourceRequestId([string]$SessionId, $Event) {
@@ -85,6 +115,8 @@ try {
     $isUpdate = $toolName -match '__update_work_source$'
     $bindingKey = if ($isUpdate) { $inputData['workItemId'] } else { $inputData['idempotencyKey'] }
     if ($bindingKey -isnot [string] -or [string]::IsNullOrWhiteSpace($bindingKey)) { Fail-WorkHook 'MISSING_BINDING_KEY' }
+
+    if (-not $isUpdate -and -not (Read-ExplicitExpertExecution $sessionId $event)) { Fail-WorkHook 'EXPERT_EXECUTION_NOT_EXPLICIT' }
 
     $configPath = if ($env:TEAM_SKILL_HUB_HOOK_CONFIG) { $env:TEAM_SKILL_HUB_HOOK_CONFIG } else { Join-Path $PSScriptRoot 'team-skill-hub.conf' }
     $keyEnv = 'TEAM_SKILL_HUB_API_KEY'

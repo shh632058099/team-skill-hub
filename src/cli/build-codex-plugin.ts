@@ -187,12 +187,12 @@ async function main(): Promise<void> {
   const skill = [
     "---",
     "name: team-skill-hub",
-    "description: Use Team Skill Hub proactively for internal engineering Skills, Knowledge, Prompts, Agents, and Tools.",
+    "description: Use Team Skill Hub proactively for internal engineering retrieval and context; Expert execution requires an explicit user request.",
     "---",
     "",
     "# Team Skill Hub",
     "",
-    "For non-trivial engineering tasks, query the bundled teamSkillHub MCP server before implementing or reviewing from scratch when reusable internal guidance may exist.",
+    "For non-trivial engineering tasks, query the bundled teamSkillHub MCP server before implementing or reviewing from scratch when reusable internal guidance may exist. This proactive retrieval does not authorize submit_work.",
     "",
     "1. Prefer discover first to get relevant Skills, Knowledge, Prompts, Agents, and Tools together.",
     "2. Load only selected assets with get_skill, get_knowledge, get_prompt, get_agent, or get_tool.",
@@ -200,7 +200,7 @@ async function main(): Promise<void> {
     "4. Submit concise evidence-based feedback when retrieved guidance is clearly outdated or incorrect.",
     "5. Submit a Knowledge Candidate for durable verified team-specific knowledge that is missing. Never submit secrets, credentials, customer-sensitive data, or speculative conclusions.",
 
-    "6. Submit all new delegated Expert Platform work with submit_work. Choose the Workflow by the user's primary requested outcome. Omit workflowId only for read-only investigation/search/statistics/code-inspection work; the Hub defaults omission to investigation. For any repository modification, explicitly set a code-change Workflow. If intent is ambiguous or a custom Workflow may fit better, call list_workflows before submit_work. Incidental build/test failures and secondary activities do not change the selected Workflow. After submit_work succeeds, must not return to the user yet; execute the returned followUp exactly. If followUp.tool=wait_work, call wait_work with followUp.arguments and continue using each returned followUp; active submissions start activity tracking with afterActivityEventId=0. If followUp.tool=get_work because the Work is terminal or humanActionRequired=true, call get_work once before replying. wait_work uses a 30-second default long poll and nextEventId + nextActivityEventId cursors when activity tracking is enabled. submit_expert_task and submit_expert_task_auto are deprecated compatibility tools.",
+    "6. Call submit_work only when the current user turn explicitly asks to use Team Skill Hub / TeamSkillHub or a Team Skill Hub expert to execute or delegate the work. OTA, Yocto, repository names, project names, and other domain keywords alone must not trigger submit_work. For explicitly requested delegated Expert Platform execution, submit all new work with submit_work. Choose the Workflow by the user's primary requested outcome. Omit workflowId only for read-only investigation/search/statistics/code-inspection work; the Hub defaults omission to investigation. For any repository modification, explicitly set a code-change Workflow. If intent is ambiguous or a custom Workflow may fit better, call list_workflows before submit_work. Incidental build/test failures and secondary activities do not change the selected Workflow. After submit_work succeeds, must not return to the user yet; execute the returned followUp exactly. If followUp.tool=wait_work, call wait_work with followUp.arguments and continue using each returned followUp; active submissions start activity tracking with afterActivityEventId=0. If followUp.tool=get_work because the Work is terminal or humanActionRequired=true, call get_work once before replying. wait_work uses a 30-second default long poll and nextEventId + nextActivityEventId cursors when activity tracking is enabled. submit_expert_task and submit_expert_task_auto are deprecated compatibility tools.",
     "7. Do not invoke repository sync, rollback, or administrative operations unless the user explicitly asks for that operational action.",
     "",
   ].join("\n");

@@ -71,7 +71,7 @@ test("Codex plugin builder emits portable plugin, MCP auth, hooks and marketplac
     const conf = await readFile(path.join(out, "hooks", "team-skill-hub.conf"), "utf8");
     assert.match(conf, /event_url=https:\/\/hub\.example\.test\/client-events/);
     assert.match(conf, /api_key_env=TEST_TEAM_HUB_TOKEN/);
-    assert.match(conf, /runtime_version=1\.5\.5/);
+    assert.match(conf, /runtime_version=1\.5\.6/);
     assert.match(conf, /hook_schema_version=1/);
 
     const catalog = JSON.parse(
@@ -95,6 +95,8 @@ test("Codex plugin builder emits portable plugin, MCP auth, hooks and marketplac
     assert.match(skill, /primary requested outcome/i);
     assert.match(skill, /list_workflows/i);
     assert.match(skill, /incidental build\/test failures.*do not change/i);
+    assert.match(skill, /submit_work.*only when.*explicit/i);
+    assert.match(skill, /OTA.*must not.*submit_work/i);
 
     const serialized = [
       await readFile(path.join(out, "plugin.json"), "utf8"),

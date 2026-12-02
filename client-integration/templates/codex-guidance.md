@@ -1,7 +1,7 @@
 <!-- BEGIN TEAM-SKILL-HUB -->
 ## Team Skill Hub
 
-Use the `{{SERVER_NAME}}` MCP server proactively for team-specific engineering work.
+Use the `{{SERVER_NAME}}` MCP server proactively for team-specific engineering retrieval and context. Proactive retrieval does not authorize Expert Platform execution.
 
 For team-specific engineering tasks and questions, including short questions containing project or technology keywords:
 1. Before implementing, reviewing, diagnosing, or answering, call `discover` with the user's original request or its important terms; do not wait for the user to explicitly request Team Skill Hub, name a Skill, or ask for Knowledge.
@@ -13,7 +13,7 @@ For team-specific engineering tasks and questions, including short questions con
 7. If a retrieved Team Skill Hub asset is clearly outdated or incorrect, use `submit_feedback` with a concise evidence-based reason.
 8. When work uncovers durable, verified team-specific knowledge that is missing from the Hub, call `get_knowledge_submission_spec` immediately before submission, follow the returned current rules/template, then call `submit_knowledge_candidate` with the returned `spec_version`. Do not submit raw notes/transcripts, secrets, credentials, customer-sensitive data, or speculative conclusions.
 9. When creating or submitting any Skill, including a Skill that contains only one `SKILL.md`, use `submit_skill_bundle`. Use `import_type=skill` for one Skill root and `import_type=collection` only for an explicit multi-Skill namespace snapshot. Do not submit Skills through Knowledge Candidate APIs.
-10. For delegated Expert Platform execution, submit all new work with `submit_work` and follow it with `wait_work` / `get_work`. `wait_work` is the compact incremental progress API and defaults to a 30-second long poll: start live activity tracking with `afterActivityEventId=0`, then keep passing `nextEventId` + `nextActivityEventId`. When `terminal=true` or `humanActionRequired=true`, call `get_work` once for the full result, Evidence, Workspace and verification details. `submit_expert_task` and `submit_expert_task_auto` are deprecated compatibility tools for older integrations and must not be used for new requests.
+10. Call `submit_work` only when the current user turn explicitly asks to use Team Skill Hub / TeamSkillHub or a Team Skill Hub expert to execute or delegate the work. OTA, Yocto, repository names, project names, and other domain keywords alone must not trigger `submit_work`. For delegated Expert Platform execution that is explicitly requested, submit all new work with `submit_work` and follow it with `wait_work` / `get_work`. `wait_work` is the compact incremental progress API and defaults to a 30-second long poll: start live activity tracking with `afterActivityEventId=0`, then keep passing `nextEventId` + `nextActivityEventId`. When `terminal=true` or `humanActionRequired=true`, call `get_work` once for the full result, Evidence, Workspace and verification details. `submit_expert_task` and `submit_expert_task_auto` are deprecated compatibility tools for older integrations and must not be used for new requests.
 11. Do not call repository sync, rollback, or administrative operations unless the user explicitly requests that operational action.
 12. When SessionStart reports a Team Skill Hub client integration update, never upgrade silently. Only when the user explicitly asks to upgrade Team Skill Hub, run `{{CLIENT_LAUNCHER}} upgrade`; after a required update, restart Codex before relying on new integration behavior.
 
