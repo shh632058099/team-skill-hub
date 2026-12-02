@@ -14,9 +14,9 @@ test("loads canonical client integration release metadata", async () => {
   assert.ok(release.hookSchemaVersion > 0);
 });
 
-test("explicit expert delegation gate ships as client integration v24 with hook runtime 1.5.6", async () => {
+test("client integration v25 includes explicit expert delegation and the Codex updater repair", async () => {
   const release = await loadClientIntegrationRelease();
-  assert.equal(release.version, 24);
+  assert.equal(release.version, 25);
   assert.equal(release.hookRuntimeVersion, "1.5.6");
 });
 test("Windows Work hooks force UTF-8 stdin and stdout before parsing JSON", async () => {

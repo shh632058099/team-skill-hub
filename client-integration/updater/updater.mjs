@@ -73,15 +73,25 @@ async function renderGuidance(content, serverName, client, releaseRoot, clientRo
 function codexMcpBlock(serverName, url, apiKeyEnv) {
   return `${MCP_BEGIN}\n[mcp_servers.${serverName}]\nurl = "${url}"\nbearer_token_env_var = "${apiKeyEnv}"\ndefault_tools_approval_mode = "approve"\n${MCP_END}`;
 }
-function removeLegacyTomlServer(content, serverName) {
-  if (content.includes(MCP_BEGIN)) return content;
-  const lines = content.split(/\r?\n/); const out = []; let skip = false;
+function replaceCodexMcpBlock(content, serverName, block) {
+  const targetTable = `mcp_servers.${serverName}`;
+  const lines = content.replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let skippingTargetTable = false;
+
   for (const line of lines) {
-    if (!skip && line.trim() === `[mcp_servers.${serverName}]`) { skip = true; continue; }
-    if (skip && /^\s*\[[^\]]+\]\s*$/.test(line)) skip = false;
-    if (!skip) out.push(line);
+    if (line === MCP_BEGIN || line === MCP_END) continue;
+
+    const section = /^\s*\[([^\]]+)\]\s*$/.exec(line);
+    if (section) {
+      skippingTargetTable = section[1].trim() === targetTable;
+      if (skippingTargetTable) continue;
+    }
+    if (!skippingTargetTable) out.push(line);
   }
-  return out.join("\n");
+
+  const base = out.join("\n").trimEnd();
+  return (base ? `${base}\n\n` : "") + `${block.trimEnd()}\n`;
 }
 export function ensureCodexWritableRoot(content, clientRoot) {
   const fullRoot = /^[A-Za-z]:[\\/]/.test(clientRoot) ? clientRoot : path.resolve(clientRoot);
@@ -100,7 +110,11 @@ export function ensureCodexWritableRoot(content, clientRoot) {
   const nextSectionPattern = /^\[[^\]]+\]\s*$/gm;
   nextSectionPattern.lastIndex = searchFrom;
   const nextSection = nextSectionPattern.exec(normalized);
-  const sectionEnd = nextSection?.index ?? normalized.length;
+  const managedBlockStart = normalized.indexOf(MCP_BEGIN, searchFrom);
+  const sectionEnd = Math.min(
+    nextSection?.index ?? normalized.length,
+    managedBlockStart >= 0 ? managedBlockStart : normalized.length,
+  );
   const section = normalized.slice(sectionStart, sectionEnd);
   if (section.includes(quotedRoot)) return normalized;
   const arrayMatch = /^(\s*writable_roots\s*=\s*\[)([\s\S]*?)(\])/m.exec(section);
@@ -230,8 +244,12 @@ export async function applyManagedConfig(context) {
     const agentsFile = path.join(codex.config_home, "AGENTS.md");
     const hooksFile = path.join(codex.config_home, "hooks.json");
     const originalConfig = await readText(configFile);
-    const withWritableRoot = ensureCodexWritableRoot(removeLegacyTomlServer(originalConfig, codex.server_name), clientRoot);
-    const config = replaceBlock(withWritableRoot, MCP_BEGIN, MCP_END, codexMcpBlock(codex.server_name, mcpUrl, state.api_key_env));
+    const withMcpBlock = replaceCodexMcpBlock(
+      originalConfig,
+      codex.server_name,
+      codexMcpBlock(codex.server_name, mcpUrl, state.api_key_env),
+    );
+    const config = ensureCodexWritableRoot(withMcpBlock, clientRoot);
     const agents = await renderGuidance(await readText(agentsFile), codex.server_name, "codex", context.releaseRoot, clientRoot);
     let hooks = {}; const hooksRaw = await readText(hooksFile, "{}");
     try { hooks = hooksRaw.trim() ? JSON.parse(hooksRaw) : {}; } catch { throw new Error(`Existing Codex hooks.json is invalid JSON: ${hooksFile}`); }

@@ -65,6 +65,24 @@ test("Codex writable root migration repairs legacy Windows TOML paths", async ()
   assert.doesNotMatch(updated, /C:\\Users\\bst/);
 });
 
+test("Codex writable root is inserted before the managed MCP block", async () => {
+  const { ensureCodexWritableRoot } = await import(updaterUrl.href + `?root-before-mcp=${Date.now()}`);
+  const clientRoot = path.join(os.tmpdir(), "skill-hub-client-root");
+  const expectedRootLine = `writable_roots = ["${clientRoot.replaceAll("\\", "/")}"]`;
+  const content = [
+    "[sandbox_workspace_write]",
+    "# BEGIN TEAM-SKILL-HUB MCP",
+    "[mcp_servers.teamSkillHub]",
+    'url = "http://old-hub/mcp"',
+    "# END TEAM-SKILL-HUB MCP",
+  ].join("\n");
+
+  const updated = ensureCodexWritableRoot(content, clientRoot);
+
+  assert.ok(updated.indexOf(expectedRootLine) >= 0);
+  assert.ok(updated.indexOf(expectedRootLine) < updated.indexOf("# BEGIN TEAM-SKILL-HUB MCP"));
+});
+
 test("managed config apply is idempotent and preserves unrelated content in custom homes", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "skill-hub-updater-"));
   const codex = path.join(root, "custom-codex");
@@ -109,6 +127,66 @@ test("managed config apply is idempotent and preserves unrelated content in cust
   assert.ok(settings.permissions.allow.includes("Bash(git status)"));
   assert.equal(settings.permissions.allow.filter((x: string) => x === "mcp__rdHub__*").length, 1);
 });
+test("managed config repair keeps Codex writable roots and hook state outside the MCP block", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "skill-hub-malformed-codex-config-"));
+  const codex = path.join(root, "codex");
+  const clientRoot = path.join(root, "client-root");
+  await mkdir(codex, { recursive: true });
+  const writableRoot = clientRoot.replaceAll("\\", "/");
+  await writeFile(
+    path.join(codex, "config.toml"),
+    [
+      "[sandbox_workspace_write]",
+      "# END TEAM-SKILL-HUB MCP",
+      "",
+      "# BEGIN TEAM-SKILL-HUB MCP",
+      `writable_roots = ["${writableRoot}"]`,
+      "",
+      "[hooks.state]",
+      "",
+      '[hooks.state."/tmp/codex/hooks.json:pre_tool_use:0:0"]',
+      'trusted_hash = "sha256:preserve-me"',
+      "",
+      "[mcp_servers.teamSkillHub]",
+      'url = "http://old-hub/mcp"',
+      'bearer_token_env_var = "OLD_API_KEY"',
+      "# END TEAM-SKILL-HUB MCP",
+      "",
+    ].join("\n"),
+  );
+  await writeFile(path.join(codex, "AGENTS.md"), "");
+  await writeFile(path.join(codex, "hooks.json"), "{}");
+
+  const { applyManagedConfig, selfCheckManagedConfig } = await import(
+    updaterUrl.href + `?malformed-codex-config=${Date.now()}`
+  );
+  const context = {
+    clientRoot,
+    state: {
+      hub_base_url: "http://127.0.0.1:8080",
+      api_key_env: "TEAM_SKILL_HUB_API_KEY",
+      clients: {
+        codex: { enabled: true, config_home: codex, server_name: "teamSkillHub" },
+      },
+    },
+  };
+
+  await applyManagedConfig(context);
+  await applyManagedConfig(context);
+  await selfCheckManagedConfig(context);
+
+  const updated = await readFile(path.join(codex, "config.toml"), "utf8");
+  const writableRootIndex = updated.indexOf(`writable_roots = ["${writableRoot}"]`);
+  const managedBeginIndex = updated.indexOf("# BEGIN TEAM-SKILL-HUB MCP");
+  assert.ok(writableRootIndex >= 0);
+  assert.ok(managedBeginIndex > writableRootIndex);
+  assert.match(updated, /\[hooks\.state\]/);
+  assert.match(updated, /trusted_hash = "sha256:preserve-me"/);
+  assert.equal((updated.match(/\[mcp_servers\.teamSkillHub\]/g) ?? []).length, 1);
+  assert.equal((updated.match(/# BEGIN TEAM-SKILL-HUB MCP/g) ?? []).length, 1);
+  assert.equal((updated.match(/# END TEAM-SKILL-HUB MCP/g) ?? []).length, 1);
+});
+
 test("managed config upgrade migrates legacy ExpertTask hooks to Work-first hooks", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "skill-hub-hook-migration-"));
   const codex = path.join(root, "codex");
