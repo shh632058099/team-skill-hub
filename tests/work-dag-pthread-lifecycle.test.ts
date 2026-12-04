@@ -27,7 +27,7 @@ const REQUEST =
   "and create a merge request if code changes. If no actionable defects are found, report the " +
   "review and explain whether an MR is warranted.";
 
-function fixture() {
+function fixture(repositoryId?: string) {
   const dir = mkdtempSync(join(tmpdir(), "dag-pthread-lifecycle-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   const base = store.getWorkflow("investigation").definition;
@@ -61,6 +61,7 @@ function fixture() {
     title: "Review pthread implementation",
     description: REQUEST,
     workflowId: "pthread-review",
+    ...(repositoryId ? { repositoryId } : {}),
   });
   store.ensureRequirementSnapshot(work.workItemId, 50);
   const current = store.getWorkInternal(work.workItemId);
@@ -81,6 +82,31 @@ function deploymentPolicyContext(
       expertId: "pthread-review-expert",
       runtimeProfile: "test",
       digest: "pthread-review-deployment-config-v" + configVersion,
+    },
+  };
+  return { ...candidate, digest: workDagPolicyContextDigest(candidate) };
+}
+
+function autoRoutedRepositoryPolicyContext(
+  workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>,
+  repositoryId = "pthread-auto-repo",
+): WorkDagPolicyContext {
+  const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+  const candidate: WorkDagPolicyContext = {
+    ...base,
+    repository: {
+      repositoryId,
+      policyDigest: "pthread-auto-repository-policy",
+      verificationCapabilities: ["build", "unit_test"],
+      requiredEvidence: ["build", "unit_test"],
+      publicationPermissions: [],
+    },
+    deployment: {
+      deploymentId: "pthread-auto-deployment",
+      configVersion: 1,
+      expertId: "pthread-review-expert",
+      runtimeProfile: "test",
+      digest: "pthread-auto-deployment-config-v1",
     },
   };
   return { ...candidate, digest: workDagPolicyContextDigest(candidate) };
@@ -467,6 +493,91 @@ test("15273878 / e157ea06: pthread review findings trigger repair, changed-subje
     assert.equal(failedExecutions[0]?.nodeId, "review:r1:1");
     assert.equal(executions.filter((item) => item.state === "succeeded").length, executions.length - 1);
     assert.equal(f.store.listAttempts(f.workId).length, 1);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit and auto-routed repository mismatch is rejected when policy context is pinned", () => {
+  const f = fixture("explicit-repo");
+  try {
+    const current = f.store.getWorkInternal(f.workId);
+    const workflow = f.store.getWorkflow(current.workflowId, current.workflowVersion);
+    const mismatchedPolicy = autoRoutedRepositoryPolicyContext(workflow, "routed-repo");
+
+    assert.throws(
+      () =>
+        f.store.bindRequirementPolicyContext(
+          f.workId,
+          "a",
+          "s",
+          current.stateRevision,
+          current.currentRequirementRevision,
+          mismatchedPolicy,
+          60,
+        ),
+      /DAG_PRIMARY_RESOURCE_MISMATCH/,
+    );
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-routed repository identity lets accepted no-change review complete without deadlock", async () => {
+  const f = fixture();
+  try {
+    const execution = adapters(f.store, f.workId, "no_findings");
+    const repositoryId = "pthread-auto-repo";
+    const policyContextProvider = {
+      resolve(_work: unknown, workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>) {
+        return autoRoutedRepositoryPolicyContext(workflow, repositoryId);
+      },
+    };
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, new WorkDagSeedPlanner(), 30_000, policyContextProvider),
+      new WorkDagScheduler(f.store, execution.adapters),
+    );
+
+    await drive(runtime, f.workId);
+
+    const work = f.store.getWorkInternal(f.workId);
+    const snapshot = f.store.getRequirementSnapshot(f.workId, work.currentRequirementRevision);
+    const context = f.store.getDagContext(f.workId);
+    const stats = execution.stats();
+    const revisions = f.store.listDagRevisions(f.workId);
+
+    assert.equal(work.repositoryId, null);
+    assert.equal(snapshot.policyContext?.repository?.repositoryId, repositoryId);
+    assert.equal(context.primaryResource, "repo:" + repositoryId);
+    assert.ok(context.resourceEnvironments?.["repo:" + repositoryId]);
+    assert.equal(
+      work.status,
+      "completed",
+      JSON.stringify({
+        work,
+        evaluation: f.store.evaluateDagCompletion(f.workId),
+        revisions: revisions.map((revision) => ({
+          revision: revision.revision,
+          reasonCode: revision.reasonCode,
+          nodes: revision.graph.nodes.map((node) => ({
+            id: node.id,
+            kind: node.kind,
+            capability: node.capability,
+            resource: node.resource,
+            mutates: node.mutates,
+          })),
+        })),
+      }),
+    );
+    assert.equal(revisions.length, 1);
+    assert.equal(stats.reviewCalls, 1);
+    assert.equal(stats.agentCalls, 0);
+    assert.deepEqual(stats.verificationCalls, []);
+    assert.deepEqual(stats.publicationCalls, []);
+    assert.equal(stats.changeRequestCalls, 0);
   } finally {
     f.store.close();
     rmSync(f.dir, { recursive: true, force: true });

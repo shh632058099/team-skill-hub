@@ -319,9 +319,11 @@ const WORKER_ERROR_HINTS: Record<string, string> = {
 
 function grpcError(code: grpc.status, message: string): grpc.ServiceError {
   const metadata = new grpc.Metadata();
+  if (/^[A-Z][A-Z0-9_]{1,79}$/.test(message)) {
+    metadata.set("x-expert-error-code", message);
+  }
   const hint = WORKER_ERROR_HINTS[message];
   if (hint) {
-    metadata.set("x-expert-error-code", message);
     metadata.set("x-expert-error-hint-bin", Buffer.from(hint, "utf8"));
   }
   return Object.assign(new Error(message), { code, details: message, metadata });

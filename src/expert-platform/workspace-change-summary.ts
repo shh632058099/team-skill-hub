@@ -28,6 +28,10 @@ const MAX_CHANGED_FILES = 500;
 const MAX_PATH_LENGTH = 1024;
 const MAX_GIT_OUTPUT = 16 * 1024 * 1024;
 
+function compareWorkspacePath(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function normalizeSummaryPath(value: unknown): string {
   if (typeof value !== "string") throw new Error("INVALID_WORKSPACE_CHANGE_SUMMARY");
   try {
@@ -62,9 +66,9 @@ export function normalizeWorkspaceChangeSummary(input: unknown): WorkspaceChange
   if (
     allPaths.length > MAX_CHANGED_FILES ||
     new Set(allPaths).size !== allPaths.length ||
-    changedFiles.join("\0") !== [...changedFiles].sort().join("\0") ||
-    addedFiles.join("\0") !== [...addedFiles].sort().join("\0") ||
-    deletedFiles.join("\0") !== [...deletedFiles].sort().join("\0")
+    changedFiles.join("\0") !== [...changedFiles].sort(compareWorkspacePath).join("\0") ||
+    addedFiles.join("\0") !== [...addedFiles].sort(compareWorkspacePath).join("\0") ||
+    deletedFiles.join("\0") !== [...deletedFiles].sort(compareWorkspacePath).join("\0")
   ) {
     throw new Error("INVALID_WORKSPACE_CHANGE_SUMMARY");
   }
@@ -234,7 +238,7 @@ export async function computeWorkspaceChangeSummary(
   const entries: ChangeEntry[] = [];
   let untrackedInsertions = 0;
   const untrackedSet = new Set(untracked);
-  for (const [filePath, status] of [...byPath.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+  for (const [filePath, status] of [...byPath.entries()].sort(([a], [b]) => compareWorkspacePath(a, b))) {
     if (status === "D") {
       entries.push({ path: filePath, status });
       continue;

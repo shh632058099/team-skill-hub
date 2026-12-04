@@ -915,7 +915,9 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       (initialReview
         ? "Perform an independent review of the repository/workspace baseline for this work item. "
         : "Perform an independent code review of the current workspace changes for this work item. ") +
-      "Do not modify files. Review correctness, regressions, tests, maintainability, and requirement coverage. " +
+      "Do not modify files. Review correctness, regressions, tests, maintainability, and requirement coverage that can be established for the current reviewed subject before downstream delivery. " +
+      "Review only blockers in the current reviewed subject. " +
+      "Do not return rework because publication, push, approval, MR/PR creation, or an MR/PR link is still pending in downstream DAG nodes; those are downstream responsibilities, not review blockers. " +
       "Do not query, wait on, submit, cancel, update, or otherwise control this WorkItem or DAG through MCP. " +
       "Team Skill Hub owns lifecycle progression. If MCP is available, use it only for authorized Skill/Knowledge lookup. " +
       'Return ONLY JSON: {"decision":"accepted"|"rework","reason":"..."}. ' +

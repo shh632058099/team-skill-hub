@@ -28,7 +28,7 @@ interface DeliveryIntent {
 const PUBLICATION_TERM = /\b(?:work\s+branch|working\s+branch|branch)\b|工作分支/i;
 const CHANGE_REQUEST_TERM = /\b(?:MR|PR|merge\s+request|pull\s+request)\b|合并请求|拉取请求/i;
 const DELIVERY_ACTION =
-  /\b(?:create|open|submit|raise|publish|push|send)\b|(?:创建|提交|发起|发布|推送|提)(?=\s*(?:MR|PR|合并请求|拉取请求))/i;
+  /\b(?:create|open|submit|raise|publish|push|send)\b|(?:创建|提交|发起|发布|推送|提)(?=\s*(?:MR|PR|merge\s+request|pull\s+request|合并请求|拉取请求))/i;
 const DELIVERY_DISCUSSION =
   /\b(?:whether|if)\b.{0,40}\b(?:warranted|needed|necessary|appropriate)\b|是否.{0,30}(?:需要|必要|应该|合适)/i;
 const DELIVERY_NEGATION =
@@ -190,7 +190,7 @@ export function resolveWorkIntentDeterministically(originalRequest: string): Res
 
   return {
     resolverIdentity: "builtin-intent-resolver",
-    resolverVersion: "typed-v11",
+    resolverVersion: "typed-v12",
     originalRequest: request,
     originalRequestDigest: stableDigest(request),
     requirements,

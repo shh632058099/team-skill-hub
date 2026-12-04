@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
+import { runRemoteWorkerOnce } from "../src/expert-platform/remote-worker.js";
 import { ExpertStore } from "../src/expert-platform/expert-store.js";
 import { PersistentWorkerRegistry } from "../src/expert-platform/persistent-worker-registry.js";
 import {
@@ -133,6 +134,102 @@ test("gRPC worker identity is bound to metadata credential", async () => {
     await assert.rejects(() => forged.claimTask("worker-1", "ota"), /WORKER_UNAUTHENTICATED/);
     forged.close();
   } finally {
+    await server.close();
+    tasks.close();
+    workers.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("gRPC completion validation exposes safe structured reason code without arbitrary hint", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-grpc-completion-error-"));
+  const tasks = new ExpertTaskStore(path.join(dir, "tasks.sqlite"));
+  const workers = new PersistentWorkerRegistry(path.join(dir, "workers.sqlite"));
+  workers.enroll("worker-1", ["ota"]);
+  workers.approve("worker-1");
+  const token = workers.issueCredential("worker-1");
+  tasks.submit({
+    principalId: "alice",
+    scope: "org",
+    idempotencyKey: "completion-error",
+    problem: "Inspect OTA failure",
+    expertId: "ota",
+  });
+  const server = await startExpertWorkerGrpcServer(tasks, workers, "127.0.0.1:0");
+  const client = new ExpertWorkerClient(server.address, { workerId: "worker-1", credential: token });
+  try {
+    const claim = await client.claimTask("worker-1", "ota");
+    assert.ok(claim);
+    await assert.rejects(
+      () =>
+        client.completeTask(claim!, "result", undefined, undefined, {
+          baseCommit: "a".repeat(40),
+          changedFiles: [],
+          addedFiles: ["examples/basic.c", "REVIEW.md"],
+          deletedFiles: [],
+          diffStat: { filesChanged: 2, insertions: 2, deletions: 0 },
+          contentRevision: "b".repeat(64),
+        }),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /INVALID_WORKSPACE_CHANGE_SUMMARY/);
+        const serviceError = error as Error & { metadata?: { get(key: string): unknown[] } };
+        assert.equal(serviceError.metadata?.get("x-expert-error-code")[0], "INVALID_WORKSPACE_CHANGE_SUMMARY");
+        assert.deepEqual(serviceError.metadata?.get("x-expert-error-hint-bin") ?? [], []);
+        return true;
+      },
+    );
+  } finally {
+    client.close();
+    await server.close();
+    tasks.close();
+    workers.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("real gRPC completion rejection terminally fails the claimed task without lease replay", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-grpc-completion-terminal-"));
+  const tasks = new ExpertTaskStore(path.join(dir, "tasks.sqlite"));
+  const workers = new PersistentWorkerRegistry(path.join(dir, "workers.sqlite"));
+  workers.enroll("worker-1", ["ota"]);
+  workers.approve("worker-1");
+  const token = workers.issueCredential("worker-1");
+  const task = tasks.submit({
+    principalId: "alice",
+    scope: "org",
+    idempotencyKey: "completion-terminal",
+    problem: "Inspect OTA failure",
+    expertId: "ota",
+  });
+  const server = await startExpertWorkerGrpcServer(tasks, workers, "127.0.0.1:0");
+  const client = new ExpertWorkerClient(server.address, { workerId: "worker-1", credential: token });
+  try {
+    assert.equal(
+      await runRemoteWorkerOnce(
+        client,
+        "worker-1",
+        "ota",
+        async () => ({
+          result: "result",
+          workspaceChangeSummary: {
+            baseCommit: "a".repeat(40),
+            changedFiles: [],
+            addedFiles: ["examples/basic.c", "REVIEW.md"],
+            deletedFiles: [],
+            diffStat: { filesChanged: 2, insertions: 2, deletions: 0 },
+            contentRevision: "b".repeat(64),
+          },
+        }),
+        { completionRetryDelaysMs: [] },
+      ),
+      true,
+    );
+    const stored = tasks.get(task.taskId, "alice", "org");
+    assert.equal(stored.status, "failed");
+    assert.equal(stored.result, "INVALID_WORKSPACE_CHANGE_SUMMARY");
+  } finally {
+    client.close();
     await server.close();
     tasks.close();
     workers.close();

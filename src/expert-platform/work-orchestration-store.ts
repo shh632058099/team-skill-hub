@@ -840,6 +840,20 @@ function requestDigest(input: WorkSubmission, workflowId: string): string {
     .digest("hex");
 }
 
+function dagPrimaryResourceIdentity(
+  work: Pick<WorkItemRecord, "repositoryId">,
+  requirementSnapshot?: Pick<RequirementSnapshot, "policyContext"> | null,
+): string | null {
+  const explicitRepositoryId = work.repositoryId?.trim() || "";
+  const routedRepositoryId = requirementSnapshot?.policyContext?.repository?.repositoryId?.trim() || "";
+  const explicitResource = explicitRepositoryId ? "repo:" + explicitRepositoryId : null;
+  const routedResource = routedRepositoryId ? "repo:" + routedRepositoryId : null;
+  if (explicitResource && routedResource && explicitResource !== routedResource) {
+    throw new Error("DAG_PRIMARY_RESOURCE_MISMATCH");
+  }
+  return explicitResource ?? routedResource;
+}
+
 export class WorkOrchestrationStore {
   private readonly db: DatabaseSync;
 
@@ -2773,10 +2787,12 @@ export class WorkOrchestrationStore {
       const workItemId = String(attempt.work_item_id);
       if (expectedWorkItemId === null) {
         expectedWorkItemId = workItemId;
-        const work = this.db.prepare("SELECT repository_id FROM work_items WHERE work_item_id=?").get(workItemId) as
-          Row | undefined;
-        const repositoryId = work?.repository_id == null ? null : String(work.repository_id);
-        const primaryResource = repositoryId ? "repo:" + repositoryId : null;
+        const work = this.getWorkInternal(workItemId);
+        const requirementSnapshot =
+          work.currentRequirementRevision > 0
+            ? this.getRequirementSnapshot(workItemId, work.currentRequirementRevision)
+            : null;
+        const primaryResource = dagPrimaryResourceIdentity(work, requirementSnapshot);
         resourceAliases =
           primaryResource && resource === "workspace"
             ? [resource, primaryResource]
@@ -3516,7 +3532,11 @@ export class WorkOrchestrationStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const work = this.getWorkInternal(workItemId);
-      const primaryResource = work.repositoryId ? "repo:" + work.repositoryId : null;
+      const requirementSnapshot =
+        work.currentRequirementRevision > 0
+          ? this.getRequirementSnapshot(workItemId, work.currentRequirementRevision)
+          : null;
+      const primaryResource = dagPrimaryResourceIdentity(work, requirementSnapshot);
       if (primaryResource && resource !== primaryResource && work.currentSubjectRevision) {
         const primary = this.db
           .prepare(
@@ -4860,6 +4880,7 @@ export class WorkOrchestrationStore {
     if (current.currentRequirementRevision !== expectedRequirementRevision) {
       throw new Error("STALE_REQUIREMENT_REVISION");
     }
+    dagPrimaryResourceIdentity(current, { policyContext });
     const previous = this.getRequirementSnapshot(workItemId, expectedRequirementRevision);
     if (previous.policyContextDigest === policyContext.digest && previous.policyContext)
       return { work: current, snapshot: previous };
@@ -5400,7 +5421,7 @@ export class WorkOrchestrationStore {
       return false;
     const subjectContext: DagContext = {
       subject: work.currentSubjectRevision,
-      primaryResource: work.repositoryId ? "repo:" + work.repositoryId : null,
+      primaryResource: dagPrimaryResourceIdentity(work, currentRequirementSnapshot),
       resourceSubjects: currentResourceSubjects,
       facts: {},
       evidence: [],
@@ -5493,7 +5514,7 @@ export class WorkOrchestrationStore {
     const requirementSnapshot = this.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
     const requirementWorkflow = this.getWorkflow(work.workflowId, work.workflowVersion);
     const resourceSubjects = this.listDagResourceSubjects(workItemId);
-    const primaryResource = work.repositoryId ? "repo:" + work.repositoryId : null;
+    const primaryResource = dagPrimaryResourceIdentity(work, requirementSnapshot);
     const authorizedResources = [
       ...Object.keys(resourceSubjects),
       ...Object.keys(requirementSnapshot.policyContext?.resourcePolicies ?? {}),
@@ -6724,13 +6745,16 @@ export class WorkOrchestrationStore {
       if (!claimNode) throw new Error("DAG_NODE_NOT_FOUND");
       const executionRequirementRevision =
         execution.boundRequirementRevision ?? claimDagRevision.requirementSnapshotRevision;
+      const requirementSnapshot = this.getRequirementSnapshot(execution.workItemId, executionRequirementRevision);
+      const work = this.getWorkInternal(execution.workItemId);
+      const primaryResource = dagPrimaryResourceIdentity(work, requirementSnapshot);
       const outputSnapshot =
         claimDagRevision.outputContractSnapshot ??
         createWorkDagOutputContractSnapshot({
           graph: claimDagRevision.graph,
           obligations: this.getDagObligationsForRequirementRevision(execution.workItemId, executionRequirementRevision),
-          requirementIds: this.getRequirementSnapshot(execution.workItemId, executionRequirementRevision)
-            .unresolved.filter((requirement) => requirement.strength === "required")
+          requirementIds: requirementSnapshot.unresolved
+            .filter((requirement) => requirement.strength === "required")
             .map((requirement) => requirement.id),
         });
       const outputContractErrors = validateNodeOutputs(claimNode, result, outputSnapshot);
@@ -6741,8 +6765,6 @@ export class WorkOrchestrationStore {
             executionEnvironment.identity,
           );
         const workspace = identityMatch ? this.getWorkspaceByKey(identityMatch[1]!) : null;
-        const work = this.getWorkInternal(execution.workItemId);
-        const primaryResource = work.repositoryId ? "repo:" + work.repositoryId : null;
         if (
           !workspace ||
           workspace.workItemId !== execution.workItemId ||
@@ -6823,7 +6845,6 @@ export class WorkOrchestrationStore {
           }
         }
       }
-      const requirementSnapshot = this.getRequirementSnapshot(execution.workItemId, executionRequirementRevision);
       const executionObligations = this.getDagObligationsForRequirementRevision(
         execution.workItemId,
         executionRequirementRevision,
@@ -6903,7 +6924,6 @@ export class WorkOrchestrationStore {
         throw new Error("STALE_DAG_EXECUTION_CLAIM");
       }
 
-      const work = this.getWorkInternal(execution.workItemId);
       const bindsFactsToCurrentSubject =
         claimNode.mutates ||
         (claimNode.kind === "review" && execution.subjectRevision === null) ||
@@ -6914,7 +6934,7 @@ export class WorkOrchestrationStore {
         ? subjectForResource(
             {
               subject: work.currentSubjectRevision,
-              primaryResource: work.repositoryId ? "repo:" + work.repositoryId : null,
+              primaryResource,
               resourceSubjects: this.listDagResourceSubjects(execution.workItemId),
               facts: {},
               evidence: [],

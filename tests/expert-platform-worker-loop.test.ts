@@ -10,6 +10,8 @@ import type { Claim } from "../src/expert-platform/task-store.js";
 class FakeClient {
   renews = 0;
   completed?: string;
+  completeAttempts = 0;
+  completeErrors: Error[] = [];
   failed?: string;
   failureDiagnostic?: unknown;
   stages: Array<{ stage: string; details: string }> = [];
@@ -27,6 +29,9 @@ class FakeClient {
     return this.renewResponse;
   }
   async completeTask(_claim: Claim, result: string): Promise<void> {
+    this.completeAttempts += 1;
+    const error = this.completeErrors.shift();
+    if (error) throw error;
     this.completed = result;
   }
   async failTask(_claim: Claim, reason: string, diagnostic?: unknown): Promise<void> {
@@ -61,6 +66,83 @@ test("remote worker renews lease while executor runs then completes", async () =
   assert.equal(await execution, true);
   assert.ok(client.renews >= 2);
   assert.equal(client.completed, "result");
+});
+
+function grpcHubError(code: number, reasonCode: string): Error {
+  const error = new Error(String(code) + " FAILED_PRECONDITION: " + reasonCode) as Error & {
+    code: number;
+    details: string;
+    metadata: { get(key: string): unknown[] };
+  };
+  error.code = code;
+  error.details = reasonCode;
+  error.metadata = {
+    get(key: string) {
+      return key === "x-expert-error-code" ? [reasonCode] : [];
+    },
+  };
+  return error;
+}
+
+test("completion transient failure retries result delivery without rerunning executor", async () => {
+  const client = new FakeClient(claim);
+  client.completeErrors.push(grpcHubError(14, "HUB_UNAVAILABLE"), grpcHubError(14, "HUB_UNAVAILABLE"));
+  let executorCalls = 0;
+
+  assert.equal(
+    await runRemoteWorkerOnce(
+      client,
+      "worker-1",
+      "ota",
+      async () => {
+        executorCalls += 1;
+        return "result";
+      },
+      { completionRetryDelaysMs: [0, 0] },
+    ),
+    true,
+  );
+
+  assert.equal(executorCalls, 1);
+  assert.equal(client.completeAttempts, 3);
+  assert.equal(client.completed, "result");
+  assert.equal(client.failed, undefined);
+});
+
+test("deterministic completion rejection terminally fails the same task", async () => {
+  const client = new FakeClient(claim);
+  client.completeErrors.push(grpcHubError(9, "INVALID_WORKSPACE_CHANGE_SUMMARY"));
+  let executorCalls = 0;
+
+  assert.equal(
+    await runRemoteWorkerOnce(
+      client,
+      "worker-1",
+      "ota",
+      async () => {
+        executorCalls += 1;
+        return "result";
+      },
+      { completionRetryDelaysMs: [] },
+    ),
+    true,
+  );
+
+  assert.equal(executorCalls, 1);
+  assert.equal(client.completeAttempts, 1);
+  assert.equal(client.completed, undefined);
+  assert.equal(client.failed, "INVALID_WORKSPACE_CHANGE_SUMMARY");
+});
+
+test("stale completion rejection is never converted into failTask", async () => {
+  const client = new FakeClient(claim);
+  client.completeErrors.push(grpcHubError(9, "STALE_ATTEMPT"));
+
+  await assert.rejects(
+    () => runRemoteWorkerOnce(client, "worker-1", "ota", async () => "result", { completionRetryDelaysMs: [] }),
+    /STALE_ATTEMPT/,
+  );
+  assert.equal(client.failed, undefined);
 });
 
 test("lease renewal failure stops completion and aborts executor", async () => {

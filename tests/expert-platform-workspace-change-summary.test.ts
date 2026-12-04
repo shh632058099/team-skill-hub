@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync, unlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync, unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { computeWorkspaceChangeSummary } from "../src/expert-platform/workspace-change-summary.js";
+import {
+  computeWorkspaceChangeSummary,
+  normalizeWorkspaceChangeSummary,
+} from "../src/expert-platform/workspace-change-summary.js";
 
 function initRepo(root: string) {
   execFileSync("git", ["init", "-b", "main", root]);
@@ -60,6 +63,24 @@ test("workspace change summary is deterministic and captures modified added and 
     writeFileSync(path.join(clone, "new.txt"), "different\n");
     const changed = await computeWorkspaceChangeSummary(clone, baseCommit);
     assert.notEqual(changed.contentRevision, summary.contentRevision);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workspace change summary round-trips mixed-case canonical path ordering", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "workspace-summary-roundtrip-"));
+  const repo = path.join(dir, "repo");
+  try {
+    const baseCommit = initRepo(repo);
+    writeFileSync(path.join(repo, "REVIEW.md"), "review\n");
+    mkdirSync(path.join(repo, "examples"));
+    writeFileSync(path.join(repo, "examples", "basic.c"), "int main(void) { return 0; }\n");
+    writeFileSync(path.join(repo, "z.txt"), "z\n");
+
+    const summary = await computeWorkspaceChangeSummary(repo, baseCommit);
+
+    assert.deepEqual(normalizeWorkspaceChangeSummary(summary), summary);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

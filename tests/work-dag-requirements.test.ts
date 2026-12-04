@@ -1498,6 +1498,7 @@ test("delivery intent normalizes equivalent MR/PR phrasing to the same condition
     "After fixing issues, raise a pull request.",
     "有修改则创建工作分支并提交 MR。",
     "修复后提 PR。",
+    "完成后准备并提交 Merge Request（MR），不要合并。",
   ];
   const normalized = variants.map((description, index) => {
     const dir = mkdtempSync(join(tmpdir(), "work-delivery-intent-" + index + "-"));

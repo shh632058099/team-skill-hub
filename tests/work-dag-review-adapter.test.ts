@@ -262,6 +262,8 @@ test("agent review prompt uses the current RequirementSnapshot authority", async
     assert.match(claim.problem, /RequirementSnapshot revision: 3/);
     assert.match(claim.problem, /snapshot-specialist/);
     assert.match(claim.problem, /Original request:\s*review me/);
+    assert.match(claim.problem, /Do not return rework because.*MR\/PR.*downstream/i);
+    assert.match(claim.problem, /Review only blockers in the current reviewed subject/i);
   } finally {
     f.works.close();
     f.tasks.close();

@@ -60,6 +60,39 @@ export interface RemoteWorkerOptions {
   heartbeatMs?: number;
   expertId?: string;
   modelRetryDelaysMs?: readonly number[];
+  completionRetryDelaysMs?: readonly number[];
+}
+
+type HubRpcFailure = {
+  grpcCode?: number;
+  reasonCode?: string;
+};
+
+function hubRpcFailure(error: unknown): HubRpcFailure {
+  const candidate =
+    error && typeof error === "object"
+      ? (error as {
+          code?: unknown;
+          details?: unknown;
+          message?: unknown;
+          metadata?: { get?: (key: string) => unknown[] };
+        })
+      : {};
+  const message = typeof candidate.message === "string" ? candidate.message : "";
+  const parsed = /^(\d+)\s+[A-Z_]+:?\s*(.*)$/.exec(message);
+  const grpcCode = typeof candidate.code === "number" ? candidate.code : parsed ? Number(parsed[1]) : undefined;
+  const metadataGet =
+    typeof candidate.metadata?.get === "function" ? candidate.metadata.get.bind(candidate.metadata) : undefined;
+  const metadataReason = String(metadataGet?.("x-expert-error-code")?.[0] ?? "");
+  const details = typeof candidate.details === "string" ? candidate.details : (parsed?.[2] ?? "");
+  const reasonCandidate = metadataReason || details;
+  const reasonCode = /^[A-Z][A-Z0-9_]{1,79}$/.test(reasonCandidate) ? reasonCandidate : undefined;
+  return { ...(grpcCode === undefined ? {} : { grpcCode }), ...(reasonCode ? { reasonCode } : {}) };
+}
+
+function isTransientCompletionFailure(error: unknown): boolean {
+  const code = hubRpcFailure(error).grpcCode;
+  return code !== undefined && [4, 8, 10, 13, 14].includes(code);
 }
 
 async function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
@@ -218,16 +251,41 @@ export async function runRemoteWorkerOnce(
       await client.failTask(claim, agentFailureReason(result, executionOutcome));
       return true;
     }
-    await client.completeTask(
-      claim,
-      result,
-      source,
-      verificationResults,
-      workspaceChangeSummary,
-      runtimeSessionId,
-      executionEnvironment,
-    );
-    return true;
+    const completionRetryDelays = options.completionRetryDelaysMs ?? [250, 1_000, 3_000];
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await client.completeTask(
+          claim,
+          result,
+          source,
+          verificationResults,
+          workspaceChangeSummary,
+          runtimeSessionId,
+          executionEnvironment,
+        );
+        return true;
+      } catch (error) {
+        const failure = hubRpcFailure(error);
+        if (failure.grpcCode === 9 && failure.reasonCode === "STALE_ATTEMPT") throw error;
+        if (failure.grpcCode === 9 && failure.reasonCode) {
+          await stage("completion.failed", failure.reasonCode);
+          await client.failTask(claim, failure.reasonCode);
+          return true;
+        }
+        const retryIndex = attempt - 1;
+        if (!isTransientCompletionFailure(error) || retryIndex >= completionRetryDelays.length) throw error;
+        await stage(
+          "completion.retry",
+          JSON.stringify({
+            ...(failure.grpcCode === undefined ? {} : { grpcCode: failure.grpcCode }),
+            ...(failure.reasonCode ? { reasonCode: failure.reasonCode } : {}),
+            retryAttempt: attempt,
+            maxAttempts: completionRetryDelays.length + 1,
+          }),
+        );
+        await waitForRetry(completionRetryDelays[retryIndex] ?? 0, controller.signal);
+      }
+    }
   } finally {
     clearInterval(heartbeat);
   }
