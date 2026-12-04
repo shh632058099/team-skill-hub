@@ -23,6 +23,21 @@ NEGATED_EXPERT_REQUEST = re.compile(
     re.IGNORECASE,
 )
 
+EXPLICIT_TEAM_SKILL_HUB_DELEGATION = re.compile(
+    rf"(?:请\s*)?(?:使用|用|调用|通过|让|交给|委派(?:给)?|安排)\s*(?:一下\s*)?"
+    rf"{TEAM_SKILL_HUB}(?:\s*(?:的)?\s*(?:专家|expert))?",
+    re.IGNORECASE,
+)
+EXPERT_EXECUTION_ACTION = re.compile(
+    r"(?:执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试|"
+    r"修改|补充|新增|添加|实现|开发|重构|优化|运行|跑(?:单测|测试)?|"
+    r"提交|创建|提(?:交)?\s*(?:MR|PR)|帮|"
+    r"execute|run|review|fix|verify|build|test|analy[sz]e|modify|implement|add|create|submit)",
+    re.IGNORECASE,
+)
+PROMPT_CLAUSE_SEPARATOR = re.compile(r"[。！？；;：:\r\n]+")
+
+
 EXPLICIT_EXPERT_REQUESTS = (
     re.compile(rf"(?:请\s*)?(?:使用|用|调用|通过|让|交给|委派(?:给)?|安排)\s*(?:一下\s*)?{TEAM_SKILL_HUB}.{{0,24}}(?:执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试|帮)", re.IGNORECASE),
     re.compile(rf"\b(?:use|ask|have)\s+(?:the\s+)?{TEAM_SKILL_HUB}\b.{{0,24}}(?:execute|run|review|fix|verify|build|test|analy[sz]e)", re.IGNORECASE),
@@ -50,6 +65,10 @@ def explicitly_requests_expert_execution(payload: dict) -> bool:
         return False
     if NEGATED_EXPERT_REQUEST.search(prompt):
         return False
+    for clause in PROMPT_CLAUSE_SEPARATOR.split(prompt):
+        delegation = EXPLICIT_TEAM_SKILL_HUB_DELEGATION.search(clause)
+        if delegation and EXPERT_EXECUTION_ACTION.search(clause[delegation.end():]):
+            return True
     return any(pattern.search(prompt) for pattern in EXPLICIT_EXPERT_REQUESTS)
 
 

@@ -7,6 +7,11 @@ import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestratio
 import { WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
 import { createDeliveryDagAdapters } from "../src/expert-platform/work-dag-delivery-adapters.js";
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
+import {
+  workflowOnlyDagPolicyContext,
+  workDagPolicyContextDigest,
+  type WorkDagPolicyContext,
+} from "../src/expert-platform/work-dag-policy-context.js";
 
 function baseFixture(
   node: { kind: "publication" | "change_request"; capability: string },
@@ -195,6 +200,293 @@ test("publication prepare node waits on existing publication worker and emits co
   assert.equal(f.store.listDagArtifacts(f.workId)[0]?.artifactId, "artifact-1");
   f.store.close();
   rmSync(f.dir, { recursive: true, force: true });
+});
+
+test("auto-routed workspace delivery resolves the pinned primary repository", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-delivery-auto-route-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+  try {
+    const base = store.getWorkflow("investigation").definition;
+    store.putWorkflow("dynamic-delivery-auto", 1, {
+      ...structuredClone(base),
+      validation: { requiredEvidence: [], required: [] },
+      review: { required: false },
+      publication: { required: false, mode: "work_branch", approvalRequired: false },
+      completion: { require: ["no_unresolved_blocker"] },
+      graph: { mode: "dynamic-dag" },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "a",
+      scope: "s",
+      idempotencyKey: "auto-route-delivery",
+      sourceType: "mcp",
+      title: "t",
+      description: "d",
+      workflowId: "dynamic-delivery-auto",
+    });
+    store.ensureRequirementSnapshot(work.workItemId, 10);
+    let current = store.getWorkInternal(work.workItemId);
+    const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
+    const policyBase = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const candidate: WorkDagPolicyContext = {
+      ...policyBase,
+      repository: {
+        repositoryId: "repo-auto",
+        policyDigest: "repo-auto-policy",
+        verificationCapabilities: [],
+        requiredEvidence: [],
+        publicationPermissions: ["prepare-commit", "push-work-branch", "create-change-request"],
+      },
+      deployment: {
+        deploymentId: "auto-deployment",
+        configVersion: 1,
+        expertId: "auto-expert",
+        runtimeProfile: "test",
+        digest: "auto-deployment-v1",
+      },
+    };
+    const policyContext = { ...candidate, digest: workDagPolicyContextDigest(candidate) };
+    store.bindRequirementPolicyContext(
+      work.workItemId,
+      "a",
+      "s",
+      current.stateRevision,
+      current.currentRequirementRevision,
+      policyContext,
+      11,
+    );
+    current = store.getWorkInternal(work.workItemId);
+    store.setCurrentSubjectRevision(
+      work.workItemId,
+      "a",
+      "s",
+      current.stateRevision,
+      "workspace:" + "a".repeat(64),
+      12,
+    );
+
+    const graph: DagGraph = {
+      nodes: [
+        {
+          id: "delivery",
+          kind: "publication",
+          capability: "prepare",
+          subject: "workspace:" + "a".repeat(64),
+          resource: "workspace",
+          mutates: false,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    };
+    const input = store.getDagPlannerInput(work.workItemId);
+    const proposal = store.submitDagProposal(
+      {
+        workItemId: work.workItemId,
+        principalId: "a",
+        scope: "s",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: 0,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "p",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "delivery",
+        graph,
+      },
+      20,
+    );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+
+    let observedTarget: any;
+    const publications: any = {
+      listPublications: () => [],
+    };
+    const gateway: any = {
+      ensurePublication: (_workItemId: string, _principalId: string, _scope: string, _now: number, target: any) => {
+        observedTarget = target;
+        return {
+          publicationId: "pub-auto",
+          workItemId: work.workItemId,
+          workAttemptId: "attempt-auto",
+          repositoryId: "repo-auto",
+          state: "preparing",
+          sourceSubjectRevision: "workspace:" + "a".repeat(64),
+          lastErrorCode: null,
+        };
+      },
+      recordPreparedPublicationArtifact: () => {},
+      ensureChangeRequest: () => {
+        throw new Error("unexpected");
+      },
+    };
+    const adapter = createDeliveryDagAdapters(store, publications, undefined, gateway).find(
+      (item) => item.kind === "publication",
+    )!;
+    const context: any = {
+      work: store.getWorkInternal(work.workItemId),
+      node: graph.nodes[0],
+      execution: {
+        nodeExecutionId: "exec-auto",
+        workItemId: work.workItemId,
+        nodeId: "delivery",
+        createdDagRevision: 1,
+        generation: 1,
+        state: "running",
+        fence: 1,
+        idempotencyKey: "delivery-auto",
+        subjectRevision: "workspace:" + "a".repeat(64),
+        resourceIdentity: "workspace",
+        claimOwner: "hub",
+        claimLeaseUntil: null,
+        startedAt: 1,
+        finishedAt: null,
+        result: null,
+        externalRef: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      dagRevision: 1,
+      signal: new AbortController().signal,
+    };
+
+    await adapter.execute(context);
+    assert.deepEqual(observedTarget, {
+      resourceKey: "workspace",
+      repositoryId: "repo-auto",
+      subjectRevision: "workspace:" + "a".repeat(64),
+    });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("auto-routed workspace change request resolves the pinned primary repository", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-delivery-auto-route-cr-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+  try {
+    const base = store.getWorkflow("investigation").definition;
+    store.putWorkflow("dynamic-delivery-auto-cr", 1, {
+      ...structuredClone(base),
+      validation: { requiredEvidence: [], required: [] },
+      review: { required: false },
+      publication: { required: false, mode: "work_branch", approvalRequired: false },
+      completion: { require: ["no_unresolved_blocker"] },
+      graph: { mode: "dynamic-dag" },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "a",
+      scope: "s",
+      idempotencyKey: "auto-route-change-request",
+      sourceType: "mcp",
+      title: "t",
+      description: "d",
+      workflowId: "dynamic-delivery-auto-cr",
+    });
+    store.ensureRequirementSnapshot(work.workItemId, 10);
+    let current = store.getWorkInternal(work.workItemId);
+    const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
+    const policyBase = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const candidate: WorkDagPolicyContext = {
+      ...policyBase,
+      repository: {
+        repositoryId: "repo-auto",
+        policyDigest: "repo-auto-policy",
+        verificationCapabilities: [],
+        requiredEvidence: [],
+        publicationPermissions: ["prepare-commit", "push-work-branch", "create-change-request"],
+      },
+      deployment: {
+        deploymentId: "auto-deployment",
+        configVersion: 1,
+        expertId: "auto-expert",
+        runtimeProfile: "test",
+        digest: "auto-deployment-v1",
+      },
+    };
+    const policyContext = { ...candidate, digest: workDagPolicyContextDigest(candidate) };
+    store.bindRequirementPolicyContext(
+      work.workItemId,
+      "a",
+      "s",
+      current.stateRevision,
+      current.currentRequirementRevision,
+      policyContext,
+      11,
+    );
+    current = store.getWorkInternal(work.workItemId);
+    store.setCurrentSubjectRevision(
+      work.workItemId,
+      "a",
+      "s",
+      current.stateRevision,
+      "workspace:" + "a".repeat(64),
+      12,
+    );
+
+    let observedTarget: any;
+    const publications: any = { listPublications: () => [] };
+    const requests: any = { getByPublication: () => null };
+    const gateway: any = {
+      ensurePublication: () => {
+        throw new Error("unexpected");
+      },
+      recordPreparedPublicationArtifact: () => {},
+      ensureChangeRequest: (_workItemId: string, _principalId: string, _scope: string, _now: number, target: any) => {
+        observedTarget = target;
+        return {};
+      },
+    };
+    const adapter = createDeliveryDagAdapters(store, publications, requests, gateway).find(
+      (item) => item.kind === "change_request",
+    )!;
+    const subject = "workspace:" + "a".repeat(64);
+    const context: any = {
+      work: store.getWorkInternal(work.workItemId),
+      node: {
+        id: "cr-auto",
+        kind: "change_request",
+        capability: "create",
+        subject,
+        resource: "workspace",
+        mutates: false,
+        requirements: [],
+      },
+      execution: {
+        nodeExecutionId: "exec-cr-auto",
+        workItemId: work.workItemId,
+        nodeId: "cr-auto",
+        createdDagRevision: 1,
+        generation: 1,
+        state: "running",
+        fence: 1,
+        idempotencyKey: "cr-auto",
+        subjectRevision: subject,
+        resourceIdentity: "workspace",
+        claimOwner: "hub",
+        claimLeaseUntil: null,
+        startedAt: 1,
+        finishedAt: null,
+        result: null,
+        externalRef: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      dagRevision: 1,
+      signal: new AbortController().signal,
+    };
+
+    await adapter.execute(context);
+    assert.deepEqual(observedTarget, {
+      resourceKey: "workspace",
+      repositoryId: "repo-auto",
+      subjectRevision: subject,
+    });
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("delivery nodes bind publication lookup and gateway calls to their repository resource", async () => {

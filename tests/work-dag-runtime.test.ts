@@ -119,7 +119,7 @@ function fixture(
   const work = store.createOrReuseWork({
     principalId: "a",
     scope: "s",
-    idempotencyKey: requiredEvidence.join(","),
+    idempotencyKey: requiredEvidence.join(",") || "no-required-evidence",
     sourceType: "mcp",
     title: "t",
     description: "do work",
@@ -943,6 +943,136 @@ test("3838fdce: malformed agent outcome marker blocks without success or blind r
     rmSync(f.dir, { recursive: true, force: true });
   }
 });
+
+for (const deliveryFailure of [
+  { kind: "publication" as const, capability: "prepare", code: "PUBLICATION_ARTIFACT_IDENTITY_MISMATCH" },
+  { kind: "change_request" as const, capability: "create", code: "CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH" },
+]) {
+  test(deliveryFailure.code + " blocks once instead of replanning an identical delivery graph", async () => {
+    const f = fixture([], 5, ["on_failure"]);
+    try {
+      let current = f.store.getWorkInternal(f.workId);
+      f.store.setCurrentSubjectRevision(f.workId, "a", "s", current.stateRevision, "workspace:" + "a".repeat(64), 70);
+      current = f.store.getWorkInternal(f.workId);
+      const input = f.store.getDagPlannerInput(f.workId);
+      const deliveryNode: DagGraph["nodes"][number] = {
+        id: "delivery",
+        kind: deliveryFailure.kind,
+        capability: deliveryFailure.capability,
+        subject: current.currentSubjectRevision,
+        resource: "workspace",
+        mutates: false,
+        requirements: [],
+      };
+      const graph: DagGraph =
+        deliveryFailure.kind === "change_request"
+          ? {
+              nodes: [
+                {
+                  id: "publication-prepare-history",
+                  kind: "publication",
+                  capability: "prepare",
+                  subject: current.currentSubjectRevision,
+                  resource: "workspace",
+                  mutates: false,
+                  requirements: [],
+                },
+                {
+                  id: "publication-push-history",
+                  kind: "publication",
+                  capability: "push",
+                  subject: current.currentSubjectRevision,
+                  resource: "workspace",
+                  mutates: false,
+                  requirements: [],
+                },
+                deliveryNode,
+              ],
+              edges: [
+                { from: "publication-prepare-history", to: "publication-push-history" },
+                { from: "publication-push-history", to: "delivery" },
+              ],
+            }
+          : { nodes: [deliveryNode], edges: [] };
+      const proposal = f.store.submitDagProposal(
+        {
+          workItemId: f.workId,
+          principalId: "a",
+          scope: "s",
+          expectedWorkRevision: input.frozen.workRevision,
+          expectedDagRevision: 0,
+          expectedRequirementRevision: input.frozen.requirementRevision,
+          plannerIdentity: "initial-test",
+          plannerVersion: "1",
+          plannerInputDigest: input.digest,
+          reasonCode: "initial",
+          graph,
+        },
+        80,
+      );
+      assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+      if (deliveryFailure.kind === "change_request") {
+        for (const nodeId of ["publication-prepare-history", "publication-push-history"]) {
+          let historical = f.store.claimDagNode(
+            f.workId,
+            "a",
+            "s",
+            nodeId,
+            "history",
+            f.store.getWorkInternal(f.workId).stateRevision,
+            1,
+            80,
+            1_000,
+          );
+          historical = f.store.startDagNodeExecution(historical.nodeExecutionId, "history", historical.fence, 80);
+          f.store.reconcileDagNodeResult(
+            historical.nodeExecutionId,
+            "history",
+            historical.fence,
+            { status: "succeeded" },
+            80,
+          );
+        }
+      }
+
+      let calls = 0;
+      const adapter: WorkDagExecutorAdapter = {
+        kind: deliveryFailure.kind,
+        capability: deliveryFailure.capability,
+        async execute() {
+          calls++;
+          return { status: "failed", summary: deliveryFailure.code };
+        },
+      };
+      const planner = {
+        identity: "must-not-replan",
+        version: "1",
+        async propose() {
+          throw new Error("SHOULD_NOT_REPLAN");
+        },
+      };
+      const runtime = new WorkDagRuntime(
+        f.store,
+        new WorkDagPlannerCoordinator(f.store, planner),
+        new WorkDagScheduler(f.store, [adapter]),
+      );
+
+      assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 81), true);
+      assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 82), true);
+
+      const work = f.store.getWorkInternal(f.workId);
+      assert.equal(work.status, "blocked");
+      assert.equal(work.blockedReason, "DAG_EXECUTOR_FAILED");
+      assert.match(work.blockedContext ?? "", new RegExp(deliveryFailure.code));
+      assert.equal(calls, 1);
+      assert.equal(f.store.listDagRevisions(f.workId).length, 1);
+      assert.equal(f.store.listDagProposals(f.workId).length, 1);
+    } finally {
+      f.store.close();
+      rmSync(f.dir, { recursive: true, force: true });
+    }
+  });
+}
 
 test("deterministic publication stale failure blocks once instead of consuming re-plan budget", async () => {
   const f = fixture(["expert_result"]);

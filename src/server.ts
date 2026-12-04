@@ -1219,10 +1219,20 @@ export async function startServer(
       return { error: "invalid status" };
     }
     try {
-      return withExpertTaskStore((store) => ({
+      const result = withExpertTaskStore((store) => ({
         ...store.adminTasks({ limit: Number(limit || 20), offset: Number(offset || 0), status, expertId, workerId, q }),
         feedbackMetrics: store.adminFeedbackMetrics(),
       }));
+      const tasks = (result.tasks as Array<Record<string, unknown>>).map((task) => {
+        const workItemId = task.work_item_id == null ? "" : String(task.work_item_id);
+        if (!workItemId || !workRuntimeResources) return { ...task, work_status: null };
+        try {
+          return { ...task, work_status: workRuntimeResources.work.getWorkInternal(workItemId).status };
+        } catch {
+          return { ...task, work_status: null };
+        }
+      });
+      return { ...result, tasks };
     } catch (error) {
       reply.code(503);
       return { error: error instanceof Error ? error.message : "TASK_LIST_FAILED" };

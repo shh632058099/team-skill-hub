@@ -190,6 +190,54 @@ class SessionHookTests(unittest.TestCase):
             self.assertEqual(denied_again.returncode, 2)
             self.assertIn('TEAM_SKILL_HUB_WORK_HOOK_ERROR:EXPERT_EXECUTION_NOT_EXPLICIT', denied_again.stderr)
 
+    def test_explicit_expert_remote_workspace_request_allows_submit_work(self):
+        with tempfile.TemporaryDirectory() as state_dir:
+            env = dict(
+                os.environ,
+                TEAM_SKILL_HUB_REQUEST_STATE_DIR=state_dir,
+                TEAM_SKILL_HUB_API_KEY='hook-secret',
+            )
+            prompt_id = 'turn-explicit-remote-workspace'
+            prompt = (
+                '使用 Team Skill Hub 专家及其远程仓库工作区，对 pthread仓库补充示例程序，'
+                '多线程，以及C++兼容问题，跑单测并提MR'
+            )
+            submitted = invoke(
+                {
+                    'hook_event_name': 'UserPromptSubmit',
+                    'session_id': SESSION,
+                    'prompt_id': prompt_id,
+                    'prompt': prompt,
+                },
+                env,
+            )
+            self.assertEqual(submitted.returncode, 0, submitted.stderr)
+            state = json.loads((Path(state_dir) / f'{SESSION}.json').read_text())
+            self.assertIs(state['expert_execution_requested'], True)
+
+            allowed = invoke(
+                {
+                    'hook_event_name': 'PreToolUse',
+                    'tool_name': 'mcp__teamSkillHub__submit_work',
+                    'session_id': SESSION,
+                    'prompt_id': prompt_id,
+                    'tool_input': {
+                        'title': 'pthread examples',
+                        'description': 'add pthread examples and C++ compatibility coverage',
+                        'idempotencyKey': 'pthread-examples',
+                        'routingMode': 'explicit',
+                        'expertId': 'thread_pool',
+                    },
+                },
+                env,
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stderr)
+            updated = json.loads(allowed.stdout)['hookSpecificOutput']['updatedInput']
+            self.assertEqual(updated['expertId'], 'thread_pool')
+            self.assertEqual(updated['routingMode'], 'explicit')
+            self.assertEqual(updated['clientSessionId'], SESSION)
+            self.assertRegex(updated['sourceRequestId'], r'^srq_[a-f0-9]{64}$')
+
     def test_matched_work_tool_fails_closed_on_bad_session_input_or_credential(self):
         cases = (
             (

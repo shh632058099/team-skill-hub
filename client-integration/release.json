@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": 25,
+  "version": 26,
   "minimumSupportedVersion": 1,
-  "hookRuntimeVersion": "1.5.6",
+  "hookRuntimeVersion": "1.5.7",
   "hookSchemaVersion": 1
 }

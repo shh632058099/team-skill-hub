@@ -176,6 +176,29 @@ test("Codex submit_work requires an explicit Team Skill Hub expert request on th
     });
     assert.equal(allowed.permissionDecision, "allow");
     assert.equal(allowed.updatedInput.clientSessionId, session);
+
+    await invoke({
+      hook_event_name: "UserPromptSubmit",
+      session_id: session,
+      turn_id: "turn-explicit-remote-workspace",
+      prompt:
+        "使用 Team Skill Hub 专家及其远程仓库工作区，对 pthread仓库补充示例程序，多线程，以及C++兼容问题，跑单测并提MR",
+    });
+    const remoteWorkspaceAllowed = await invoke({
+      hook_event_name: "PreToolUse",
+      session_id: session,
+      turn_id: "turn-explicit-remote-workspace",
+      tool_name: "mcp__teamSkillHub__submit_work",
+      tool_input: {
+        title: "pthread examples",
+        description: "add pthread examples and C++ compatibility coverage",
+        idempotencyKey: "pthread-examples",
+        routingMode: "explicit",
+        expertId: "thread_pool",
+      },
+    });
+    assert.equal(remoteWorkspaceAllowed.permissionDecision, "allow");
+    assert.equal(remoteWorkspaceAllowed.updatedInput.expertId, "thread_pool");
   } finally {
     await rm(temp, { recursive: true, force: true });
   }

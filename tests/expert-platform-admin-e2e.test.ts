@@ -857,6 +857,18 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.equal(Array.isArray(reconciledWork.dag.lateResults), true);
     assert.ok(reconciledWork.dag.requirementSnapshot);
     assert.equal(reconciledWork.dag.requirementSnapshot.revision, reconciledWork.work.currentRequirementRevision);
+    const linkedTaskListResponse = await fetch(
+      base + "/admin/api/expert-tasks?q=" + encodeURIComponent(reconciledWork.currentTask.taskId),
+    );
+    assert.equal(linkedTaskListResponse.status, 200);
+    const linkedTaskList = await linkedTaskListResponse.json();
+    const linkedTaskListRow = linkedTaskList.tasks.find(
+      (item: { task_id: string }) => item.task_id === reconciledWork.currentTask.taskId,
+    );
+    assert.ok(linkedTaskListRow);
+    assert.equal(linkedTaskListRow.work_item_id, adminWork.workItemId);
+    assert.equal(linkedTaskListRow.work_status, reconciledWork.work.status);
+
     const linkedTaskResponse = await fetch(base + "/admin/api/expert-tasks/" + reconciledWork.currentTask.taskId);
     assert.equal(linkedTaskResponse.status, 200);
     const linkedTask = await linkedTaskResponse.json();

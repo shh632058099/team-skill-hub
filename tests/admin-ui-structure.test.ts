@@ -451,4 +451,6 @@ test("expert admin Work Items use submission time, omit Workflow column, and gro
   assert.match(ADMIN_EXPERTS_HTML, /function groupTasksByWorkItem/);
   assert.match(ADMIN_EXPERTS_HTML, /task-work-group/);
   assert.match(ADMIN_EXPERTS_HTML, /work_item_id/);
+  assert.match(ADMIN_EXPERTS_HTML, /work_status/);
+  assert.match(ADMIN_EXPERTS_HTML, /task-work-status/);
 });

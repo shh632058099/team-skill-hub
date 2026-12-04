@@ -4,6 +4,7 @@ import type { WorkChangeRequestRecord, WorkChangeRequestStore } from "./work-cha
 import { assertChangeRequestResultMatchesRepository } from "./git-change-request-provider.js";
 import type { DagDeferredExecution, WorkDagExecutionContext, WorkDagExecutorAdapter } from "./work-dag-engine.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
+import { canonicalResourceIdentity } from "./work-dag.js";
 
 export interface WorkDagDeliveryTarget {
   resourceKey: string;
@@ -11,10 +12,12 @@ export interface WorkDagDeliveryTarget {
   subjectRevision: string | null;
 }
 
-function deliveryTarget(context: WorkDagExecutionContext): WorkDagDeliveryTarget {
+function deliveryTarget(store: WorkOrchestrationStore, context: WorkDagExecutionContext): WorkDagDeliveryTarget {
   const resourceKey = context.node.resource ?? "workspace";
-  const repositoryId = resourceKey.startsWith("repo:")
-    ? resourceKey.slice("repo:".length).trim() || null
+  const primaryResource = store.getDagContext(context.work.workItemId).primaryResource;
+  const canonicalResource = canonicalResourceIdentity(resourceKey, primaryResource);
+  const repositoryId = canonicalResource?.startsWith("repo:")
+    ? canonicalResource.slice("repo:".length).trim() || null
     : context.work.repositoryId;
   return {
     resourceKey,
@@ -79,7 +82,7 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
   ) {}
 
   correlationRef(context: WorkDagExecutionContext): string {
-    const target = deliveryTarget(context);
+    const target = deliveryTarget(this.store, context);
     return [
       "publication-key",
       context.work.workItemId,
@@ -121,7 +124,7 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
     if (context.node.capability !== "prepare" && context.node.capability !== "push") {
       return { status: "failed", summary: "PUBLICATION_CAPABILITY_UNSUPPORTED" };
     }
-    const target = deliveryTarget(context);
+    const target = deliveryTarget(this.store, context);
     let publication =
       currentPublication(this.publications, context.work.workItemId, target) ??
       this.gateway.ensurePublication(
@@ -143,7 +146,7 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
   }
 
   async reconcile(context: WorkDagExecutionContext): Promise<DagNodeResult | null> {
-    const target = deliveryTarget(context);
+    const target = deliveryTarget(this.store, context);
     let publication = currentPublication(this.publications, context.work.workItemId, target);
     if (!publication) return null;
     if (publication.state === "blocked" || publication.state === "failed" || publication.state === "cancelled") {
@@ -233,7 +236,7 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
   ) {}
 
   correlationRef(context: WorkDagExecutionContext): string {
-    const target = deliveryTarget(context);
+    const target = deliveryTarget(this.store, context);
     return [
       "change-request-key",
       context.work.workItemId,
@@ -245,7 +248,7 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
     if (context.node.capability !== "create") {
       return { status: "failed", summary: "CHANGE_REQUEST_CAPABILITY_UNSUPPORTED" };
     }
-    const target = deliveryTarget(context);
+    const target = deliveryTarget(this.store, context);
     this.gateway.ensureChangeRequest(
       context.work.workItemId,
       context.work.principalId,
@@ -257,7 +260,7 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
   }
 
   async reconcile(context: WorkDagExecutionContext): Promise<DagNodeResult | null> {
-    const target = deliveryTarget(context);
+    const target = deliveryTarget(this.store, context);
     const publication = currentPublication(this.publications, context.work.workItemId, target);
     if (!publication) return null;
     const request = this.requests.getByPublication(publication.publicationId);

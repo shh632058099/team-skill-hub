@@ -32,6 +32,12 @@ function Test-ExplicitExpertExecution($Event) {
     }
     if ([string]::IsNullOrWhiteSpace($prompt) -or $prompt -notmatch '(?i)team[\s_-]*skill[\s_-]*hub') { return $false }
     if ($prompt -match '(?i)((不要|不用|无需|别|禁止|不是)\s*((使用|用|调用|让|交给|委派(给)?|安排)\s*)?team[\s_-]*skill[\s_-]*hub|team[\s_-]*skill[\s_-]*hub.{0,24}(不要|不用|无需|别|禁止)\s*(执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试)|\b(do\s+not|don''t|dont|never)\s+(use|ask|have|delegate)\b.{0,24}team[\s_-]*skill[\s_-]*hub|team[\s_-]*skill[\s_-]*hub.{0,24}\b(do\s+not|don''t|dont|never)\s+(execute|run|review|fix|verify|build|test|analy[sz]e))') { return $false }
+    $delegationPattern = '(?i)(请\s*)?(使用|用|调用|通过|让|交给|委派(给)?|安排)\s*(一下\s*)?team[\s_-]*skill[\s_-]*hub(\s*(的)?\s*(专家|expert))?'
+    $actionPattern = '(?i)(执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试|修改|补充|新增|添加|实现|开发|重构|优化|运行|跑(单测|测试)?|提交|创建|提(交)?\s*(MR|PR)|帮|execute|run|review|fix|verify|build|test|analy[sz]e|modify|implement|add|create|submit)'
+    foreach ($clause in ($prompt -split '[。！？；;：:\r\n]+')) {
+        $match = [regex]::Match($clause, $delegationPattern)
+        if ($match.Success -and $clause.Substring($match.Index + $match.Length) -match $actionPattern) { return $true }
+    }
     if ($prompt -match '(?i)(请\s*)?(使用|用|调用|通过|让|交给|委派(给)?|安排)\s*(一下\s*)?team[\s_-]*skill[\s_-]*hub.{0,24}(执行|处理|分析|检查|统计|评审|审查|修复|验证|构建|编译|测试|帮)') { return $true }
     if ($prompt -match '(?i)\b(use|ask|have)\s+(the\s+)?team[\s_-]*skill[\s_-]*hub\b.{0,24}(execute|run|review|fix|verify|build|test|analy[sz]e)') { return $true }
     if ($prompt -match '(?i)\bdelegate(\s+\w+){0,3}\s+to\s+(the\s+)?team[\s_-]*skill[\s_-]*hub\b') { return $true }
