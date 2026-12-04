@@ -13,6 +13,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import type { Claim } from "./task-store.js";
+import type { ExecutionEnvironmentBinding } from "./verification-policy.js";
 import type { ExpertModelConfig } from "./expert-store.js";
 import {
   ensureSingleUidWorkspaceOwnerAccess,
@@ -322,12 +323,40 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         source?: { repositoryUrl?: string; repositoryBranch?: string; commitSha: string };
         verificationResults?: import("./verification-policy.js").VerificationEvidenceResult[];
         workspaceChangeSummary?: WorkspaceChangeSummary;
+        executionEnvironment?: ExecutionEnvironmentBinding;
         executionOutcome?: import("./agent-execution-outcome.js").AgentExecutionOutcome;
       }
   > => {
     const backend = options.backend ?? "claude";
     if (backend !== "codex" && backend !== "claude") throw new Error("INVALID_EXECUTOR_BACKEND");
     const inheritedEnvironment = resolveClaimExecutionEnvironment(claim, options.image);
+    const inspectEnvironmentImage = options.runProcess === undefined && options.runVerificationPolicy === undefined;
+    const actualStartImageDigest =
+      (inspectEnvironmentImage
+        ? await inspectDockerImageId(inheritedEnvironment.image)
+        : inheritedEnvironment.imageDigest
+      )?.toLowerCase() ?? null;
+    if (inheritedEnvironment.imageDigest && actualStartImageDigest !== inheritedEnvironment.imageDigest.toLowerCase()) {
+      throw new Error("EXECUTION_ENVIRONMENT_IMAGE_MISMATCH");
+    }
+    const executionEnvironment =
+      claim.workspaceKey && actualStartImageDigest
+        ? {
+            revision: inheritedEnvironment.revision,
+            imageRef: inheritedEnvironment.image,
+            imageDigest: actualStartImageDigest,
+            identity:
+              "workspace:" +
+              claim.workspaceKey +
+              "|rev:" +
+              String(inheritedEnvironment.revision) +
+              "|image:" +
+              actualStartImageDigest,
+          }
+        : undefined;
+    if (inheritedEnvironment.identity && executionEnvironment?.identity !== inheritedEnvironment.identity) {
+      throw new Error("EXECUTION_ENVIRONMENT_IDENTITY_MISMATCH");
+    }
     let runtimePolicy: {
       workspaceAccess: "read-only" | "read-write";
       agentPermissions: "read-only" | "workspace-write";
@@ -454,6 +483,18 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         }),
       );
     }
+    if (executionEnvironment?.revision === 0 && claim.workspaceKey) {
+      if (!options.onStage) throw new Error("WORKSPACE_REPORT_UNAVAILABLE");
+      await options.onStage(
+        claim,
+        "environment.base.verified",
+        JSON.stringify({
+          workspaceKey: claim.workspaceKey,
+          imageRef: executionEnvironment.imageRef,
+          imageDigest: executionEnvironment.imageDigest,
+        }),
+      );
+    }
     const sourcePath = preparedRepository?.path ?? options.sourcePath;
     if (claim.executionKind === "verification") {
       if (!preparedRepository) throw new Error("VERIFICATION_WORKSPACE_UNAVAILABLE");
@@ -467,12 +508,6 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         );
         if (workspaceAccess === "read-write" && workspacePermissionModel === "shared-gid-v1") {
           grantExecutionContainerAccess(preparedRepository.path, "read-only");
-        }
-      }
-      if (!options.runVerificationPolicy && inheritedEnvironment.revision > 0) {
-        const localImageDigest = await inspectDockerImageId(inheritedEnvironment.image);
-        if (localImageDigest !== inheritedEnvironment.imageDigest) {
-          throw new Error("EXECUTION_ENVIRONMENT_IMAGE_MISMATCH");
         }
       }
       const verificationRunner = options.runVerificationPolicy ?? runVerificationPolicy;
@@ -494,6 +529,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         .digest("hex")
         .slice(0, 16);
       const verificationEnvironmentIdentity =
+        executionEnvironment?.identity ??
         inheritedEnvironment.identity ??
         [
           `worker:${claim.workerId}`,
@@ -510,6 +546,13 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         ...verification,
         subjectRevision: verificationSubject,
         environmentIdentity: verificationEnvironmentIdentity,
+        ...(executionEnvironment
+          ? {
+              environmentRevision: executionEnvironment.revision,
+              environmentImageRef: executionEnvironment.imageRef,
+              environmentImageDigest: executionEnvironment.imageDigest,
+            }
+          : {}),
         verifierIdentity,
       }));
       return {
@@ -521,6 +564,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         },
         verificationResults,
         ...(workspaceChangeSummary ? { workspaceChangeSummary } : {}),
+        ...(executionEnvironment ? { executionEnvironment } : {}),
       };
     }
     let runtimeStatePath: string | undefined;
@@ -907,13 +951,30 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       let verificationResults: import("./verification-policy.js").VerificationEvidenceResult[] | undefined;
       if ((claim.validationSnapshot?.length ?? 0) > 0) {
         if (!preparedRepository) throw new Error("VERIFICATION_WORKSPACE_UNAVAILABLE");
+        const currentEnvironment = installerBroker?.current();
+        const verificationImage = currentEnvironment?.imageRef ?? inheritedEnvironment.image;
+        const verificationEnvironment =
+          currentEnvironment?.imageRef && currentEnvironment.imageDigest && currentEnvironment.identity
+            ? {
+                revision: currentEnvironment.revision,
+                imageRef: currentEnvironment.imageRef,
+                imageDigest: currentEnvironment.imageDigest,
+                identity: currentEnvironment.identity,
+              }
+            : executionEnvironment;
+        if (inspectEnvironmentImage && verificationEnvironment?.imageDigest) {
+          const localImageDigest = await inspectDockerImageId(verificationImage);
+          if (localImageDigest !== verificationEnvironment.imageDigest) {
+            throw new Error("EXECUTION_ENVIRONMENT_IMAGE_MISMATCH");
+          }
+        }
         const verificationRunner = options.runVerificationPolicy ?? runVerificationPolicy;
         const rawVerification = await verificationRunner(
           preparedRepository.path,
           claim.validationSnapshot ?? [],
           signal,
           {
-            image: installerBroker?.current().imageRef ?? inheritedEnvironment.image,
+            image: verificationImage,
             containerNamePrefix: `task-${createHash("sha256").update(`${claim.taskId}:${claim.runId}`).digest("hex").slice(0, 20)}`,
             ...(workspacePermissionModel === "single-uid-v2"
               ? { runAsUid: workerUid, runAsGid: workerGid }
@@ -926,13 +987,12 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           .digest("hex")
           .slice(0, 16);
         const verificationEnvironmentIdentity =
-          installerBroker?.current().identity ??
-          inheritedEnvironment.identity ??
+          verificationEnvironment?.identity ??
           [
             `worker:${claim.workerId}`,
             `backend:${backend}`,
             `profile:${runtimeProfile ?? "legacy"}`,
-            `image:${inheritedEnvironment.image}`,
+            `image:${verificationImage}`,
           ].join("|");
         const verifierIdentity = `team-skill-hub-worker@1|policy:${validationPolicyHash}`;
         verificationResults = rawVerification.map((verification) => ({
@@ -941,6 +1001,13 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
             ? `workspace:${workspaceChangeSummary.contentRevision}`
             : preparedRepository.commitSha,
           environmentIdentity: verificationEnvironmentIdentity,
+          ...(verificationEnvironment
+            ? {
+                environmentRevision: verificationEnvironment.revision,
+                environmentImageRef: verificationEnvironment.imageRef,
+                environmentImageDigest: verificationEnvironment.imageDigest,
+              }
+            : {}),
           verifierIdentity,
         }));
       }
@@ -956,6 +1023,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
             ...(verificationResults ? { verificationResults } : {}),
             ...(workspaceChangeSummary ? { workspaceChangeSummary } : {}),
             ...(runtimeSessionId ? { runtimeSessionId } : {}),
+            ...(executionEnvironment ? { executionEnvironment } : {}),
             ...(executionOutcome ? { executionOutcome } : {}),
           }
         : executionOutcome

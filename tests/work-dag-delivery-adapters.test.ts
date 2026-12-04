@@ -8,7 +8,10 @@ import { WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
 import { createDeliveryDagAdapters } from "../src/expert-platform/work-dag-delivery-adapters.js";
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 
-function baseFixture(node: { kind: "publication" | "change_request"; capability: string }) {
+function baseFixture(
+  node: { kind: "publication" | "change_request"; capability: string },
+  repositoryId: string = "repo",
+) {
   const dir = mkdtempSync(join(tmpdir(), "dag-delivery-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   const base = store.getWorkflow("investigation").definition;
@@ -28,6 +31,7 @@ function baseFixture(node: { kind: "publication" | "change_request"; capability:
     title: "t",
     description: "d",
     workflowId: "dynamic-delivery",
+    repositoryId,
   });
   store.ensureRequirementSnapshot(work.workItemId);
   let current = store.getWorkInternal(work.workItemId);
@@ -76,7 +80,7 @@ function baseFixture(node: { kind: "publication" | "change_request"; capability:
     },
     20,
   );
-  assert.equal(proposal.status, "accepted");
+  assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
   if (node.kind === "publication" && node.capability === "push") {
     current = store.getWorkInternal(work.workItemId);
     let prepared = store.claimDagNode(
@@ -277,6 +281,172 @@ test("delivery nodes bind publication lookup and gateway calls to their reposito
   }
 });
 
+test("repo-b change-request retry never reuses repo-a publication or MR", async () => {
+  const f = baseFixture({ kind: "publication", capability: "prepare" });
+  try {
+    const subjectA = "workspace:" + "a".repeat(64);
+    const subjectB = "workspace:" + "b".repeat(64);
+    f.store.setDagResourceSubject(f.workId, "repo:repo-b", subjectB, 21);
+    const publicationA: any = {
+      publicationId: "pub-a",
+      workItemId: f.workId,
+      workAttemptId: "attempt-a",
+      repositoryId: "repo-a",
+      repositoryIdentityRevision: 1,
+      publicationPolicyRevision: 1,
+      ownerWorkerId: "worker-a",
+      branchName: "work/a",
+      state: "pushed",
+      sourceSubjectRevision: subjectA,
+      commitSha: "a".repeat(40),
+      executionSnapshot: {
+        repositoryUrl: "https://github.com/example/repo-a.git",
+        defaultBranch: "main",
+        credentialRef: "credential-a",
+      },
+    };
+    const publicationB: any = {
+      publicationId: "pub-b",
+      workItemId: f.workId,
+      workAttemptId: "attempt-b",
+      repositoryId: "repo-b",
+      repositoryIdentityRevision: 2,
+      publicationPolicyRevision: 1,
+      ownerWorkerId: "worker-b",
+      branchName: "work/b",
+      state: "pushed",
+      sourceSubjectRevision: subjectB,
+      commitSha: "b".repeat(40),
+      executionSnapshot: {
+        repositoryUrl: "https://github.com/example/repo-b.git",
+        defaultBranch: "main",
+        credentialRef: "credential-b",
+      },
+    };
+    const requestA: any = {
+      changeRequestId: "cr-a",
+      workItemId: f.workId,
+      workAttemptId: "attempt-a",
+      publicationId: "pub-a",
+      ownerWorkerId: "worker-a",
+      repositoryIdentity: "repo-a@1",
+      repositoryUrl: "https://github.com/example/repo-a.git",
+      headBranch: "work/a",
+      headCommit: "a".repeat(40),
+      baseBranch: "main",
+      title: "A",
+      body: "A",
+      idempotencyKey: "publication:pub-a",
+      credentialGrantRef: "credential-a",
+      state: "created",
+      provider: "github",
+      externalId: "11",
+      url: "https://github.com/example/repo-a/pull/11",
+      lastErrorCode: null,
+    };
+    const requestB: any = {
+      changeRequestId: "cr-b",
+      workItemId: f.workId,
+      workAttemptId: "attempt-b",
+      publicationId: "pub-b",
+      ownerWorkerId: "worker-b",
+      repositoryIdentity: "repo-b@2",
+      repositoryUrl: "https://github.com/example/repo-b.git",
+      headBranch: "work/b",
+      headCommit: "b".repeat(40),
+      baseBranch: "main",
+      title: "B",
+      body: "B",
+      idempotencyKey: "publication:pub-b",
+      credentialGrantRef: "credential-b",
+      state: "created",
+      provider: "github",
+      externalId: "22",
+      url: "https://github.com/example/repo-b/pull/22",
+      lastErrorCode: null,
+    };
+    let includePublicationB = false;
+    const publications: any = {
+      listPublications: () => (includePublicationB ? [publicationA, publicationB] : [publicationA]),
+    };
+    const requestLookups: string[] = [];
+    const requests: any = {
+      getByPublication: (publicationId: string) => {
+        requestLookups.push(publicationId);
+        return publicationId === "pub-b" ? requestB : requestA;
+      },
+    };
+    let ensureTarget: any;
+    const gateway: any = {
+      ensurePublication: () => {
+        throw new Error("unexpected");
+      },
+      recordPreparedPublicationArtifact: () => {},
+      ensureChangeRequest: (_workItemId: string, _principalId: string, _scope: string, _now: number, target: any) => {
+        ensureTarget = target;
+        return requestB;
+      },
+    };
+    const adapter = createDeliveryDagAdapters(f.store, publications, requests, gateway).find(
+      (item) => item.kind === "change_request",
+    )!;
+    const work = f.store.getWorkInternal(f.workId);
+    const context: any = {
+      work,
+      node: {
+        id: "repo-b-change-request",
+        kind: "change_request",
+        capability: "create",
+        subject: subjectB,
+        resource: "repo:repo-b",
+        mutates: false,
+        requirements: [],
+      },
+      execution: {
+        nodeExecutionId: "exec-repo-b-cr",
+        workItemId: f.workId,
+        nodeId: "repo-b-change-request",
+        createdDagRevision: 1,
+        generation: 1,
+        state: "running",
+        fence: 1,
+        idempotencyKey: "repo-b-change-request",
+        subjectRevision: subjectB,
+        resourceIdentity: "repo:repo-b",
+        claimOwner: "hub",
+        claimLeaseUntil: null,
+        startedAt: 1,
+        finishedAt: null,
+        result: null,
+        externalRef: null,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+      dagRevision: 1,
+      signal: new AbortController().signal,
+    };
+
+    assert.equal(await adapter.reconcile!(context), null);
+    assert.deepEqual(requestLookups, []);
+    await adapter.execute(context);
+    assert.deepEqual(ensureTarget, {
+      resourceKey: "repo:repo-b",
+      repositoryId: "repo-b",
+      subjectRevision: subjectB,
+    });
+
+    includePublicationB = true;
+    const result = await adapter.reconcile!(context);
+    assert.equal(result?.status, "succeeded");
+    assert.equal(result?.artifacts?.[0]?.artifactId, "change-request:github:22");
+    assert.equal(result?.artifacts?.[0]?.resourceIdentity, "repo:repo-b");
+    assert.deepEqual(requestLookups, ["pub-b"]);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test("publication push and change request nodes consume their existing durable lifecycles", async () => {
   const push = baseFixture({ kind: "publication", capability: "push" });
   try {
@@ -287,6 +457,7 @@ test("publication push and change request nodes consume their existing durable l
           publicationId: "pub",
           workItemId: push.workId,
           workAttemptId: "a1",
+          repositoryId: "repo",
           state: pubState,
           sourceSubjectRevision: "workspace:" + "a".repeat(64),
           commitSha: "c".repeat(40),
@@ -327,27 +498,51 @@ test("publication push and change request nodes consume their existing durable l
   const cr = baseFixture({ kind: "publication", capability: "prepare" });
   try {
     let crState = "pending";
+    const publication: any = {
+      publicationId: "pub",
+      workItemId: cr.workId,
+      workAttemptId: "a1",
+      repositoryId: "repo",
+      repositoryIdentityRevision: 1,
+      publicationPolicyRevision: 1,
+      ownerWorkerId: "worker",
+      branchName: "work/x",
+      state: "pushed",
+      sourceSubjectRevision: "workspace:" + "a".repeat(64),
+      commitSha: "c".repeat(40),
+      artifactRef: "artifact-1",
+      executionSnapshot: {
+        repositoryUrl: "https://github.com/example/project.git",
+        defaultBranch: "main",
+        credentialRef: "publish-ref",
+      },
+    };
     const publications: any = {
-      listPublications: () => [
-        {
-          publicationId: "pub",
-          state: "pushed",
-          sourceSubjectRevision: "workspace:" + "a".repeat(64),
-          commitSha: "c".repeat(40),
-          artifactRef: "artifact-1",
-        },
-      ],
+      listPublications: () => [publication],
+    };
+    let requestRecord: any = {
+      changeRequestId: "cr",
+      workItemId: cr.workId,
+      workAttemptId: "a1",
+      publicationId: "pub",
+      ownerWorkerId: "worker",
+      repositoryIdentity: "repo@1",
+      repositoryUrl: "https://github.com/example/project.git",
+      headBranch: "work/x",
+      headCommit: "c".repeat(40),
+      baseBranch: "main",
+      title: "t",
+      body: "d",
+      idempotencyKey: "publication:pub",
+      credentialGrantRef: "publish-ref",
+      state: crState,
+      provider: crState === "created" ? "github" : null,
+      externalId: crState === "created" ? "1" : null,
+      url: crState === "created" ? "https://github.com/example/project/pull/1" : null,
+      lastErrorCode: null,
     };
     const requests: any = {
-      getByPublication: () => ({
-        changeRequestId: "cr",
-        publicationId: "pub",
-        state: crState,
-        provider: crState === "created" ? "github" : null,
-        externalId: crState === "created" ? "1" : null,
-        url: crState === "created" ? "https://example.test/pr/1" : null,
-        lastErrorCode: null,
-      }),
+      getByPublication: () => requestRecord,
     };
     const gateway: any = {
       ensurePublication: () => {
@@ -397,9 +592,41 @@ test("publication push and change request nodes consume their existing durable l
     const started = await adapter.execute(context);
     assert.equal("kind" in started && started.kind, "deferred");
     crState = "created";
+    requestRecord = {
+      ...requestRecord,
+      state: crState,
+      provider: "github",
+      externalId: "1",
+      url: "https://github.com/example/project/pull/1",
+    };
     const result = await adapter.reconcile!(context);
-    assert.equal(result?.status, "succeeded");
+    assert.equal(result?.status, "succeeded", JSON.stringify(result));
     assert.equal(result?.facts?.[0]?.key, "change_request.created");
+    requestRecord = {
+      ...requestRecord,
+      provider: "gitlab",
+      externalId: "1",
+      url: "https://gitlab.com/example/project/-/merge_requests/1",
+    };
+    const wrongProvider = await adapter.reconcile!(context);
+    assert.equal(wrongProvider?.status, "failed");
+    assert.equal(wrongProvider?.summary, "CHANGE_REQUEST_PROVIDER_MISMATCH");
+    requestRecord = {
+      ...requestRecord,
+      provider: "github",
+      url: "https://github.com/other/project/pull/1",
+    };
+    const wrongTarget = await adapter.reconcile!(context);
+    assert.equal(wrongTarget?.status, "failed");
+    assert.equal(wrongTarget?.summary, "CHANGE_REQUEST_TARGET_MISMATCH");
+    requestRecord = {
+      ...requestRecord,
+      url: "https://github.com/example/project/pull/1",
+      headCommit: "d".repeat(40),
+    };
+    const wrongSource = await adapter.reconcile!(context);
+    assert.equal(wrongSource?.status, "failed");
+    assert.equal(wrongSource?.summary, "CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH");
   } finally {
     cr.store.close();
     rmSync(cr.dir, { recursive: true, force: true });

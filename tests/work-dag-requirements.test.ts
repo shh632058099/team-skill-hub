@@ -5,16 +5,154 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
+import { getEvidenceContract } from "../src/expert-platform/work-dag-output-contracts.js";
+import { canonicalResourceIdentity } from "../src/expert-platform/work-dag.js";
 import {
   policyContextObligations,
+  workDagPolicyContextDigest,
+  workDagRelevantPolicyDigest,
   workflowOnlyDagPolicyContext,
 } from "../src/expert-platform/work-dag-policy-context.js";
 import {
   classifyRequirementUpdateImpact,
   effectiveObligations,
-  evidenceRequirementSemanticsDigest,
+  normalizeWorkRequirements,
+  outputRequirementSemanticsDigest,
   policyObligations,
 } from "../src/expert-platform/work-dag-requirements.js";
+
+const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
+const TEST_SUBJECT_REVISION = "a".repeat(40);
+function bindInitialSubject(store: WorkOrchestrationStore, workItemId: string): void {
+  const current = store.getWorkInternal(workItemId);
+  store.setCurrentSubjectRevision(workItemId, "a", "s", current.stateRevision, TEST_SUBJECT_REVISION, 2);
+}
+
+type TestEnvironmentBinding = {
+  revision: number;
+  imageRef: string;
+  imageDigest: string;
+  identity: string;
+  workerId: string;
+};
+
+function bindInitialPolicyContext(store: WorkOrchestrationStore, workItemId: string): void {
+  const current = store.getWorkInternal(workItemId);
+  const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
+  const snapshot = store.getRequirementSnapshot(workItemId, current.currentRequirementRevision);
+  const basePolicy = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+  const policyContext = {
+    ...basePolicy,
+    deployment: {
+      deploymentId: "test-deployment",
+      configVersion: 1,
+      expertId: "test-expert",
+      runtimeProfile: "codex-readonly",
+      digest: "test-deployment",
+    },
+    repository: current.repositoryId
+      ? {
+          repositoryId: current.repositoryId,
+          policyDigest: "test-repository:" + current.repositoryId,
+          verificationCapabilities: ["ctest", "integration_test", "unit_test"],
+          publicationPermissions: [],
+        }
+      : basePolicy.repository,
+    executorCapabilities: {
+      ...basePolicy.executorCapabilities,
+      verification: ["ctest", "integration_test", "unit_test"],
+    },
+    digest: "",
+  };
+  policyContext.digest = workDagPolicyContextDigest(policyContext as any);
+  store.bindRequirementPolicyContext(
+    workItemId,
+    "a",
+    "s",
+    current.stateRevision,
+    snapshot.revision,
+    policyContext as any,
+    2,
+  );
+}
+
+function bindInitialEnvironment(store: WorkOrchestrationStore, workItemId: string): TestEnvironmentBinding {
+  const current = store.getWorkInternal(workItemId);
+  const attempt = store.createWorkAttempt(
+    workItemId,
+    "a",
+    "s",
+    current.stateRevision,
+    {
+      reason: "initial",
+      expertId: "test-expert",
+      deploymentId: "test-deployment",
+      deploymentConfigVersion: 1,
+      createdBy: "a",
+    },
+    3,
+  );
+  const workspaceResource = current.repositoryId ? "repo:" + current.repositoryId : "workspace";
+  const workspace = store.ensureWorkspace(workItemId, attempt.workAttemptId, {
+    resourceKey: workspaceResource,
+    ...(current.repositoryId
+      ? {
+          repositoryId: current.repositoryId,
+          repositoryUrl: "https://example.test/" + current.repositoryId + ".git",
+          branch: "main",
+        }
+      : {}),
+  } as any);
+  store.assignWorkspaceOwner(workspace.workspaceId, "worker", "/srv/work/" + workspace.workspaceKey, 4);
+  const environment = store.bindWorkspaceExecutionEnvironmentBase(
+    workspace.workspaceId,
+    "worker",
+    "team-skill-hub-test:1",
+    "sha256:" + "1".repeat(64),
+    5,
+  );
+  return {
+    revision: environment.revision,
+    imageRef: environment.baseImageRef!,
+    imageDigest: environment.baseImageDigest!,
+    identity: "workspace:" + workspace.workspaceKey + "|rev:0|image:" + environment.baseImageDigest,
+    workerId: "worker",
+  };
+}
+
+function evidenceEnvironmentFields(binding: TestEnvironmentBinding) {
+  return {
+    environmentRevision: binding.revision,
+    environmentImageRef: binding.imageRef,
+    environmentImageDigest: binding.imageDigest,
+    environmentIdentity: binding.identity,
+  };
+}
+
+function expectedEvidenceSemanticsDigest(
+  store: WorkOrchestrationStore,
+  workItemId: string,
+  snapshot: ReturnType<WorkOrchestrationStore["getRequirementSnapshot"]>,
+  evidenceType: string,
+): string {
+  const work = store.getWorkInternal(workItemId);
+  const workflow = store.getWorkflow(work.workflowId, work.workflowVersion).definition;
+  const dagRevision = store.getDagRevision(workItemId, work.currentDagRevision);
+  const outputSnapshot = dagRevision.outputContractSnapshot!;
+  const contract = getEvidenceContract(evidenceType, outputSnapshot)!;
+  const resource =
+    contract.scope === "resource" ? canonicalResourceIdentity("workspace", outputSnapshot.primaryResource) : null;
+  const relevantPolicyDigest =
+    contract.validity.policyContext === "required" ? workDagRelevantPolicyDigest(snapshot.policyContext, resource) : "";
+  return outputRequirementSemanticsDigest(
+    effectiveObligations(workflow, snapshot.requirements, snapshot.unresolved, snapshot.policyObligations),
+    "evidence",
+    evidenceType,
+    resource,
+    relevantPolicyDigest,
+    contract.digest,
+  );
+}
 
 test("RequirementSnapshot pins legacy workflow policy obligations once and runtime effective obligations ignore later workflow shape", () => {
   const dir = mkdtempSync(join(tmpdir(), "work-pinned-policy-obligations-"));
@@ -92,7 +230,40 @@ test("conditional code-change policy activates build/publication obligations onl
   }
 });
 
-test("conditional code-change may omit delivery while preserving build, unit-test and review gates", () => {
+test("feature-change delivery is inactive when the workspace has no changes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-feature-no-change-delivery-"));
+  try {
+    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    const workflow = store.getWorkflow("feature-change").definition;
+    const obligations = policyObligations(workflow);
+    const build = obligations.find(
+      (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "build",
+    )!;
+    const unit = obligations.find(
+      (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "unit_test",
+    )!;
+    const review = obligations.find(
+      (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "review.accepted",
+    )!;
+    const publish = obligations.find(
+      (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "publication.succeeded",
+    )!;
+    const changeRequest = obligations.find(
+      (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "change_request.created",
+    )!;
+
+    assert.deepEqual(build.condition, { kind: "always" });
+    assert.deepEqual(unit.condition, { kind: "always" });
+    assert.deepEqual(review.condition, { kind: "always" });
+    assert.deepEqual(publish.condition, { kind: "fact", key: "workspace.changed", equals: true });
+    assert.deepEqual(changeRequest.condition, { kind: "fact", key: "workspace.changed", equals: true });
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("127f7e47: conditional code-change may omit delivery while preserving unconditional build, unit-test and review gates", () => {
   const dir = mkdtempSync(join(tmpdir(), "work-conditional-no-delivery-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
@@ -239,8 +410,9 @@ test("policy context binding revisions requirements before execution and rejects
       resourcePolicies: {},
       limits: { maxReplans: 12, maxReworks: 2, maxTurnsPerRun: 20 },
       usage: { replansUsed: 0, reworksUsed: 0, continuationTurns: 0 },
-      digest: "strict-policy-digest",
+      digest: "",
     };
+    strict.digest = workDagPolicyContextDigest(strict as any);
     const current = store.getWorkInternal(work.workItemId);
     const bound = store.bindRequirementPolicyContext(
       work.workItemId,
@@ -268,6 +440,12 @@ test("policy context binding revisions requirements before execution and rejects
       120,
     );
     const afterAttempt = store.getWorkInternal(work.workItemId);
+    const driftedStrict = {
+      ...strict,
+      deployment: { ...strict.deployment!, digest: "dep-v2" },
+      digest: "",
+    };
+    driftedStrict.digest = workDagPolicyContextDigest(driftedStrict as any);
     assert.throws(
       () =>
         store.bindRequirementPolicyContext(
@@ -276,7 +454,7 @@ test("policy context binding revisions requirements before execution and rejects
           "team",
           afterAttempt.stateRevision,
           afterAttempt.currentRequirementRevision,
-          { ...strict, digest: "drifted-policy-digest" } as any,
+          driftedStrict as any,
           130,
         ),
       /REQUIREMENT_POLICY_CONTEXT_DRIFT/,
@@ -348,8 +526,9 @@ test("legacy empty PolicyContext cannot bypass active Attempt deployment binding
         runtimeProfile: "codex-readonly",
         digest: "deployment-b",
       },
-      digest: "policy-context-b",
+      digest: "",
     };
+    driftedPolicy.digest = workDagPolicyContextDigest(driftedPolicy as any);
     const input = store.getDagPlannerInput(work.workItemId);
     const proposal = store.submitDagProposal({
       workItemId: work.workItemId,
@@ -391,8 +570,9 @@ test("legacy empty PolicyContext cannot bypass active Attempt deployment binding
         runtimeProfile: "codex-readonly",
         digest: "deployment-a",
       },
-      digest: "policy-context-a",
+      digest: "",
     };
+    pinnedPolicy.digest = workDagPolicyContextDigest(pinnedPolicy as any);
     const bound = store.bindRequirementPolicyContext(
       work.workItemId,
       "alice",
@@ -402,7 +582,7 @@ test("legacy empty PolicyContext cannot bypass active Attempt deployment binding
       pinnedPolicy,
       120,
     );
-    assert.equal(bound.snapshot.policyContextDigest, "policy-context-a");
+    assert.equal(bound.snapshot.policyContextDigest, pinnedPolicy.digest);
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -442,7 +622,7 @@ test("RequirementSnapshot is immutable, versioned, CAS fenced and preserves stro
       "alice",
       "team",
       current.stateRevision,
-      1,
+      current.currentRequirementRevision,
       [
         {
           id: "user:ctest",
@@ -594,13 +774,15 @@ test("evidence becomes stale when the requirement semantics for its type changes
       workflowId: "dynamic-req",
     });
     store.ensureRequirementSnapshot(work.workItemId);
+    bindInitialSubject(store, work.workItemId);
+
     let current = store.getWorkInternal(work.workItemId);
     store.updateRequirementSnapshot(
       work.workItemId,
       "a",
       "s",
       current.stateRevision,
-      1,
+      current.currentRequirementRevision,
       [
         {
           id: "user:ctest",
@@ -613,8 +795,10 @@ test("evidence becomes stale when the requirement semantics for its type changes
       "typed-v1",
       10,
     );
+
+    bindInitialPolicyContext(store, work.workItemId);
     const input = store.getDagPlannerInput(work.workItemId);
-    store.submitDagProposal(
+    const proposal = store.submitDagProposal(
       {
         workItemId: work.workItemId,
         principalId: "a",
@@ -632,7 +816,7 @@ test("evidence becomes stale when the requirement semantics for its type changes
               id: "verify",
               kind: "verification",
               capability: "ctest",
-              subject: null,
+              subject: TEST_SUBJECT_REVISION,
               resource: "workspace",
               mutates: false,
               requirements: [],
@@ -643,6 +827,8 @@ test("evidence becomes stale when the requirement semantics for its type changes
       },
       20,
     );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    const environmentBinding = bindInitialEnvironment(store, work.workItemId);
     current = store.getWorkInternal(work.workItemId);
     let claim = store.claimDagNode(work.workItemId, "a", "s", "verify", "worker", current.stateRevision, 1, 21, 1000);
     claim = store.startDagNodeExecution(claim.nodeExecutionId, "worker", claim.fence, 22);
@@ -652,7 +838,16 @@ test("evidence becomes stale when the requirement semantics for its type changes
       claim.fence,
       {
         status: "succeeded",
-        evidence: [{ type: "ctest", passed: true, subjectRevision: null, verifierIdentity: "worker" }],
+        executionEnvironment: environmentBinding,
+        evidence: [
+          {
+            type: "ctest",
+            passed: true,
+            subjectRevision: TEST_SUBJECT_REVISION,
+            verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...evidenceEnvironmentFields(environmentBinding),
+          },
+        ],
       },
       23,
     );
@@ -665,7 +860,7 @@ test("evidence becomes stale when the requirement semantics for its type changes
       "a",
       "s",
       current.stateRevision,
-      2,
+      current.currentRequirementRevision,
       [
         {
           id: "user:ctest",
@@ -707,6 +902,8 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
       workflowId: "dynamic-policy-evidence",
     });
     const initial = store.ensureRequirementSnapshot(work.workItemId, 1);
+    bindInitialSubject(store, work.workItemId);
+
     let current = store.getWorkInternal(work.workItemId);
     store.updateRequirementSnapshot(
       work.workItemId,
@@ -726,6 +923,8 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
       "typed-v1",
       2,
     );
+
+    bindInitialPolicyContext(store, work.workItemId);
     const input = store.getDagPlannerInput(work.workItemId);
     const proposal = store.submitDagProposal(
       {
@@ -745,7 +944,7 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
               id: "verify",
               kind: "verification",
               capability: "ctest",
-              subject: null,
+              subject: TEST_SUBJECT_REVISION,
               resource: "workspace",
               mutates: false,
               requirements: [],
@@ -757,6 +956,7 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
       3,
     );
     assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    const environmentBinding = bindInitialEnvironment(store, work.workItemId);
     current = store.getWorkInternal(work.workItemId);
     let claim = store.claimDagNode(
       work.workItemId,
@@ -776,35 +976,58 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
       claim.fence,
       {
         status: "succeeded",
-        evidence: [{ type: "ctest", passed: true, subjectRevision: null, verifierIdentity: "worker" }],
+        executionEnvironment: environmentBinding,
+        evidence: [
+          {
+            type: "ctest",
+            passed: true,
+            subjectRevision: TEST_SUBJECT_REVISION,
+            verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...evidenceEnvironmentFields(environmentBinding),
+          },
+        ],
       },
       6,
     );
     assert.equal(store.getDagContext(work.workItemId).evidence.find((item) => item.type === "ctest")?.stale, false);
 
     current = store.getWorkInternal(work.workItemId);
+    const activeAttempt = store.listAttempts(work.workItemId).at(-1)!;
+    store.finishWorkAttempt(
+      work.workItemId,
+      activeAttempt.workAttemptId,
+      "a",
+      "s",
+      current.stateRevision,
+      "succeeded",
+      "running",
+      7,
+    );
+    current = store.getWorkInternal(work.workItemId);
     const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
     const currentSnapshot = store.getRequirementSnapshot(work.workItemId, current.currentRequirementRevision);
     const basePolicy = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const changedPolicy = {
+      ...basePolicy,
+      organization: {
+        ...basePolicy.organization,
+        ref: "organization:test@2",
+        digest: "organization-policy-v2",
+      },
+      digest: "",
+    };
+    changedPolicy.digest = workDagPolicyContextDigest(changedPolicy as any);
     const rebound = store.bindRequirementPolicyContext(
       work.workItemId,
       "a",
       "s",
       current.stateRevision,
       current.currentRequirementRevision,
-      {
-        ...basePolicy,
-        organization: {
-          ...basePolicy.organization,
-          ref: "organization:test@2",
-          digest: "organization-policy-v2",
-        },
-        digest: "policy-context-v2",
-      },
+      changedPolicy,
       7,
     );
     assert.deepEqual(rebound.snapshot.requirements, currentSnapshot.requirements);
-    assert.equal(rebound.snapshot.policyContextDigest, "policy-context-v2");
+    assert.equal(rebound.snapshot.policyContextDigest, changedPolicy.digest);
     assert.equal(store.getDagContext(work.workItemId).evidence.find((item) => item.type === "ctest")?.stale, true);
     store.close();
   } finally {
@@ -833,8 +1056,11 @@ test("in-flight evidence keeps the requirement semantics of its accepted DAG rev
       title: "t",
       description: "verify",
       workflowId: "dynamic-inflight-evidence",
+      repositoryId: "repo",
     });
     const initial = store.ensureRequirementSnapshot(work.workItemId, 1);
+    bindInitialSubject(store, work.workItemId);
+
     let current = store.getWorkInternal(work.workItemId);
     const rev1 = store.updateRequirementSnapshot(
       work.workItemId,
@@ -854,6 +1080,12 @@ test("in-flight evidence keeps the requirement semantics of its accepted DAG rev
       "typed-v1",
       2,
     ).snapshot;
+
+    bindInitialPolicyContext(store, work.workItemId);
+    const acceptedRev1 = store.getRequirementSnapshot(
+      work.workItemId,
+      store.getWorkInternal(work.workItemId).currentRequirementRevision,
+    );
 
     current = store.getWorkInternal(work.workItemId);
     const input = store.getDagPlannerInput(work.workItemId);
@@ -875,7 +1107,7 @@ test("in-flight evidence keeps the requirement semantics of its accepted DAG rev
               id: "verify",
               kind: "verification",
               capability: "unit_test",
-              subject: null,
+              subject: TEST_SUBJECT_REVISION,
               resource: "workspace",
               mutates: false,
               requirements: [],
@@ -886,7 +1118,8 @@ test("in-flight evidence keeps the requirement semantics of its accepted DAG rev
       },
       3,
     );
-    assert.equal(proposal.status, "accepted");
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    const environmentBinding = bindInitialEnvironment(store, work.workItemId);
 
     current = store.getWorkInternal(work.workItemId);
     let claim = store.claimDagNode(
@@ -928,26 +1161,22 @@ test("in-flight evidence keeps the requirement semantics of its accepted DAG rev
       claim.fence,
       {
         status: "succeeded",
-        evidence: [{ type: "unit_test", passed: true, subjectRevision: null, verifierIdentity: "worker" }],
+        executionEnvironment: environmentBinding,
+        evidence: [
+          {
+            type: "unit_test",
+            passed: true,
+            subjectRevision: TEST_SUBJECT_REVISION,
+            verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...evidenceEnvironmentFields(environmentBinding),
+          },
+        ],
       },
       7,
     );
 
-    const workflow = store.getWorkflow(work.workflowId, work.workflowVersion).definition;
-    const expectedRev1 = evidenceRequirementSemanticsDigest(
-      workflow,
-      rev1.requirements,
-      "unit_test",
-      rev1.policyObligations,
-      rev1.policyContextDigest,
-    );
-    const expectedRev2 = evidenceRequirementSemanticsDigest(
-      workflow,
-      rev2.requirements,
-      "unit_test",
-      rev2.policyObligations,
-      rev2.policyContextDigest,
-    );
+    const expectedRev1 = expectedEvidenceSemanticsDigest(store, work.workItemId, acceptedRev1, "unit_test");
+    const expectedRev2 = expectedEvidenceSemanticsDigest(store, work.workItemId, rev2, "unit_test");
     const evidence = store.listDagEvidence(work.workItemId).at(-1)!;
     assert.equal(evidence.requirementSemanticsDigest, expectedRev1);
     assert.notEqual(evidence.requirementSemanticsDigest, expectedRev2);
@@ -979,8 +1208,11 @@ test("pending execution claimed after a noop requirement update binds evidence t
       title: "t",
       description: "verify",
       workflowId: "dynamic-noop-claim-evidence",
+      repositoryId: "repo",
     });
     const initial = store.ensureRequirementSnapshot(work.workItemId, 1);
+    bindInitialSubject(store, work.workItemId);
+
     let current = store.getWorkInternal(work.workItemId);
     const rev1 = store.updateRequirementSnapshot(
       work.workItemId,
@@ -1000,13 +1232,28 @@ test("pending execution claimed after a noop requirement update binds evidence t
       "typed-v1",
       2,
     ).snapshot;
+
+    const acceptedRev1 = store.getRequirementSnapshot(
+      work.workItemId,
+      store.getWorkInternal(work.workItemId).currentRequirementRevision,
+    );
+    bindInitialPolicyContext(store, work.workItemId);
     const graph = {
       nodes: [
+        {
+          id: "discover",
+          kind: "agent" as const,
+          capability: "analysis",
+          subject: TEST_SUBJECT_REVISION,
+          resource: "workspace",
+          mutates: false,
+          requirements: [],
+        },
         {
           id: "verify",
           kind: "verification" as const,
           capability: "unit_test",
-          subject: null,
+          subject: TEST_SUBJECT_REVISION,
           resource: "workspace",
           mutates: false,
           requirements: [],
@@ -1045,7 +1292,7 @@ test("pending execution claimed after a noop requirement update binds evidence t
           id: "user:unit",
           source: "user",
           strength: "required",
-          condition: { kind: "fact", key: "mode.v2", equals: true },
+          condition: { kind: "fact", key: "workspace.changed", equals: true },
           satisfaction: { kind: "evidence", type: "unit_test" },
         },
       ],
@@ -1073,6 +1320,7 @@ test("pending execution claimed after a noop requirement update binds evidence t
     );
     assert.equal(noop.status, "noop");
     assert.equal(store.getWorkInternal(work.workItemId).currentDagRevision, 1);
+    const environmentBinding = bindInitialEnvironment(store, work.workItemId);
 
     current = store.getWorkInternal(work.workItemId);
     let claim = store.claimDagNode(
@@ -1093,26 +1341,22 @@ test("pending execution claimed after a noop requirement update binds evidence t
       claim.fence,
       {
         status: "succeeded",
-        evidence: [{ type: "unit_test", passed: true, subjectRevision: null, verifierIdentity: "worker" }],
+        executionEnvironment: environmentBinding,
+        evidence: [
+          {
+            type: "unit_test",
+            passed: true,
+            subjectRevision: TEST_SUBJECT_REVISION,
+            verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...evidenceEnvironmentFields(environmentBinding),
+          },
+        ],
       },
       7,
     );
 
-    const workflow = store.getWorkflow(work.workflowId, work.workflowVersion).definition;
-    const expectedRev1 = evidenceRequirementSemanticsDigest(
-      workflow,
-      rev1.requirements,
-      "unit_test",
-      rev1.policyObligations,
-      rev1.policyContextDigest,
-    );
-    const expectedRev2 = evidenceRequirementSemanticsDigest(
-      workflow,
-      rev2.requirements,
-      "unit_test",
-      rev2.policyObligations,
-      rev2.policyContextDigest,
-    );
+    const expectedRev1 = expectedEvidenceSemanticsDigest(store, work.workItemId, acceptedRev1, "unit_test");
+    const expectedRev2 = expectedEvidenceSemanticsDigest(store, work.workItemId, rev2, "unit_test");
     const evidence = store.listDagEvidence(work.workItemId).at(-1)!;
     assert.equal(evidence.requirementSemanticsDigest, expectedRev2);
     assert.notEqual(evidence.requirementSemanticsDigest, expectedRev1);
@@ -1533,6 +1777,101 @@ test("not-required hard execution language also fails closed instead of creating
   }
 });
 
+test("explicit required file change resolves to workspace.changed instead of unresolved", () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-intent-required-change-"));
+  try {
+    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "intent-required-change",
+      sourceType: "mcp",
+      title: "Make a tiny documentation change",
+      description: "必须实际产生一个小的文件改动，但不改变运行行为，不做大范围格式化。",
+      workflowId: "refactor",
+    });
+    const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
+    assert.ok(
+      snapshot.requirements.some(
+        (item) =>
+          item.satisfaction.kind === "fact" &&
+          item.satisfaction.key === "workspace.changed" &&
+          item.satisfaction.equals === true &&
+          item.condition.kind === "always",
+      ),
+    );
+    assert.deepEqual(snapshot.unresolved, []);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("orchestration ownership directives do not become unresolved requirements", () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-intent-orchestration-directive-"));
+  try {
+    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "intent-orchestration-directive",
+      sourceType: "mcp",
+      title: "DAG-owned mutation",
+      description: "修改必须由 Team Skill Hub DAG 执行。不要在本地仓库修改。",
+      workflowId: "refactor",
+    });
+    const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
+    assert.deepEqual(snapshot.unresolved, []);
+    assert.equal(
+      snapshot.requirements.some(
+        (item) =>
+          item.satisfaction.kind === "fact" &&
+          item.satisfaction.key === "workspace.changed" &&
+          item.satisfaction.equals === true,
+      ),
+      false,
+    );
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("conditional code-change evidence intent is gated by workspace.changed", () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-intent-conditional-evidence-"));
+  try {
+    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "intent-conditional-evidence",
+      sourceType: "mcp",
+      title: "Review and verify only if changed",
+      description: "只有确定存在问题时才修改代码。若修改，必须完成编译和单元测试验证。",
+      workflowId: "review-fix-verify",
+    });
+    const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
+    const evidenceRequirements = snapshot.requirements.filter(
+      (item) =>
+        item.satisfaction.kind === "evidence" &&
+        (item.satisfaction.type === "build" || item.satisfaction.type === "unit_test"),
+    );
+    assert.equal(evidenceRequirements.length, 2);
+    assert.ok(
+      evidenceRequirements.every(
+        (item) =>
+          item.condition.kind === "fact" &&
+          item.condition.key === "workspace.changed" &&
+          item.condition.equals === true,
+      ),
+    );
+    assert.deepEqual(snapshot.unresolved, []);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("non-code-change condition words do not negate an explicit ctest requirement", () => {
   for (const [index, description] of [
     "Even if no code changes, run ctest before completion.",
@@ -1679,6 +2018,257 @@ test("every explicit hard intent is durable even when it is not an execution com
     assert.ok(store.evaluateDagCompletion(work.workItemId).missing.includes(snapshot.unresolved[0]!.id));
     store.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("output requirement semantics digest isolates resource obligations and includes relevant policy and contract", () => {
+  const obligations = [
+    {
+      id: "review:repo-a",
+      condition: { kind: "fact" as const, key: "workspace.changed", equals: true },
+      satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
+      resource: "repo:repo-a",
+    },
+    {
+      id: "review:repo-b",
+      condition: { kind: "fact" as const, key: "workspace.changed", equals: true },
+      satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
+      resource: "repo:repo-b",
+    },
+    {
+      id: "review:work",
+      condition: { kind: "always" as const },
+      satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
+      resource: null,
+    },
+  ];
+  const digest = outputRequirementSemanticsDigest(
+    obligations,
+    "fact",
+    "review.accepted",
+    "repo:repo-a",
+    "shared+repo-a",
+    "contract-v1",
+  );
+  const repoBChanged = obligations.map((item) =>
+    item.id === "review:repo-b" ? { ...item, condition: { kind: "always" as const } } : item,
+  );
+  assert.equal(
+    outputRequirementSemanticsDigest(
+      repoBChanged,
+      "fact",
+      "review.accepted",
+      "repo:repo-a",
+      "shared+repo-a",
+      "contract-v1",
+    ),
+    digest,
+  );
+  assert.notEqual(
+    outputRequirementSemanticsDigest(
+      obligations,
+      "fact",
+      "review.accepted",
+      "repo:repo-a",
+      "shared-v2+repo-a",
+      "contract-v1",
+    ),
+    digest,
+  );
+  assert.notEqual(
+    outputRequirementSemanticsDigest(
+      obligations,
+      "fact",
+      "review.accepted",
+      "repo:repo-a",
+      "shared+repo-a",
+      "contract-v2",
+    ),
+    digest,
+  );
+  assert.notEqual(
+    outputRequirementSemanticsDigest(obligations, "fact", "review.accepted", null, "work-policy", "contract-v1"),
+    digest,
+  );
+});
+
+test("resource-scoped requirements retain their canonical resource in effective obligations", () => {
+  const requirements = normalizeWorkRequirements([
+    {
+      id: "user:repo-a-unit",
+      source: "user",
+      strength: "required",
+      condition: { kind: "always" },
+      satisfaction: { kind: "evidence", type: "unit_test" },
+      resource: "repo:repo-a",
+    } as any,
+  ]);
+  const obligations = effectiveObligations({} as any, requirements);
+  assert.equal(obligations[0]?.resource, "repo:repo-a");
+});
+
+test("resource policy digest ignores unrelated repositories but includes shared and matching policy", () => {
+  const workflowStore = new WorkOrchestrationStore(":memory:");
+  const workflow = workflowStore.getWorkflow("investigation").definition;
+  const base = workflowOnlyDagPolicyContext("investigation", 1, workflow);
+  const resourcePolicy = (repositoryId: string, policyDigest: string, deploymentDigest: string) => ({
+    repository: {
+      repositoryId,
+      policyDigest,
+      verificationCapabilities: ["build"],
+      requiredEvidence: ["build"],
+      publicationPermissions: [],
+    },
+    deployment: {
+      deploymentId: "deployment-" + repositoryId,
+      configVersion: 1,
+      expertId: "expert",
+      runtimeProfile: "default",
+      digest: deploymentDigest,
+    },
+    executorCapabilities: base.executorCapabilities,
+  });
+  const context = (repoBPolicy: string, sharedDigest: string, repoAPolicy = "repo-a-policy") =>
+    ({
+      ...base,
+      organization: { ...base.organization, digest: sharedDigest },
+      resourcePolicies: {
+        "repo:repo-a": resourcePolicy("repo-a", repoAPolicy, "deployment-a"),
+        "repo:repo-b": resourcePolicy("repo-b", repoBPolicy, "deployment-b"),
+      },
+      digest: "work:" + repoBPolicy + ":" + sharedDigest + ":" + repoAPolicy,
+    }) as any;
+  const original = context("repo-b-policy", "shared-policy");
+  const originalDigest = workDagRelevantPolicyDigest(original, "repo:repo-a");
+  assert.equal(
+    workDagRelevantPolicyDigest(context("repo-b-policy-v2", "shared-policy"), "repo:repo-a"),
+    originalDigest,
+  );
+  assert.notEqual(
+    workDagRelevantPolicyDigest(context("repo-b-policy", "shared-policy", "repo-a-policy-v2"), "repo:repo-a"),
+    originalDigest,
+  );
+  assert.notEqual(
+    workDagRelevantPolicyDigest(context("repo-b-policy", "shared-policy-v2"), "repo:repo-a"),
+    originalDigest,
+  );
+  assert.notEqual(
+    workDagRelevantPolicyDigest(original, null),
+    workDagRelevantPolicyDigest(context("repo-b-policy-v2", "shared-policy"), null),
+  );
+  workflowStore.close();
+});
+
+test("RequirementSnapshot persists verifiable policy projection and pins only authorized legacy resources", () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-policy-projection-"));
+  const databasePath = join(dir, "runtime.db");
+  let store = new WorkOrchestrationStore(databasePath);
+  try {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "policy-projection",
+      sourceType: "mcp",
+      title: "Build repo A",
+      description: "Run unit tests for the repository.",
+      workflowId: "investigation",
+      repositoryId: "repo-a",
+    });
+    const initial = store.ensureRequirementSnapshot(work.workItemId, 1);
+    const initialWork = store.getWorkInternal(work.workItemId);
+    const updated = store.updateRequirementSnapshot(
+      work.workItemId,
+      "alice",
+      "team",
+      initialWork.stateRevision,
+      initial.revision,
+      [
+        {
+          id: "user:repo-a-unit",
+          source: "user",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "evidence", type: "unit_test" },
+        },
+      ],
+      "typed-v1",
+      2,
+    );
+    const workflow = store.getWorkflow(work.workflowId, work.workflowVersion).definition;
+    const base = workflowOnlyDagPolicyContext(work.workflowId, work.workflowVersion, workflow);
+    const repository = {
+      repositoryId: "repo-a",
+      policyDigest: "repo-a-policy-v1",
+      verificationCapabilities: ["unit_test"],
+      requiredEvidence: ["unit_test"],
+      publicationPermissions: [],
+    };
+    const deployment = {
+      deploymentId: "deployment-a",
+      configVersion: 1,
+      expertId: "expert-a",
+      runtimeProfile: "default",
+      digest: "deployment-policy-a",
+    };
+    const candidate = {
+      ...base,
+      repository,
+      deployment,
+      resourcePolicies: {
+        "repo:repo-a": { repository, deployment, executorCapabilities: base.executorCapabilities },
+      },
+      digest: "",
+    };
+    candidate.digest = workDagPolicyContextDigest(candidate as any);
+    const bound = store.bindRequirementPolicyContext(
+      work.workItemId,
+      "alice",
+      "team",
+      updated.work.stateRevision,
+      updated.snapshot.revision,
+      candidate as any,
+      3,
+    );
+    assert.equal(bound.snapshot.requirements[0]?.resource, "repo:repo-a");
+    assert.equal(bound.snapshot.policyContextDigest, candidate.digest);
+    assert.equal(bound.snapshot.policyContext?.digest, candidate.digest);
+    const relevantDigest = workDagRelevantPolicyDigest(bound.snapshot.policyContext, "repo:repo-a");
+    assert.ok(relevantDigest);
+
+    store.close();
+    store = new WorkOrchestrationStore(databasePath);
+    const restored = store.getRequirementSnapshot(work.workItemId, bound.snapshot.revision);
+    assert.equal(restored.policyContext?.digest, candidate.digest);
+    assert.equal(restored.requirements[0]?.resource, "repo:repo-a");
+    assert.equal(workDagRelevantPolicyDigest(restored.policyContext, "repo:repo-a"), relevantDigest);
+
+    const current = store.getWorkInternal(work.workItemId);
+    assert.throws(
+      () =>
+        store.updateRequirementSnapshot(
+          work.workItemId,
+          "alice",
+          "team",
+          current.stateRevision,
+          current.currentRequirementRevision,
+          [
+            {
+              id: "user:repo-b-unit",
+              source: "user",
+              strength: "required",
+              condition: { kind: "always" },
+              satisfaction: { kind: "evidence", type: "unit_test" },
+              resource: "repo:repo-b",
+            },
+          ],
+          "typed-v1",
+          4,
+        ),
+      /WORK_REQUIREMENT_RESOURCE_NOT_AUTHORIZED/,
+    );
+  } finally {
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

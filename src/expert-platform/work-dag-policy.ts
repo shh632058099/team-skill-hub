@@ -2,13 +2,27 @@ import type { WorkflowDefinition } from "./work-orchestration-store.js";
 import { parseApprovalRequirementFactKey } from "./work-dag-requirements.js";
 import {
   canonicalResourceIdentity,
+  evaluatePredicate,
+  obligationState,
   stableDigest,
   validateGraph,
+  type DagContext,
+  type DagExecution,
   type DagGraph,
+  type DagNode,
   type DagObligation,
+  type DagPredicate,
 } from "./work-dag.js";
 import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
-export const WORK_DAG_POLICY_VALIDATOR_VERSION = "work-dag-policy@1";
+import {
+  createWorkDagOutputContractSnapshot,
+  getArtifactContract,
+  getEvidenceContract,
+  getFactContract,
+  type WorkDagOutputContract,
+  type WorkDagOutputContractSnapshot,
+} from "./work-dag-output-contracts.js";
+export const WORK_DAG_POLICY_VALIDATOR_VERSION = "work-dag-policy@2";
 
 export const DEFAULT_WORK_DAG_PLANNING_POLICY: NonNullable<WorkflowDefinition["planning"]> = {
   maxReplans: 12,
@@ -27,6 +41,7 @@ export type DagPlanValidationCode =
   | "PLAN_INVALID_GRAPH"
   | "PLAN_MISSING_REQUIRED_EVIDENCE_PATH"
   | "PLAN_MISSING_REQUIRED_OBLIGATION_PATH"
+  | "PLAN_INVALID_PREDICATE_CONTRACT"
   | "PLAN_FORBIDDEN_NODE_TYPE"
   | "PLAN_WORKSPACE_WRITE_NOT_ALLOWED"
   | "PLAN_PARALLEL_WRITE_CONFLICT"
@@ -53,6 +68,9 @@ export interface DagPlanValidationOptions {
   outstandingOnly?: boolean;
   policyContext?: WorkDagPolicyContext;
   reasonCode?: string;
+  outputContracts?: WorkDagOutputContractSnapshot;
+  runtime?: DagContext;
+  executions?: readonly DagExecution[];
 }
 
 const ALLOWED_KINDS = new Set([
@@ -78,86 +96,209 @@ function ancestors(graph: DagGraph, nodeId: string): Set<string> {
   return result;
 }
 
-function hasEvidenceProducer(graph: DagGraph, type: string, resource?: string | null): boolean {
-  return graph.nodes.some(
-    (node) =>
-      (resource == null || node.resource === resource) &&
-      ((node.kind === "verification" && node.capability === type) ||
-        (node.kind === "agent" && type === "expert_result") ||
-        (node.kind === "publication" && node.capability === "push" && type === "publication")),
+function predicateContract(
+  predicate: DagPredicate,
+  contracts: WorkDagOutputContractSnapshot,
+): WorkDagOutputContract | null {
+  switch (predicate.kind) {
+    case "fact":
+      return getFactContract(predicate.key, contracts);
+    case "evidence":
+      return getEvidenceContract(predicate.type, contracts);
+    case "artifact":
+      return getArtifactContract(predicate.type, contracts);
+    default:
+      return null;
+  }
+}
+
+function contractConsumerAllowed(
+  contract: WorkDagOutputContract,
+  consumer: "node_requirement" | "edge_predicate" | "requirement_condition" | "requirement_satisfaction",
+): boolean {
+  return (
+    contract.consumers.includes(consumer) && (consumer !== "requirement_satisfaction" || contract.maySatisfyRequirement)
   );
 }
-function knownObligationProducer(graph: DagGraph, obligation: DagObligation): { known: boolean; produced: boolean } {
-  const resourceMatches = (node: DagGraph["nodes"][number]) =>
-    obligation.resource == null || node.resource === obligation.resource;
-  const has = (predicate: (node: DagGraph["nodes"][number]) => boolean) =>
-    graph.nodes.some((node) => resourceMatches(node) && predicate(node));
 
-  switch (obligation.satisfaction.kind) {
-    case "evidence":
-      return { known: true, produced: hasEvidenceProducer(graph, obligation.satisfaction.type, obligation.resource) };
-    case "artifact":
-      if (obligation.satisfaction.type === "git_commit") {
-        return { known: true, produced: has((node) => node.kind === "publication" && node.capability === "prepare") };
+function contractProducerNodes(
+  graph: DagGraph,
+  contract: WorkDagOutputContract,
+  resource: string | null | undefined,
+  policyContext: WorkDagPolicyContext | undefined,
+): DagNode[] {
+  const primaryResource = policyContext?.repository ? "repo:" + policyContext.repository.repositoryId : null;
+  const requestedResource =
+    resource === undefined
+      ? contract.scope === "resource" ||
+        contract.requiresResourceBinding === true ||
+        (contract.scope === "event" && contract.requiresResourceBinding !== false)
+        ? canonicalResourceIdentity("workspace", primaryResource)
+        : null
+      : canonicalResourceIdentity(resource, primaryResource);
+  const workspaceOnly =
+    primaryResource === null &&
+    Object.keys(policyContext?.resourcePolicies ?? {}).length === 0 &&
+    !graph.nodes.some((node) => node.resource?.startsWith("repo:")) &&
+    resource !== null &&
+    (resource === undefined || resource === "workspace");
+  const resourceBound =
+    contract.scope === "resource" ||
+    contract.requiresResourceBinding === true ||
+    (contract.scope === "event" && contract.requiresResourceBinding !== false);
+  return graph.nodes.filter((node) => {
+    const nodeResource = canonicalResourceIdentity(node.resource, primaryResource);
+    return contract.producers.some((producer) => {
+      if (producer.kind === "platform") return false;
+      if (
+        node.kind !== producer.kind ||
+        (producer.capability !== undefined && producer.capability !== "*" && producer.capability !== node.capability) ||
+        (producer.resource !== "*" && canonicalResourceIdentity(producer.resource, primaryResource) !== nodeResource)
+      ) {
+        return false;
       }
-      if (obligation.satisfaction.type === "change_request") {
-        return { known: true, produced: has((node) => node.kind === "change_request" && node.capability === "create") };
+      if (contract.scope === "work" || contract.scope === "attempt") {
+        return requestedResource === null && nodeResource === null;
       }
-      return { known: false, produced: false };
-    case "fact": {
-      const key = obligation.satisfaction.key;
-      if (key === "agent.completed") {
-        return { known: true, produced: has((node) => node.kind === "agent") };
+      if (contract.scope === "resource" || resourceBound) {
+        return requestedResource !== null ? requestedResource === nodeResource : workspaceOnly && nodeResource === null;
       }
-      if (key === "attempt.latest_succeeded") {
-        // Runtime closes the active WorkAttempt after every node in a non-empty
-        // accepted revision succeeds and no other completion blocker remains.
-        return { known: true, produced: graph.nodes.length > 0 };
-      }
-      if (key === "workspace.changed") {
-        return {
-          known: true,
-          produced: has((node) => (node.kind === "agent" && node.mutates) || node.kind === "review"),
-        };
-      }
-      if (key === "review.accepted") return { known: true, produced: has((node) => node.kind === "review") };
-      if (key === "approval.required_approved") {
-        return { known: true, produced: has((node) => node.kind === "approval") };
-      }
-      const approval = parseApprovalRequirementFactKey(key);
-      if (approval) {
-        return {
-          known: true,
-          produced: has((node) => node.kind === "approval" && node.capability === approval.scope),
-        };
-      }
-      if (key === "publication.succeeded") {
-        return { known: true, produced: has((node) => node.kind === "publication" && node.capability === "push") };
-      }
-      if (key === "change_request.created") {
-        return { known: true, produced: has((node) => node.kind === "change_request" && node.capability === "create") };
-      }
-      if (key.startsWith("wait.")) {
-        const capability = key.slice("wait.".length);
-        return {
-          known: capability.length > 0,
-          produced: capability.length > 0 && has((node) => node.kind === "wait" && node.capability === capability),
-        };
-      }
-      return { known: false, produced: false };
-    }
-    case "subject":
-      return { known: true, produced: has((node) => node.kind === "agent" && node.mutates) };
-    case "resource_active":
-      return { known: true, produced: true };
-    case "no_blocker":
-    case "always":
-      return { known: true, produced: true };
-    case "node_result": {
-      const nodeId = obligation.satisfaction.nodeId;
-      return { known: true, produced: graph.nodes.some((node) => node.id === nodeId) };
-    }
+      if (contract.scope === "global") return nodeResource === null;
+      return true;
+    });
+  });
+}
+
+function contractProducerExists(
+  graph: DagGraph,
+  contract: WorkDagOutputContract,
+  resource: string | null | undefined,
+  policyContext: WorkDagPolicyContext | undefined,
+): boolean {
+  return contractProducerNodes(graph, contract, resource, policyContext).length > 0;
+}
+
+function platformPredicateProducerExists(
+  predicate: DagPredicate,
+  graph: DagGraph,
+  contracts: WorkDagOutputContractSnapshot,
+  resource: string | null | undefined,
+  policyContext: WorkDagPolicyContext | undefined,
+): boolean {
+  if (predicate.kind !== "fact") return false;
+  const primaryResource = policyContext?.repository ? "repo:" + policyContext.repository.repositoryId : null;
+  const key = predicate.key;
+  const factContract = contracts.facts[key];
+  const requestedResource =
+    resource === undefined
+      ? factContract?.scope === "resource" ||
+        factContract?.requiresResourceBinding === true ||
+        (factContract?.scope === "event" && factContract.requiresResourceBinding !== false)
+        ? canonicalResourceIdentity("workspace", primaryResource)
+        : null
+      : canonicalResourceIdentity(resource, primaryResource);
+  if (contracts.facts[key]?.scope === "work" || contracts.facts[key]?.scope === "attempt") {
+    if (requestedResource !== null) return false;
   }
+  const has = (matches: (node: DagNode) => boolean) =>
+    graph.nodes.some((node) => {
+      const nodeResource = canonicalResourceIdentity(node.resource, primaryResource);
+      return (requestedResource === null ? nodeResource === null : nodeResource === requestedResource) && matches(node);
+    });
+  if (key === "attempt.latest_succeeded") {
+    // The platform derives this only after every required node in this accepted attempt succeeds.
+    return graph.nodes.length > 0;
+  }
+  if (key === "approval.required_approved") return has((node) => node.kind === "approval");
+  const approval = parseApprovalRequirementFactKey(key);
+  if (approval) return has((node) => node.kind === "approval" && node.capability === approval.scope);
+  if (key.startsWith("requirement.resolved.")) {
+    return contracts.requirementIds.includes(key.slice("requirement.resolved.".length));
+  }
+  return false;
+}
+
+function knownPredicateProducer(
+  graph: DagGraph,
+  predicate: DagPredicate,
+  contracts: WorkDagOutputContractSnapshot,
+  policyContext: WorkDagPolicyContext | undefined,
+  resource: string | null | undefined,
+  consumer: "requirement_condition" | "requirement_satisfaction",
+  runtime: DagContext,
+  executions: readonly DagExecution[],
+): { known: boolean; produced: boolean } {
+  switch (predicate.kind) {
+    case "fact":
+    case "evidence":
+    case "artifact": {
+      const contract =
+        predicateContract(predicate, contracts) ??
+        (runtime.outputContracts ? predicateContract(predicate, runtime.outputContracts) : null);
+      if (!contract || !contractConsumerAllowed(contract, consumer)) return { known: false, produced: false };
+      if (evaluatePredicate(predicate, runtime, executions, resource, consumer) === true) {
+        return { known: true, produced: true };
+      }
+      return {
+        known: true,
+        produced:
+          platformPredicateProducerExists(predicate, graph, contracts, resource, policyContext) ||
+          contractProducerExists(graph, contract, resource, policyContext),
+      };
+    }
+    case "subject": {
+      const primaryResource = policyContext?.repository ? "repo:" + policyContext.repository.repositoryId : null;
+      const requestedResource =
+        resource === undefined
+          ? canonicalResourceIdentity("workspace", primaryResource)
+          : canonicalResourceIdentity(resource, primaryResource);
+      return {
+        known: true,
+        produced: graph.nodes.some((node) => {
+          const nodeResource = canonicalResourceIdentity(node.resource, primaryResource);
+          return node.kind === "agent" && node.mutates && nodeResource === requestedResource;
+        }),
+      };
+    }
+    case "node_result":
+      return { known: true, produced: graph.nodes.some((node) => node.id === predicate.nodeId) };
+    case "always":
+    case "resource_active":
+    case "no_blocker":
+      return { known: true, produced: true };
+  }
+}
+
+function predicatePathExists(
+  graph: DagGraph,
+  predicate: DagPredicate,
+  contract: WorkDagOutputContract | null,
+  policyContext: WorkDagPolicyContext | undefined,
+  resource: string | null | undefined,
+  reachableNodeIds: ReadonlySet<string>,
+): boolean {
+  if (predicate.kind === "node_result") return reachableNodeIds.has(predicate.nodeId);
+  if (predicate.kind === "subject") {
+    const primaryResource = policyContext?.repository ? "repo:" + policyContext.repository.repositoryId : null;
+    const requestedResource =
+      resource === undefined
+        ? canonicalResourceIdentity("workspace", primaryResource)
+        : canonicalResourceIdentity(resource, primaryResource);
+    return graph.nodes.some(
+      (node) =>
+        reachableNodeIds.has(node.id) &&
+        node.kind === "agent" &&
+        node.mutates &&
+        canonicalResourceIdentity(node.resource, primaryResource) === requestedResource,
+    );
+  }
+  if (predicate.kind === "always" || predicate.kind === "resource_active" || predicate.kind === "no_blocker") {
+    return true;
+  }
+  return (
+    contract !== null &&
+    contractProducerNodes(graph, contract, resource, policyContext).some((node) => reachableNodeIds.has(node.id))
+  );
 }
 function externalActionPolicy(node: DagGraph["nodes"][number], policyContext: WorkDagPolicyContext | undefined) {
   if (node.kind !== "external_action") return null;
@@ -193,6 +334,27 @@ export function validateDagProposal(
 
   if (graph.nodes.some((node) => !ALLOWED_KINDS.has(node.kind))) codes.add("PLAN_FORBIDDEN_NODE_TYPE");
   const policyContext = options.policyContext;
+  const outputContracts =
+    options.outputContracts ??
+    createWorkDagOutputContractSnapshot({
+      graph,
+      policyContext,
+      obligations,
+      workflowRequiredEvidence: workflow.validation.requiredEvidence,
+    });
+
+  const runtime: DagContext = {
+    ...(options.runtime ?? {
+      subject: null,
+      facts: {},
+      evidence: [],
+      artifacts: [],
+      blockers: [],
+      cancelled: false,
+    }),
+    outputContracts: options.runtime?.outputContracts ?? outputContracts,
+  };
+  const executions = options.executions ?? [];
   if (policyContext) {
     const organizationKinds = new Set(policyContext.organization.allowedNodeKinds);
     for (const node of graph.nodes) {
@@ -305,14 +467,73 @@ export function validateDagProposal(
     effectiveReplanPolicy.includes("on_review_rework");
   const deferredAfterReplanBoundary = deferredAfterAgent || deferredAfterInitialConditionalReview;
 
+  for (const node of graph.nodes) {
+    const reachable = ancestors(graph, node.id);
+    for (const predicate of node.requirements) {
+      const contract =
+        predicateContract(predicate, outputContracts) ??
+        (runtime.outputContracts ? predicateContract(predicate, runtime.outputContracts) : null);
+      if (
+        (predicate.kind === "fact" || predicate.kind === "evidence" || predicate.kind === "artifact") &&
+        (!contract || !contractConsumerAllowed(contract, "node_requirement"))
+      ) {
+        codes.add("PLAN_INVALID_PREDICATE_CONTRACT");
+        continue;
+      }
+      if (evaluatePredicate(predicate, runtime, executions, node.resource, "node_requirement") === true) continue;
+      if (!predicatePathExists(graph, predicate, contract, policyContext, node.resource, reachable)) {
+        codes.add("PLAN_MISSING_REQUIRED_OBLIGATION_PATH");
+      }
+    }
+  }
+
+  for (const edge of graph.edges) {
+    if (!edge.predicate) continue;
+    const sourceNode = graph.nodes.find((node) => node.id === edge.from);
+    if (!sourceNode) continue;
+    const reachable = new Set([edge.from, ...ancestors(graph, edge.from)]);
+    const contract =
+      predicateContract(edge.predicate, outputContracts) ??
+      (runtime.outputContracts ? predicateContract(edge.predicate, runtime.outputContracts) : null);
+    if (
+      (edge.predicate.kind === "fact" || edge.predicate.kind === "evidence" || edge.predicate.kind === "artifact") &&
+      (!contract || !contractConsumerAllowed(contract, "edge_predicate"))
+    ) {
+      codes.add("PLAN_INVALID_PREDICATE_CONTRACT");
+      continue;
+    }
+    if (evaluatePredicate(edge.predicate, runtime, executions, sourceNode.resource, "edge_predicate") === true)
+      continue;
+    if (!predicatePathExists(graph, edge.predicate, contract, policyContext, sourceNode.resource, reachable)) {
+      codes.add("PLAN_MISSING_REQUIRED_OBLIGATION_PATH");
+    }
+  }
+
   const requiredEvidence = new Set(options.outstandingOnly ? [] : workflow.validation.requiredEvidence);
-  const requiredEvidenceObligations = obligations.filter((item) => item.satisfaction.kind === "evidence");
+  const activeObligations = obligations.filter((obligation) => {
+    const state = obligationState(obligation, runtime, executions);
+    return state === "unresolved_condition" || state === "missing_satisfaction";
+  });
+  const obligationNeedsSatisfactionPath = (
+    item: (typeof activeObligations)[number],
+    state = obligationState(item, runtime, executions),
+  ): boolean => {
+    if (state === "missing_satisfaction") return true;
+    if (state !== "unresolved_condition" || deferredAfterReplanBoundary) return false;
+    return (
+      evaluatePredicate(item.satisfaction, runtime, executions, item.resource, "requirement_satisfaction") !== true
+    );
+  };
+  const requiredEvidenceObligations = activeObligations.filter(
+    (item) => item.satisfaction.kind === "evidence" && obligationNeedsSatisfactionPath(item),
+  );
   for (const obligation of requiredEvidenceObligations) {
     requiredEvidence.add(obligation.satisfaction.kind === "evidence" ? obligation.satisfaction.type : "");
   }
   const hasOutstandingFact = (key: string) =>
-    obligations.some(
+    activeObligations.some(
       (obligation) =>
+        obligationNeedsSatisfactionPath(obligation) &&
         obligation.satisfaction.kind === "fact" &&
         obligation.satisfaction.key === key &&
         obligation.satisfaction.equals === true,
@@ -325,9 +546,10 @@ export function validateDagProposal(
     ? hasOutstandingFact("change_request.created")
     : workflow.completion.require.includes("change_request_created");
   const outstandingApprovalScopes = new Set(
-    obligations
+    activeObligations
       .filter(
         (obligation) =>
+          obligationNeedsSatisfactionPath(obligation) &&
           obligation.satisfaction.kind === "fact" &&
           obligation.satisfaction.equals === true &&
           parseApprovalRequirementFactKey(obligation.satisfaction.key) !== null,
@@ -345,22 +567,56 @@ export function validateDagProposal(
   for (const type of requiredEvidence) {
     if (!type) continue;
     const resourceBound = requiredEvidenceObligations.filter(
-      (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === type && item.resource != null,
+      (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === type && item.resource !== undefined,
     );
+    const contract = getEvidenceContract(type, outputContracts);
+    if (!contract || !contract.maySatisfyRequirement || !contract.consumers.includes("requirement_satisfaction")) {
+      if (!deferredAfterReplanBoundary) codes.add("PLAN_MISSING_REQUIRED_EVIDENCE_PATH");
+      continue;
+    }
     if (resourceBound.length > 0) {
       for (const obligation of resourceBound) {
-        if (!hasEvidenceProducer(graph, type, obligation.resource) && !deferredAfterReplanBoundary) {
+        if (
+          !contractProducerExists(graph, contract, obligation.resource, policyContext) &&
+          !deferredAfterReplanBoundary
+        ) {
           codes.add("PLAN_MISSING_REQUIRED_EVIDENCE_PATH");
         }
       }
-    } else if (!hasEvidenceProducer(graph, type) && !deferredAfterReplanBoundary) {
+    } else if (!contractProducerExists(graph, contract, undefined, policyContext) && !deferredAfterReplanBoundary) {
       codes.add("PLAN_MISSING_REQUIRED_EVIDENCE_PATH");
     }
   }
 
-  for (const obligation of obligations) {
+  for (const obligation of activeObligations) {
+    const state = obligationState(obligation, runtime, executions);
+    if (state === "unresolved_condition") {
+      const producer = knownPredicateProducer(
+        graph,
+        obligation.condition,
+        outputContracts,
+        policyContext,
+        obligation.resource,
+        "requirement_condition",
+        runtime,
+        executions,
+      );
+      if (!producer.known || (!producer.produced && !deferredAfterReplanBoundary)) {
+        codes.add("PLAN_MISSING_REQUIRED_OBLIGATION_PATH");
+      }
+      if (!obligationNeedsSatisfactionPath(obligation, state)) continue;
+    }
     if (obligation.satisfaction.kind === "evidence") continue;
-    const producer = knownObligationProducer(graph, obligation);
+    const producer = knownPredicateProducer(
+      graph,
+      obligation.satisfaction,
+      outputContracts,
+      policyContext,
+      obligation.resource,
+      "requirement_satisfaction",
+      runtime,
+      executions,
+    );
     if (!producer.known || (!producer.produced && !deferredAfterReplanBoundary)) {
       codes.add("PLAN_MISSING_REQUIRED_OBLIGATION_PATH");
     }
@@ -451,6 +707,7 @@ export function validateDagProposal(
     "PLAN_PARALLEL_WRITE_CONFLICT",
     "PLAN_MISSING_REQUIRED_EVIDENCE_PATH",
     "PLAN_MISSING_REQUIRED_OBLIGATION_PATH",
+    "PLAN_INVALID_PREDICATE_CONTRACT",
     "PLAN_INVALID_SUBJECT_BINDING",
     "PLAN_PUBLICATION_WITHOUT_REVIEW",
     "PLAN_PUBLICATION_PATH_MISSING",
@@ -479,6 +736,7 @@ export interface PlannerFrozenInput {
   factsDigest: string;
   evidenceDigest: string;
   executionDigest: string;
+  environmentDigest: string;
 }
 
 export function plannerInputDigest(input: PlannerFrozenInput): string {

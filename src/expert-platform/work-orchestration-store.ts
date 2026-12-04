@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
-import { normalizeVerificationPolicy, type VerificationPolicyStep } from "./verification-policy.js";
+import {
+  normalizeExecutionEnvironmentBinding,
+  normalizeVerificationPolicy,
+  type VerificationPolicyStep,
+} from "./verification-policy.js";
 import { resolveRuntimeProfilePolicy, type RuntimeProfileId } from "./runtime-profile-policy.js";
 import { DatabaseSync } from "node:sqlite";
 import type { ShadowDagProjection } from "./work-dag-shadow.js";
@@ -9,13 +13,26 @@ import { resolveWorkIntentDeterministically } from "./work-requirement-resolver.
 import {
   policyContextObligations,
   workDagPolicyContextRef,
+  workDagRelevantPolicyDigest,
+  verifyWorkDagPolicyContextSnapshot,
   workflowOnlyDagPolicyContext,
   type WorkDagPolicyContext,
 } from "./work-dag-policy-context.js";
 import {
+  createWorkDagOutputContractSnapshot,
+  getArtifactContract,
+  getEvidenceContract,
+  getFactContract,
+  workDagOutputContractCompatibilityDigest,
+  validateNodeOutputs,
+  type WorkDagOutputContract,
+  type WorkDagOutputContractSnapshot,
+} from "./work-dag-output-contracts.js";
+import {
   executionKey,
+  canonicalResourceIdentity,
   completion,
-  evaluatePredicate,
+  obligationState,
   expandResourceEvidenceObligations,
   readyNodes,
   subjectForResource,
@@ -53,6 +70,9 @@ import {
   effectiveObligations,
   classifyRequirementUpdateImpact,
   evidenceRequirementSemanticsDigest,
+  legacyEvidenceRequirementSemanticsDigest,
+  outputRequirementSemanticsDigest,
+  pinLegacyRequirementResourceScopes,
   effectiveRequirementDigest,
   normalizeWorkRequirements,
   normalizePinnedPolicyObligations,
@@ -300,6 +320,7 @@ export interface WorkspaceExecutionEnvironmentRecord {
   identity: string | null;
   packages: string[];
   updatedAt: number | null;
+  mutationFailure: { revision: number; errorCode: string; at: number } | null;
 }
 
 export interface WorkspaceRecord {
@@ -325,6 +346,9 @@ export interface WorkspaceRecord {
   environmentIdentity: string | null;
   environmentPackages: string[];
   environmentUpdatedAt: number | null;
+  environmentFailureRevision: number | null;
+  environmentFailureCode: string | null;
+  environmentFailureAt: number | null;
   state: "allocating" | "ready" | "in_use" | "retained" | "cleaning" | "removed" | "failed";
   cleanupPolicy: "on_terminal" | "retain";
   createdAt: number;
@@ -948,6 +972,9 @@ export class WorkOrchestrationStore {
         "  environment_identity TEXT,",
         "  environment_packages_json TEXT NOT NULL DEFAULT '[]',",
         "  environment_updated_at INTEGER,",
+        "  environment_failure_revision INTEGER,",
+        "  environment_failure_code TEXT,",
+        "  environment_failure_at INTEGER,",
         "  environment_lease_worker_id TEXT,",
         "  environment_lease_run_id TEXT,",
         "  environment_lease_task_fencing INTEGER,",
@@ -957,6 +984,11 @@ export class WorkOrchestrationStore {
         "  created_at INTEGER NOT NULL,",
         "  last_used_at INTEGER NOT NULL,",
         "  UNIQUE(work_attempt_id,resource_key)",
+        ");",
+        "CREATE TABLE IF NOT EXISTS work_workspace_environment_revisions (",
+        "  workspace_id TEXT NOT NULL REFERENCES work_workspaces(workspace_id) ON DELETE CASCADE,",
+        "  revision INTEGER NOT NULL, image_ref TEXT NOT NULL, image_digest TEXT NOT NULL, identity TEXT NOT NULL, created_at INTEGER NOT NULL,",
+        "  PRIMARY KEY(workspace_id,revision)",
         ");",
         "CREATE TABLE IF NOT EXISTS work_evidence (",
         "  evidence_id TEXT PRIMARY KEY,",
@@ -1042,6 +1074,7 @@ export class WorkOrchestrationStore {
         "  policy_obligations_json TEXT NOT NULL DEFAULT '[]',",
         "  policy_context_ref TEXT NOT NULL DEFAULT '',",
         "  policy_context_digest TEXT NOT NULL DEFAULT '',",
+        "  policy_context_json TEXT NOT NULL DEFAULT '',",
         "  policy_ref TEXT NOT NULL,",
         "  policy_digest TEXT NOT NULL,",
         "  effective_digest TEXT NOT NULL,",
@@ -1053,7 +1086,7 @@ export class WorkOrchestrationStore {
         "  revision INTEGER NOT NULL, parent_revision INTEGER, attempt_id TEXT,",
         "  planner_identity TEXT NOT NULL, planner_version TEXT NOT NULL, validator_version TEXT NOT NULL DEFAULT 'work-dag-policy@1', policy_revision TEXT NOT NULL,",
         "  requirement_revision INTEGER NOT NULL, reason_code TEXT NOT NULL, planner_input_digest TEXT NOT NULL,",
-        "  graph_json TEXT NOT NULL, semantic_digest TEXT NOT NULL, created_at INTEGER NOT NULL,",
+        "  graph_json TEXT NOT NULL, semantic_digest TEXT NOT NULL, output_contract_snapshot_json TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,",
         "  PRIMARY KEY(work_item_id,revision)",
         ");",
         "CREATE TABLE IF NOT EXISTS work_dag_proposals (",
@@ -1077,6 +1110,7 @@ export class WorkOrchestrationStore {
         "  state TEXT NOT NULL CHECK(state IN ('pending','claimed','running','succeeded','failed','cancelled','superseded','external_outcome_unknown')),",
         "  fence INTEGER NOT NULL DEFAULT 0, idempotency_key TEXT NOT NULL UNIQUE, subject_revision TEXT, resource_identity TEXT,",
         "  claim_owner TEXT, claim_lease_until INTEGER, started_at INTEGER, finished_at INTEGER, result_json TEXT, result_digest TEXT, external_ref TEXT,",
+        "  start_environment_revision INTEGER, start_environment_image_ref TEXT, start_environment_image_digest TEXT, start_environment_identity TEXT, start_environment_worker_id TEXT,",
         "  superseded_by_node_id TEXT, superseded_dag_revision INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,",
         "  UNIQUE(work_item_id,node_id,generation)",
         ");",
@@ -1090,18 +1124,22 @@ export class WorkOrchestrationStore {
         "CREATE INDEX IF NOT EXISTS idx_work_dag_late_result_item ON work_dag_late_results(work_item_id,late_result_id);",
         "CREATE TABLE IF NOT EXISTS work_dag_facts (",
         "  fact_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
-        "  fact_key TEXT NOT NULL, value_json TEXT NOT NULL, subject_revision TEXT, resource_identity TEXT, source_execution_id TEXT NOT NULL, created_at INTEGER NOT NULL",
+        "  fact_key TEXT NOT NULL, value_json TEXT NOT NULL, subject_revision TEXT, resource_identity TEXT, source_execution_id TEXT NOT NULL,",
+        "  contract_version TEXT NOT NULL DEFAULT '', contract_digest TEXT NOT NULL DEFAULT '', requirement_semantics_digest TEXT NOT NULL DEFAULT '', relevant_policy_digest TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_work_dag_fact_item ON work_dag_facts(work_item_id,fact_key,created_at);",
         "CREATE TABLE IF NOT EXISTS work_dag_evidence (",
         "  evidence_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
         "  evidence_type TEXT NOT NULL, passed INTEGER NOT NULL CHECK(passed IN (0,1)), subject_revision TEXT, resource_identity TEXT,",
-        "  verifier_identity TEXT NOT NULL, artifact_ref TEXT, source_execution_id TEXT NOT NULL, requirement_semantics_digest TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL",
+        "  verifier_identity TEXT NOT NULL, artifact_ref TEXT, source_execution_id TEXT NOT NULL, requirement_semantics_digest TEXT NOT NULL DEFAULT '',",
+        "  contract_version TEXT NOT NULL DEFAULT '', contract_digest TEXT NOT NULL DEFAULT '', relevant_policy_digest TEXT NOT NULL DEFAULT '',",
+        "  environment_revision INTEGER, environment_image_ref TEXT, environment_image_digest TEXT, environment_identity TEXT, created_at INTEGER NOT NULL",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_work_dag_evidence_item ON work_dag_evidence(work_item_id,evidence_type,created_at);",
         "CREATE TABLE IF NOT EXISTS work_dag_artifacts (",
         "  artifact_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
-        "  artifact_type TEXT NOT NULL, artifact_ref TEXT NOT NULL, subject_revision TEXT, resource_identity TEXT, source_execution_id TEXT NOT NULL, created_at INTEGER NOT NULL",
+        "  artifact_type TEXT NOT NULL, artifact_ref TEXT NOT NULL, subject_revision TEXT, resource_identity TEXT, source_execution_id TEXT NOT NULL,",
+        "  contract_version TEXT NOT NULL DEFAULT '', contract_digest TEXT NOT NULL DEFAULT '', requirement_semantics_digest TEXT NOT NULL DEFAULT '', relevant_policy_digest TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_work_dag_artifact_item ON work_dag_artifacts(work_item_id,artifact_type,created_at);",
         "CREATE TABLE IF NOT EXISTS work_dag_resource_subjects (",
@@ -1152,6 +1190,42 @@ export class WorkOrchestrationStore {
         "ALTER TABLE work_items ADD COLUMN orchestration_engine TEXT NOT NULL DEFAULT 'legacy-single-node' CHECK(orchestration_engine IN ('legacy-single-node','dynamic-dag'))",
       );
     }
+    const workspaceEnvironmentColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_workspaces)").all() as Array<{ name: string }>).map(
+        (column) => column.name,
+      ),
+    );
+    for (const [name, type] of [
+      ["environment_revision", "INTEGER NOT NULL DEFAULT 0"],
+      ["environment_base_image", "TEXT"],
+      ["environment_base_digest", "TEXT"],
+      ["environment_image", "TEXT"],
+      ["environment_image_digest", "TEXT"],
+      ["environment_identity", "TEXT"],
+      ["environment_packages_json", "TEXT NOT NULL DEFAULT '[]'"],
+      ["environment_updated_at", "INTEGER"],
+      ["environment_failure_revision", "INTEGER"],
+      ["environment_failure_code", "TEXT"],
+      ["environment_failure_at", "INTEGER"],
+      ["environment_lease_worker_id", "TEXT"],
+      ["environment_lease_run_id", "TEXT"],
+      ["environment_lease_task_fencing", "INTEGER"],
+      ["environment_lease_until", "INTEGER"],
+    ] as const) {
+      if (!workspaceEnvironmentColumns.has(name)) {
+        this.db.exec("ALTER TABLE work_workspaces ADD COLUMN " + name + " " + type);
+      }
+    }
+    this.db.exec(
+      "INSERT OR IGNORE INTO work_workspace_environment_revisions(workspace_id,revision,image_ref,image_digest,identity,created_at) " +
+        "SELECT workspace_id,0,environment_base_image,environment_base_digest,'workspace:'||workspace_key||'|rev:0|image:'||environment_base_digest,COALESCE(environment_updated_at,created_at) " +
+        "FROM work_workspaces WHERE environment_base_image IS NOT NULL AND environment_base_digest IS NOT NULL",
+    );
+    this.db.exec(
+      "INSERT OR IGNORE INTO work_workspace_environment_revisions(workspace_id,revision,image_ref,image_digest,identity,created_at) " +
+        "SELECT workspace_id,environment_revision,environment_image,environment_image_digest,environment_identity,COALESCE(environment_updated_at,created_at) " +
+        "FROM work_workspaces WHERE environment_revision>0 AND environment_image IS NOT NULL AND environment_image_digest IS NOT NULL AND environment_identity IS NOT NULL",
+    );
     const requirementSnapshotColumns = new Set(
       (this.db.prepare("PRAGMA table_info(work_requirement_snapshots)").all() as Array<{ name: string }>).map(
         (column) => column.name,
@@ -1183,6 +1257,9 @@ export class WorkOrchestrationStore {
     }
     if (!requirementSnapshotColumns.has("policy_context_digest")) {
       this.db.exec("ALTER TABLE work_requirement_snapshots ADD COLUMN policy_context_digest TEXT NOT NULL DEFAULT ''");
+    }
+    if (!requirementSnapshotColumns.has("policy_context_json")) {
+      this.db.exec("ALTER TABLE work_requirement_snapshots ADD COLUMN policy_context_json TEXT NOT NULL DEFAULT ''");
     }
     const legacyRequirementRows = this.db
       .prepare(
@@ -1216,6 +1293,32 @@ export class WorkOrchestrationStore {
     if (!dagExecutionColumns.has("bound_requirement_revision")) {
       this.db.exec("ALTER TABLE work_dag_executions ADD COLUMN bound_requirement_revision INTEGER");
     }
+    for (const [name, type] of [
+      ["start_environment_revision", "INTEGER"],
+      ["start_environment_image_ref", "TEXT"],
+      ["start_environment_image_digest", "TEXT"],
+      ["start_environment_identity", "TEXT"],
+      ["start_environment_worker_id", "TEXT"],
+    ] as const) {
+      if (!dagExecutionColumns.has(name)) {
+        this.db.exec("ALTER TABLE work_dag_executions ADD COLUMN " + name + " " + type);
+      }
+    }
+    const dagEvidenceColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_dag_evidence)").all() as Array<{ name: string }>).map(
+        (column) => column.name,
+      ),
+    );
+    for (const [name, type] of [
+      ["environment_revision", "INTEGER"],
+      ["environment_image_ref", "TEXT"],
+      ["environment_image_digest", "TEXT"],
+      ["environment_identity", "TEXT"],
+    ] as const) {
+      if (!dagEvidenceColumns.has(name)) {
+        this.db.exec("ALTER TABLE work_dag_evidence ADD COLUMN " + name + " " + type);
+      }
+    }
     const dagRevisionColumns = new Set(
       (this.db.prepare("PRAGMA table_info(work_dag_revisions)").all() as Array<{ name: string }>).map(
         (column) => column.name,
@@ -1225,6 +1328,9 @@ export class WorkOrchestrationStore {
       this.db.exec(
         "ALTER TABLE work_dag_revisions ADD COLUMN validator_version TEXT NOT NULL DEFAULT 'work-dag-policy@1'",
       );
+    }
+    if (!dagRevisionColumns.has("output_contract_snapshot_json")) {
+      this.db.exec("ALTER TABLE work_dag_revisions ADD COLUMN output_contract_snapshot_json TEXT NOT NULL DEFAULT ''");
     }
     const dagProposalColumns = new Set(
       (this.db.prepare("PRAGMA table_info(work_dag_proposals)").all() as Array<{ name: string }>).map(
@@ -1244,16 +1350,28 @@ export class WorkOrchestrationStore {
     if (!dagFactColumns.has("resource_identity")) {
       this.db.exec("ALTER TABLE work_dag_facts ADD COLUMN resource_identity TEXT");
     }
-    const dagEvidenceColumns = new Set(
-      (this.db.prepare("PRAGMA table_info(work_dag_evidence)").all() as Array<{ name: string }>).map(
-        (column) => column.name,
-      ),
-    );
+    for (const [column, definition] of [
+      ["contract_version", "TEXT NOT NULL DEFAULT ''"],
+      ["contract_digest", "TEXT NOT NULL DEFAULT ''"],
+      ["requirement_semantics_digest", "TEXT NOT NULL DEFAULT ''"],
+      ["relevant_policy_digest", "TEXT NOT NULL DEFAULT ''"],
+    ] as const) {
+      if (!dagFactColumns.has(column))
+        this.db.exec("ALTER TABLE work_dag_facts ADD COLUMN " + column + " " + definition);
+    }
     if (!dagEvidenceColumns.has("requirement_semantics_digest")) {
       this.db.exec("ALTER TABLE work_dag_evidence ADD COLUMN requirement_semantics_digest TEXT NOT NULL DEFAULT ''");
     }
     if (!dagEvidenceColumns.has("resource_identity")) {
       this.db.exec("ALTER TABLE work_dag_evidence ADD COLUMN resource_identity TEXT");
+    }
+    for (const [column, definition] of [
+      ["contract_version", "TEXT NOT NULL DEFAULT ''"],
+      ["contract_digest", "TEXT NOT NULL DEFAULT ''"],
+      ["relevant_policy_digest", "TEXT NOT NULL DEFAULT ''"],
+    ] as const) {
+      if (!dagEvidenceColumns.has(column))
+        this.db.exec("ALTER TABLE work_dag_evidence ADD COLUMN " + column + " " + definition);
     }
     const dagArtifactColumns = new Set(
       (this.db.prepare("PRAGMA table_info(work_dag_artifacts)").all() as Array<{ name: string }>).map(
@@ -1262,6 +1380,15 @@ export class WorkOrchestrationStore {
     );
     if (!dagArtifactColumns.has("resource_identity")) {
       this.db.exec("ALTER TABLE work_dag_artifacts ADD COLUMN resource_identity TEXT");
+    }
+    for (const [column, definition] of [
+      ["contract_version", "TEXT NOT NULL DEFAULT ''"],
+      ["contract_digest", "TEXT NOT NULL DEFAULT ''"],
+      ["requirement_semantics_digest", "TEXT NOT NULL DEFAULT ''"],
+      ["relevant_policy_digest", "TEXT NOT NULL DEFAULT ''"],
+    ] as const) {
+      if (!dagArtifactColumns.has(column))
+        this.db.exec("ALTER TABLE work_dag_artifacts ADD COLUMN " + column + " " + definition);
     }
     if (!workColumns.has("next_action_context")) {
       this.db.exec("ALTER TABLE work_items ADD COLUMN next_action_context TEXT");
@@ -2635,6 +2762,7 @@ export class WorkOrchestrationStore {
     if (!currentAttemptId) throw new Error("INVALID_WORK_ATTEMPT");
     const visited = new Set<string>();
     let expectedWorkItemId: string | null = null;
+    let resourceAliases: string[] | null = null;
     while (currentAttemptId) {
       if (visited.has(currentAttemptId)) throw new Error("WORK_ATTEMPT_PARENT_CYCLE");
       visited.add(currentAttemptId);
@@ -2643,12 +2771,27 @@ export class WorkOrchestrationStore {
         .get(currentAttemptId) as Row | undefined;
       if (!attempt) throw new Error("WORK_ATTEMPT_NOT_FOUND");
       const workItemId = String(attempt.work_item_id);
-      if (expectedWorkItemId === null) expectedWorkItemId = workItemId;
-      else if (expectedWorkItemId !== workItemId) throw new Error("WORK_ATTEMPT_PARENT_MISMATCH");
-      const row = this.db
-        .prepare("SELECT * FROM work_workspaces WHERE work_attempt_id=? AND resource_key=?")
-        .get(currentAttemptId, resource) as Row | undefined;
-      if (row) return this.fromWorkspaceRow(row);
+      if (expectedWorkItemId === null) {
+        expectedWorkItemId = workItemId;
+        const work = this.db.prepare("SELECT repository_id FROM work_items WHERE work_item_id=?").get(workItemId) as
+          Row | undefined;
+        const repositoryId = work?.repository_id == null ? null : String(work.repository_id);
+        const primaryResource = repositoryId ? "repo:" + repositoryId : null;
+        resourceAliases =
+          primaryResource && resource === "workspace"
+            ? [resource, primaryResource]
+            : primaryResource && resource === primaryResource
+              ? [resource, "workspace"]
+              : [resource];
+      } else if (expectedWorkItemId !== workItemId) {
+        throw new Error("WORK_ATTEMPT_PARENT_MISMATCH");
+      }
+      for (const candidate of resourceAliases ?? [resource]) {
+        const row = this.db
+          .prepare("SELECT * FROM work_workspaces WHERE work_attempt_id=? AND resource_key=?")
+          .get(currentAttemptId, candidate) as Row | undefined;
+        if (row) return this.fromWorkspaceRow(row);
+      }
       currentAttemptId = attempt.parent_work_attempt_id == null ? "" : String(attempt.parent_work_attempt_id);
     }
     return null;
@@ -2661,6 +2804,96 @@ export class WorkOrchestrationStore {
     if (!row) throw new Error("WORKSPACE_NOT_FOUND");
     return this.fromWorkspaceRow(row);
   }
+  private recordWorkspaceExecutionEnvironmentRevision(
+    workspaceId: string,
+    revision: number,
+    imageRef: string,
+    imageDigest: string,
+    identity: string,
+    now: number,
+  ): boolean {
+    const existing = this.db
+      .prepare(
+        "SELECT image_ref,image_digest,identity FROM work_workspace_environment_revisions WHERE workspace_id=? AND revision=?",
+      )
+      .get(workspaceId, revision) as Row | undefined;
+    if (existing) {
+      if (
+        String(existing.image_ref) !== imageRef ||
+        String(existing.image_digest) !== imageDigest ||
+        String(existing.identity) !== identity
+      ) {
+        throw new Error("EXECUTION_ENVIRONMENT_REVISION_CONFLICT");
+      }
+      return false;
+    }
+    this.db
+      .prepare(
+        "INSERT INTO work_workspace_environment_revisions(workspace_id,revision,image_ref,image_digest,identity,created_at) VALUES(?,?,?,?,?,?)",
+      )
+      .run(workspaceId, revision, imageRef, imageDigest, identity, now);
+    return true;
+  }
+
+  bindWorkspaceExecutionEnvironmentBase(
+    workspaceId: string,
+    workerId: string,
+    imageRefInput: string,
+    imageDigestInput: string,
+    now = Date.now(),
+  ): WorkspaceExecutionEnvironmentRecord {
+    const normalizedWorker = requiredText(workerId, 200);
+    const imageRef = requiredText(imageRefInput, 500);
+    const imageDigest = imageDigestInput.trim().toLowerCase();
+    if (!normalizedWorker || !imageRef || !/^sha256:[a-f0-9]{64}$/.test(imageDigest)) {
+      throw new Error("INVALID_EXECUTION_ENVIRONMENT_BASE");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare("SELECT * FROM work_workspaces WHERE workspace_id=?").get(workspaceId) as
+        Row | undefined;
+      if (!row) throw new Error("WORKSPACE_NOT_FOUND");
+      if (String(row.owner_worker_id ?? "") !== normalizedWorker) {
+        throw new Error("EXECUTION_ENVIRONMENT_OWNER_MISMATCH");
+      }
+      if (
+        (row.environment_base_image != null && String(row.environment_base_image) !== imageRef) ||
+        (row.environment_base_digest != null && String(row.environment_base_digest).toLowerCase() !== imageDigest)
+      ) {
+        throw new Error("EXECUTION_ENVIRONMENT_BASE_MISMATCH");
+      }
+      const workspaceKey = String(row.workspace_key);
+      const identity = "workspace:" + workspaceKey + "|rev:0|image:" + imageDigest;
+      this.db
+        .prepare(
+          "UPDATE work_workspaces SET environment_base_image=COALESCE(environment_base_image,?),environment_base_digest=COALESCE(environment_base_digest,?),last_used_at=? WHERE workspace_id=? AND owner_worker_id=?",
+        )
+        .run(imageRef, imageDigest, now, workspaceId, normalizedWorker);
+      const inserted = this.recordWorkspaceExecutionEnvironmentRevision(
+        workspaceId,
+        0,
+        imageRef,
+        imageDigest,
+        identity,
+        now,
+      );
+      if (inserted) {
+        this.event(
+          String(row.work_item_id),
+          String(row.work_attempt_id),
+          "environment.base.verified",
+          JSON.stringify({ workspaceId, imageRef, imageDigest, identity }),
+          now,
+        );
+      }
+      this.db.exec("COMMIT");
+      return this.getWorkspaceExecutionEnvironment(workspaceId);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   getWorkspaceExecutionEnvironment(workspaceId: string): WorkspaceExecutionEnvironmentRecord {
     const workspace = this.getWorkspace(workspaceId);
     return {
@@ -2677,6 +2910,16 @@ export class WorkOrchestrationStore {
       identity: workspace.environmentIdentity,
       packages: [...workspace.environmentPackages],
       updatedAt: workspace.environmentUpdatedAt,
+      mutationFailure:
+        workspace.environmentFailureRevision === null ||
+        !workspace.environmentFailureCode ||
+        workspace.environmentFailureAt === null
+          ? null
+          : {
+              revision: workspace.environmentFailureRevision,
+              errorCode: workspace.environmentFailureCode,
+              at: workspace.environmentFailureAt,
+            },
     };
   }
 
@@ -2758,9 +3001,13 @@ export class WorkOrchestrationStore {
     taskFencing: number,
     expectedRevision: number,
     now = Date.now(),
+    errorCodeInput = "EXECUTION_ENVIRONMENT_INSTALL_FAILED",
   ): void {
     const normalizedWorker = requiredText(workerId, 200);
     const normalizedRun = requiredText(runId, 200);
+    const normalizedErrorCode = /^[A-Z0-9_]{1,100}$/.test(errorCodeInput)
+      ? errorCodeInput
+      : "EXECUTION_ENVIRONMENT_INSTALL_FAILED";
     if (
       !normalizedWorker ||
       !normalizedRun ||
@@ -2786,9 +3033,9 @@ export class WorkOrchestrationStore {
       }
       this.db
         .prepare(
-          "UPDATE work_workspaces SET environment_lease_worker_id=NULL,environment_lease_run_id=NULL,environment_lease_task_fencing=NULL,environment_lease_until=NULL,last_used_at=? WHERE workspace_id=?",
+          "UPDATE work_workspaces SET environment_failure_revision=?,environment_failure_code=?,environment_failure_at=?,environment_lease_worker_id=NULL,environment_lease_run_id=NULL,environment_lease_task_fencing=NULL,environment_lease_until=NULL,last_used_at=? WHERE workspace_id=?",
         )
-        .run(now, workspaceId);
+        .run(expectedRevision, normalizedErrorCode, now, now, workspaceId);
       this.event(
         String(row.work_item_id),
         String(row.work_attempt_id),
@@ -2858,23 +3105,25 @@ export class WorkOrchestrationStore {
         String(row.environment_identity ?? "") === replayIdentity &&
         String(row.environment_base_image ?? "") === baseImageRef
       ) {
+        const baseIdentity = "workspace:" + String(row.workspace_key) + "|rev:0|image:" + baseImageDigest;
+        this.recordWorkspaceExecutionEnvironmentRevision(
+          workspaceId,
+          0,
+          baseImageRef,
+          baseImageDigest,
+          baseIdentity,
+          now,
+        );
+        this.recordWorkspaceExecutionEnvironmentRevision(
+          workspaceId,
+          currentRevision,
+          imageRef,
+          imageDigest,
+          replayIdentity,
+          now,
+        );
         this.db.exec("COMMIT");
-        const workspace = this.fromWorkspaceRow(row);
-        return {
-          workspaceId: workspace.workspaceId,
-          workspaceKey: workspace.workspaceKey,
-          workItemId: workspace.workItemId,
-          resourceKey: workspace.resourceKey,
-          ownerWorkerId: workspace.ownerWorkerId,
-          revision: workspace.environmentRevision,
-          baseImageRef: workspace.environmentBaseImageRef,
-          baseImageDigest: workspace.environmentBaseImageDigest,
-          imageRef: workspace.environmentImage,
-          imageDigest: workspace.environmentImageDigest,
-          identity: workspace.environmentIdentity,
-          packages: [...workspace.environmentPackages],
-          updatedAt: workspace.environmentUpdatedAt,
-        };
+        return this.getWorkspaceExecutionEnvironment(workspaceId);
       }
       if (currentRevision !== expectedRevision) throw new Error("STALE_EXECUTION_ENVIRONMENT");
       const workItemEnvironmentRows = this.db
@@ -2928,7 +3177,8 @@ export class WorkOrchestrationStore {
       // The base digest is immutable once the WorkItem/resource environment lineage is created.
       // A mutable local tag may be rebuilt while an older WorkItem still owns rN; later mutations
       // therefore keep the persisted lineage digest instead of adopting the tag's new digest.
-      void currentBaseDigest;
+      const lineageBaseImageRef = currentBaseImage ?? baseImageRef;
+      const lineageBaseImageDigest = currentBaseDigest ?? baseImageDigest;
       let previousPackages: string[] = [];
       try {
         const parsed = JSON.parse(String(row.environment_packages_json ?? "[]"));
@@ -2941,12 +3191,12 @@ export class WorkOrchestrationStore {
       const identity = `workspace:${workspaceKey}|rev:${revision}|image:${imageDigest}`;
       const changed = this.db
         .prepare(
-          "UPDATE work_workspaces SET environment_revision=?,environment_base_image=COALESCE(environment_base_image,?),environment_base_digest=COALESCE(environment_base_digest,?),environment_image=?,environment_image_digest=?,environment_identity=?,environment_packages_json=?,environment_updated_at=?,last_used_at=?,environment_lease_worker_id=CASE WHEN ? THEN NULL ELSE environment_lease_worker_id END,environment_lease_run_id=CASE WHEN ? THEN NULL ELSE environment_lease_run_id END,environment_lease_task_fencing=CASE WHEN ? THEN NULL ELSE environment_lease_task_fencing END,environment_lease_until=CASE WHEN ? THEN NULL ELSE environment_lease_until END WHERE workspace_id=? AND owner_worker_id=? AND environment_revision=?",
+          "UPDATE work_workspaces SET environment_revision=?,environment_base_image=COALESCE(environment_base_image,?),environment_base_digest=COALESCE(environment_base_digest,?),environment_image=?,environment_image_digest=?,environment_identity=?,environment_packages_json=?,environment_updated_at=?,environment_failure_revision=NULL,environment_failure_code=NULL,environment_failure_at=NULL,last_used_at=?,environment_lease_worker_id=CASE WHEN ? THEN NULL ELSE environment_lease_worker_id END,environment_lease_run_id=CASE WHEN ? THEN NULL ELSE environment_lease_run_id END,environment_lease_task_fencing=CASE WHEN ? THEN NULL ELSE environment_lease_task_fencing END,environment_lease_until=CASE WHEN ? THEN NULL ELSE environment_lease_until END WHERE workspace_id=? AND owner_worker_id=? AND environment_revision=?",
         )
         .run(
           revision,
-          baseImageRef,
-          baseImageDigest,
+          lineageBaseImageRef,
+          lineageBaseImageDigest,
           imageRef,
           imageDigest,
           identity,
@@ -2962,6 +3212,16 @@ export class WorkOrchestrationStore {
           expectedRevision,
         );
       if (changed.changes !== 1) throw new Error("STALE_EXECUTION_ENVIRONMENT");
+      const baseIdentity = `workspace:${workspaceKey}|rev:0|image:${lineageBaseImageDigest}`;
+      this.recordWorkspaceExecutionEnvironmentRevision(
+        workspaceId,
+        0,
+        lineageBaseImageRef,
+        lineageBaseImageDigest,
+        baseIdentity,
+        now,
+      );
+      this.recordWorkspaceExecutionEnvironmentRevision(workspaceId, revision, imageRef, imageDigest, identity, now);
       const prefix = `workspace:${workspaceKey}|rev:`;
       const stale = this.db
         .prepare(
@@ -3011,6 +3271,7 @@ export class WorkOrchestrationStore {
         identity: workspace.environmentIdentity,
         packages: [...workspace.environmentPackages],
         updatedAt: workspace.environmentUpdatedAt,
+        mutationFailure: null,
       };
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -3255,6 +3516,25 @@ export class WorkOrchestrationStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const work = this.getWorkInternal(workItemId);
+      const primaryResource = work.repositoryId ? "repo:" + work.repositoryId : null;
+      if (primaryResource && resource !== primaryResource && work.currentSubjectRevision) {
+        const primary = this.db
+          .prepare(
+            "SELECT subject_revision FROM work_dag_resource_subjects WHERE work_item_id=? AND resource_identity=?",
+          )
+          .get(workItemId, primaryResource) as { subject_revision?: string } | undefined;
+        // When a single-repository Work first becomes multi-resource, pin its
+        // existing Work subject to the primary repository before replacing the
+        // Work subject with a composite digest. A prior composite cannot be
+        // safely reverse-engineered, so leave that historical case unbound.
+        if (!primary && !work.currentSubjectRevision.startsWith("resources:")) {
+          this.db
+            .prepare(
+              "INSERT INTO work_dag_resource_subjects(work_item_id,resource_identity,subject_revision,updated_at) VALUES(?,?,?,?) ON CONFLICT(work_item_id,resource_identity) DO NOTHING",
+            )
+            .run(workItemId, primaryResource, work.currentSubjectRevision, now);
+        }
+      }
       const existing = this.db
         .prepare("SELECT subject_revision FROM work_dag_resource_subjects WHERE work_item_id=? AND resource_identity=?")
         .get(workItemId, resource) as { subject_revision?: string } | undefined;
@@ -3744,6 +4024,17 @@ export class WorkOrchestrationStore {
       .prepare("SELECT * FROM work_attempts WHERE work_item_id=? ORDER BY sequence DESC LIMIT 1")
       .get(workItemId) as Row | undefined;
     facts["attempt.latest_succeeded"] = latestAttempt?.status === "succeeded";
+    // Legacy WorkItems do not have a persisted DAG workspace.changed Fact.
+    // A subject revision recorded against the current attempt is the durable
+    // signal that this attempt changed the workspace.
+    facts["workspace.changed"] = Boolean(
+      latestAttempt?.work_attempt_id &&
+      this.db
+        .prepare(
+          "SELECT 1 FROM work_events WHERE work_item_id=? AND work_attempt_id=? AND event_type='work.subject_changed' LIMIT 1",
+        )
+        .get(workItemId, String(latestAttempt.work_attempt_id)),
+    );
 
     const review = work.currentSubjectRevision
       ? (this.db
@@ -3903,10 +4194,12 @@ export class WorkOrchestrationStore {
       if (!missing.includes(value)) missing.push(value);
     };
     for (const obligation of obligations) {
-      const condition = evaluatePredicate(obligation.condition, context, executions, obligation.resource);
-      if (condition === false) continue;
-      const satisfied = evaluatePredicate(obligation.satisfaction, context, executions, obligation.resource);
-      if (satisfied === true) continue;
+      const state = obligationState(obligation, context, executions);
+      if (state === "inactive" || state === "satisfied") continue;
+      if (state === "unresolved_condition") {
+        addMissing(obligation.id);
+        continue;
+      }
       switch (obligation.satisfaction.kind) {
         case "evidence":
           addMissing("required_evidence:" + obligation.satisfaction.type);
@@ -4035,6 +4328,10 @@ export class WorkOrchestrationStore {
     nextStatus: "queued" | "running" | "rework",
     now = Date.now(),
     fence?: WorkOrchestrationFence,
+    options: {
+      recordBlockerResolved?: boolean;
+      consumeReplanRequest?: { requestId: string; proposalId: string | null };
+    } = {},
   ): WorkItemRecord {
     if (
       !Number.isSafeInteger(expectedRevision) ||
@@ -4055,6 +4352,15 @@ export class WorkOrchestrationStore {
         )
         .run(nextStatus, now, workItemId, principalId, scope, expectedRevision);
       if (changed.changes !== 1) throw new Error("STALE_WORK_REVISION");
+      if (options.consumeReplanRequest) {
+        const consumed = this.db
+          .prepare(
+            "UPDATE work_dag_replan_requests SET state='consumed',proposal_id=?,consumed_at=? " +
+              "WHERE request_id=? AND work_item_id=? AND state='pending'",
+          )
+          .run(options.consumeReplanRequest.proposalId, now, options.consumeReplanRequest.requestId, workItemId);
+        if (consumed.changes !== 1) throw new Error("DAG_REPLAN_REQUEST_NOT_PENDING");
+      }
       this.event(
         workItemId,
         current.activeWorkAttemptId,
@@ -4066,7 +4372,7 @@ export class WorkOrchestrationStore {
         }),
         now,
       );
-      if (current.orchestrationEngine === "dynamic-dag") {
+      if (current.orchestrationEngine === "dynamic-dag" && options.recordBlockerResolved !== false) {
         this.db
           .prepare(
             "INSERT INTO work_dag_facts(fact_id,work_item_id,fact_key,value_json,subject_revision,resource_identity,source_execution_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
@@ -4355,6 +4661,7 @@ export class WorkOrchestrationStore {
         policyObligations: pinnedPolicyObligations,
         policyContextRef: workDagPolicyContextRef(policyContext),
         policyContextDigest: policyContext.digest,
+        policyContext,
         policyRef: policy.policyRef,
         policyDigest: policy.policyDigest,
         effectiveDigest: effectiveRequirementDigest(
@@ -4371,7 +4678,7 @@ export class WorkOrchestrationStore {
       };
       this.db
         .prepare(
-          "INSERT INTO work_requirement_snapshots(work_item_id,revision,resolver_identity,resolver_version,original_request,original_request_digest,requirements_json,unresolved_json,policy_obligations_json,policy_context_ref,policy_context_digest,policy_ref,policy_digest,effective_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO work_requirement_snapshots(work_item_id,revision,resolver_identity,resolver_version,original_request,original_request_digest,requirements_json,unresolved_json,policy_obligations_json,policy_context_ref,policy_context_digest,policy_context_json,policy_ref,policy_digest,effective_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           workItemId,
@@ -4385,6 +4692,7 @@ export class WorkOrchestrationStore {
           JSON.stringify(snapshot.policyObligations),
           snapshot.policyContextRef,
           snapshot.policyContextDigest,
+          JSON.stringify(snapshot.policyContext),
           snapshot.policyRef,
           snapshot.policyDigest,
           snapshot.effectiveDigest,
@@ -4442,6 +4750,7 @@ export class WorkOrchestrationStore {
       }
       const workflow = this.getWorkflow(current.workflowId, current.workflowVersion);
       const previous = this.getRequirementSnapshot(workItemId, expectedRequirementRevision);
+      const scopedRequirements = pinLegacyRequirementResourceScopes(normalized, previous.policyContext);
       const unresolved =
         unresolvedRequirements === undefined
           ? previous.unresolved
@@ -4449,12 +4758,12 @@ export class WorkOrchestrationStore {
       const impact = classifyRequirementUpdateImpact(
         workflow.definition,
         previous.requirements,
-        normalized,
+        scopedRequirements,
         previous.unresolved,
         unresolved,
         previous.policyObligations,
       );
-      effectiveObligations(workflow.definition, normalized, unresolved, previous.policyObligations);
+      effectiveObligations(workflow.definition, scopedRequirements, unresolved, previous.policyObligations);
       const policy = policyIdentity(workflow.workflowId, workflow.version, workflow.definition);
       const nextRevision = expectedRequirementRevision + 1;
       const snapshot: RequirementSnapshot = {
@@ -4464,18 +4773,19 @@ export class WorkOrchestrationStore {
         resolverVersion,
         originalRequest: previous.originalRequest,
         originalRequestDigest: previous.originalRequestDigest,
-        requirements: normalized,
+        requirements: scopedRequirements,
         unresolved,
         policyObligations: previous.policyObligations,
         policyContextRef: previous.policyContextRef,
         policyContextDigest: previous.policyContextDigest,
+        policyContext: previous.policyContext ?? null,
         policyRef: policy.policyRef,
         policyDigest: policy.policyDigest,
         effectiveDigest: effectiveRequirementDigest(
           workflow.workflowId,
           workflow.version,
           workflow.definition,
-          normalized,
+          scopedRequirements,
           unresolved,
           previous.originalRequestDigest,
           previous.policyContextDigest,
@@ -4485,7 +4795,7 @@ export class WorkOrchestrationStore {
       };
       this.db
         .prepare(
-          "INSERT INTO work_requirement_snapshots(work_item_id,revision,resolver_identity,resolver_version,original_request,original_request_digest,requirements_json,unresolved_json,policy_obligations_json,policy_context_ref,policy_context_digest,policy_ref,policy_digest,effective_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO work_requirement_snapshots(work_item_id,revision,resolver_identity,resolver_version,original_request,original_request_digest,requirements_json,unresolved_json,policy_obligations_json,policy_context_ref,policy_context_digest,policy_context_json,policy_ref,policy_digest,effective_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           workItemId,
@@ -4494,11 +4804,12 @@ export class WorkOrchestrationStore {
           resolverVersion,
           snapshot.originalRequest,
           snapshot.originalRequestDigest,
-          JSON.stringify(normalized),
+          JSON.stringify(scopedRequirements),
           JSON.stringify(snapshot.unresolved),
           JSON.stringify(snapshot.policyObligations),
           snapshot.policyContextRef,
           snapshot.policyContextDigest,
+          snapshot.policyContext ? JSON.stringify(snapshot.policyContext) : "",
           snapshot.policyRef,
           snapshot.policyDigest,
           snapshot.effectiveDigest,
@@ -4543,13 +4854,15 @@ export class WorkOrchestrationStore {
     policyContext: WorkDagPolicyContext,
     now = Date.now(),
   ): { work: WorkItemRecord; snapshot: RequirementSnapshot } {
+    if (!verifyWorkDagPolicyContextSnapshot(policyContext)) throw new Error("INVALID_DAG_POLICY_CONTEXT_SNAPSHOT");
     const current = this.getWork(workItemId, principalId, scope);
     if (current.stateRevision !== expectedWorkRevision) throw new Error("STALE_WORK_REVISION");
     if (current.currentRequirementRevision !== expectedRequirementRevision) {
       throw new Error("STALE_REQUIREMENT_REVISION");
     }
     const previous = this.getRequirementSnapshot(workItemId, expectedRequirementRevision);
-    if (previous.policyContextDigest === policyContext.digest) return { work: current, snapshot: previous };
+    if (previous.policyContextDigest === policyContext.digest && previous.policyContext)
+      return { work: current, snapshot: previous };
     if (current.activeWorkAttemptId) {
       if (previous.policyContextDigest) throw new Error("REQUIREMENT_POLICY_CONTEXT_DRIFT");
       const activeAttempt = this.getWorkAttempt(current.activeWorkAttemptId);
@@ -4566,9 +4879,10 @@ export class WorkOrchestrationStore {
     const workflow = this.getWorkflow(current.workflowId, current.workflowVersion);
     const nextRevision = previous.revision + 1;
     const policyContextRef = workDagPolicyContextRef(policyContext);
+    const pinnedRequirements = pinLegacyRequirementResourceScopes(previous.requirements, policyContext);
     const baseEffectiveObligations = effectiveObligations(
       workflow.definition,
-      previous.requirements,
+      pinnedRequirements,
       previous.unresolved,
       previous.policyObligations,
     );
@@ -4580,7 +4894,7 @@ export class WorkOrchestrationStore {
       workflow.workflowId,
       workflow.version,
       workflow.definition,
-      previous.requirements,
+      pinnedRequirements,
       previous.unresolved,
       previous.originalRequestDigest,
       policyContext.digest,
@@ -4596,7 +4910,7 @@ export class WorkOrchestrationStore {
       if (changed.changes !== 1) throw new Error("STALE_REQUIREMENT_REVISION");
       this.db
         .prepare(
-          "INSERT INTO work_requirement_snapshots(work_item_id,revision,resolver_identity,resolver_version,original_request,original_request_digest,requirements_json,unresolved_json,policy_obligations_json,policy_context_ref,policy_context_digest,policy_ref,policy_digest,effective_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO work_requirement_snapshots(work_item_id,revision,resolver_identity,resolver_version,original_request,original_request_digest,requirements_json,unresolved_json,policy_obligations_json,policy_context_ref,policy_context_digest,policy_context_json,policy_ref,policy_digest,effective_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           workItemId,
@@ -4605,11 +4919,12 @@ export class WorkOrchestrationStore {
           previous.resolverVersion,
           previous.originalRequest,
           previous.originalRequestDigest,
-          JSON.stringify(previous.requirements),
+          JSON.stringify(pinnedRequirements),
           JSON.stringify(previous.unresolved),
           JSON.stringify(pinnedPolicyObligations),
           policyContextRef,
           policyContext.digest,
+          JSON.stringify(policyContext),
           previous.policyRef,
           previous.policyDigest,
           effectiveDigest,
@@ -4812,6 +5127,10 @@ export class WorkOrchestrationStore {
       subjectRevision: row.subject_revision == null ? null : String(row.subject_revision),
       resourceIdentity: row.resource_identity == null ? null : String(row.resource_identity),
       sourceExecutionId: String(row.source_execution_id),
+      contractVersion: String(row.contract_version ?? ""),
+      contractDigest: String(row.contract_digest ?? ""),
+      requirementSemanticsDigest: String(row.requirement_semantics_digest ?? ""),
+      relevantPolicyDigest: String(row.relevant_policy_digest ?? ""),
       createdAt: Number(row.created_at),
     }));
   }
@@ -4832,6 +5151,13 @@ export class WorkOrchestrationStore {
       artifactRef: row.artifact_ref == null ? null : String(row.artifact_ref),
       sourceExecutionId: String(row.source_execution_id),
       requirementSemanticsDigest: String(row.requirement_semantics_digest ?? ""),
+      contractVersion: String(row.contract_version ?? ""),
+      contractDigest: String(row.contract_digest ?? ""),
+      relevantPolicyDigest: String(row.relevant_policy_digest ?? ""),
+      environmentRevision: row.environment_revision == null ? null : Number(row.environment_revision),
+      environmentImageRef: row.environment_image_ref == null ? null : String(row.environment_image_ref),
+      environmentImageDigest: row.environment_image_digest == null ? null : String(row.environment_image_digest),
+      environmentIdentity: row.environment_identity == null ? null : String(row.environment_identity),
       createdAt: Number(row.created_at),
     }));
   }
@@ -4849,6 +5175,10 @@ export class WorkOrchestrationStore {
       subjectRevision: row.subject_revision == null ? null : String(row.subject_revision),
       resourceIdentity: row.resource_identity == null ? null : String(row.resource_identity),
       sourceExecutionId: String(row.source_execution_id),
+      contractVersion: String(row.contract_version ?? ""),
+      contractDigest: String(row.contract_digest ?? ""),
+      requirementSemanticsDigest: String(row.requirement_semantics_digest ?? ""),
+      relevantPolicyDigest: String(row.relevant_policy_digest ?? ""),
       createdAt: Number(row.created_at),
     }));
   }
@@ -4876,19 +5206,350 @@ export class WorkOrchestrationStore {
     }));
   }
 
+  private isCurrentDagOutput(
+    kind: "fact" | "evidence" | "artifact",
+    keyOrType: string,
+    record: {
+      value?: WorkDagFactRecord["value"];
+      evidenceId?: string;
+      passed?: boolean;
+      verifierIdentity?: string;
+      artifactRef?: string | null;
+      artifactId?: string;
+      ref?: string;
+      subjectRevision: string | null;
+      resourceIdentity: string | null;
+      sourceExecutionId: string;
+      contractVersion: string;
+      contractDigest: string;
+      requirementSemanticsDigest: string;
+      relevantPolicyDigest: string;
+      environmentRevision?: number | null;
+      environmentImageRef?: string | null;
+      environmentImageDigest?: string | null;
+      environmentIdentity?: string | null;
+    },
+    work: WorkItemRecord,
+    currentRequirementSnapshot: RequirementSnapshot,
+    currentOutputSnapshot: WorkDagOutputContractSnapshot | null,
+    currentObligations: readonly DagObligation[],
+    currentResourceSubjects: Readonly<Record<string, string>>,
+    executionsById: ReadonlyMap<string, WorkDagNodeExecutionRecord>,
+  ): boolean {
+    if (!currentOutputSnapshot || !record.contractVersion || !record.contractDigest || !record.sourceExecutionId) {
+      return false;
+    }
+    const contract =
+      kind === "fact"
+        ? getFactContract(keyOrType, currentOutputSnapshot)
+        : kind === "evidence"
+          ? getEvidenceContract(keyOrType, currentOutputSnapshot)
+          : getArtifactContract(keyOrType, currentOutputSnapshot);
+    if (!contract || record.contractVersion !== currentOutputSnapshot.version) {
+      return false;
+    }
+    if (record.sourceExecutionId.startsWith("planner:")) {
+      return (
+        contract.producers.some((producer) => producer.kind === "platform") &&
+        contract.validity.subject === "none" &&
+        contract.validity.requirementSemantics === "none" &&
+        contract.validity.policyContext === "none" &&
+        record.subjectRevision === null &&
+        record.resourceIdentity === null &&
+        !record.requirementSemanticsDigest &&
+        !record.relevantPolicyDigest
+      );
+    }
+    const sourceExecution = executionsById.get(record.sourceExecutionId);
+    if (!sourceExecution || !["succeeded", "failed"].includes(sourceExecution.state)) return false;
+    if (record.resourceIdentity !== sourceExecution.resourceIdentity) return false;
+    const platformApprovalFact =
+      kind === "fact" && (keyOrType === "approval.work_completion" || keyOrType === "approval.publish_work_branch");
+    const sourceResult = sourceExecution.result;
+    if (!platformApprovalFact && (!sourceResult || sourceResult.status !== sourceExecution.state)) {
+      return false;
+    }
+    const sourceOutputMatches =
+      platformApprovalFact ||
+      (kind === "fact"
+        ? sourceResult?.facts?.some((item) => item.key === keyOrType && Object.is(item.value, record.value)) === true
+        : kind === "evidence"
+          ? sourceResult?.evidence?.some(
+              (item) =>
+                item.type === keyOrType &&
+                item.passed === record.passed &&
+                item.subjectRevision === record.subjectRevision &&
+                (item.resourceIdentity ?? sourceExecution.resourceIdentity) === record.resourceIdentity &&
+                item.verifierIdentity.trim() === record.verifierIdentity &&
+                (item.artifactRef?.trim() || null) === (record.artifactRef ?? null) &&
+                (!item.evidenceId?.trim() || item.evidenceId.trim() === record.evidenceId),
+            ) === true
+          : sourceResult?.artifacts?.some(
+              (item) =>
+                item.artifactId === record.artifactId &&
+                item.type === keyOrType &&
+                item.ref.trim() === record.ref &&
+                item.subjectRevision === record.subjectRevision &&
+                (item.resourceIdentity ?? sourceExecution.resourceIdentity) === record.resourceIdentity,
+            ) === true);
+    if (!sourceOutputMatches) return false;
+    let sourceRevision: WorkDagRevisionRecord;
+    try {
+      sourceRevision = this.getDagRevision(work.workItemId, sourceExecution.createdDagRevision);
+    } catch {
+      return false;
+    }
+    const sourceSnapshot = sourceRevision.outputContractSnapshot;
+    if (!sourceSnapshot || sourceSnapshot.version !== record.contractVersion) return false;
+    const sourceContract =
+      kind === "fact"
+        ? getFactContract(keyOrType, sourceSnapshot)
+        : kind === "evidence"
+          ? getEvidenceContract(keyOrType, sourceSnapshot)
+          : getArtifactContract(keyOrType, sourceSnapshot);
+    if (
+      !sourceContract ||
+      sourceContract.digest !== record.contractDigest ||
+      workDagOutputContractCompatibilityDigest(sourceContract) !== workDagOutputContractCompatibilityDigest(contract)
+    ) {
+      return false;
+    }
+    const sourceNode = sourceRevision.graph.nodes.find((node) => node.id === sourceExecution.nodeId);
+    if (!sourceNode) return false;
+    if (kind === "fact" && (keyOrType === "approval.work_completion" || keyOrType === "approval.publish_work_branch")) {
+      const expectedDecision = record.value === true ? "approved" : record.value === false ? "rejected" : null;
+      if (!expectedDecision) return false;
+      const approvals = this.listApprovals(work.workItemId);
+      if (keyOrType === "approval.work_completion") {
+        if (!record.subjectRevision) return false;
+        const approval = approvals
+          .filter(
+            (item) =>
+              item.approvalScope === "work_completion" &&
+              item.subjectType === "workspace_revision" &&
+              item.subjectRevision === record.subjectRevision,
+          )
+          .at(-1);
+        const latestSucceededAttempt = this.listAttempts(work.workItemId)
+          .filter((attempt) => attempt.status === "succeeded")
+          .at(-1);
+        if (
+          !approval ||
+          approval.stale ||
+          approval.decision !== expectedDecision ||
+          !latestSucceededAttempt ||
+          approval.workAttemptId !== latestSucceededAttempt.workAttemptId ||
+          (sourceRevision.attemptId !== null && sourceRevision.attemptId !== approval.workAttemptId)
+        ) {
+          return false;
+        }
+      } else {
+        const prefix = "approval:" + work.workItemId + ":publish_work_branch:";
+        const approvalSubject = sourceExecution.externalRef?.startsWith(prefix)
+          ? sourceExecution.externalRef.slice(prefix.length)
+          : "";
+        if (!approvalSubject) return false;
+        const approval = approvals
+          .filter(
+            (item) =>
+              item.approvalScope === "publish_work_branch" &&
+              item.subjectType === "publication_artifact" &&
+              item.subjectRevision === approvalSubject,
+          )
+          .at(-1);
+        if (!approval || approval.stale || approval.decision !== expectedDecision) return false;
+      }
+    }
+    const sourceResource = canonicalResourceIdentity(sourceNode.resource, sourceSnapshot.primaryResource);
+    if (
+      sourceContract.scope === "resource" &&
+      canonicalResourceIdentity(record.resourceIdentity, sourceSnapshot.primaryResource) !== sourceResource
+    ) {
+      return false;
+    }
+    if (
+      !sourceContract.producers.some(
+        (producer) =>
+          producer.kind === sourceNode.kind &&
+          producer.capability === sourceNode.capability &&
+          producer.resource === sourceResource,
+      )
+    ) {
+      return false;
+    }
+    const sourceRequirementRevision =
+      sourceExecution.boundRequirementRevision ?? sourceRevision.requirementSnapshotRevision;
+    let sourceRequirementSnapshot: RequirementSnapshot;
+    try {
+      sourceRequirementSnapshot = this.getRequirementSnapshot(work.workItemId, sourceRequirementRevision);
+    } catch {
+      return false;
+    }
+    if (sourceRequirementSnapshot.policyContextDigest !== sourceSnapshot.policyContextDigest) return false;
+    if (sourceContract.validity.policyContext === "required" && !sourceRequirementSnapshot.policyContext) return false;
+
+    const canonicalResource =
+      contract.scope === "resource"
+        ? canonicalResourceIdentity(record.resourceIdentity, currentOutputSnapshot.primaryResource)
+        : null;
+    if (
+      contract.scope === "resource" &&
+      !canonicalResource &&
+      !(record.resourceIdentity === "workspace" && !currentOutputSnapshot.primaryResource)
+    )
+      return false;
+    const subjectContext: DagContext = {
+      subject: work.currentSubjectRevision,
+      primaryResource: work.repositoryId ? "repo:" + work.repositoryId : null,
+      resourceSubjects: currentResourceSubjects,
+      facts: {},
+      evidence: [],
+      artifacts: [],
+      blockers: [],
+      cancelled: false,
+    };
+    if (contract.validity.subject === "resource_subject") {
+      const expectedSubject = subjectForResource(subjectContext, record.resourceIdentity);
+      if (!expectedSubject || record.subjectRevision !== expectedSubject) return false;
+    } else if (contract.validity.subject === "work_subject") {
+      if (!work.currentSubjectRevision || record.subjectRevision !== work.currentSubjectRevision) return false;
+    }
+    const expectedPolicyDigest =
+      contract.validity.policyContext === "required"
+        ? workDagRelevantPolicyDigest(
+            currentRequirementSnapshot.policyContext,
+            canonicalResource,
+            sourceNode.kind === "external_action" ? sourceNode.capability : undefined,
+          )
+        : "";
+    if (
+      contract.validity.policyContext === "required" &&
+      (!expectedPolicyDigest || record.relevantPolicyDigest !== expectedPolicyDigest)
+    ) {
+      return false;
+    }
+    if (contract.validity.requirementSemantics === "required") {
+      const expectedSemanticsDigest = outputRequirementSemanticsDigest(
+        currentObligations,
+        kind,
+        keyOrType,
+        canonicalResource,
+        expectedPolicyDigest,
+        sourceContract.digest,
+      );
+      if (!record.requirementSemanticsDigest || record.requirementSemanticsDigest !== expectedSemanticsDigest) {
+        return false;
+      }
+    }
+    if (contract.validity.environment === "required") {
+      if (
+        record.environmentRevision == null ||
+        !record.environmentImageRef ||
+        !record.environmentImageDigest ||
+        !record.environmentIdentity
+      ) {
+        return false;
+      }
+      const latestAttempt = this.listAttempts(work.workItemId).at(-1);
+      const workspace = latestAttempt
+        ? this.getWorkspaceForResource(
+            latestAttempt.workAttemptId,
+            canonicalResource ?? record.resourceIdentity ?? "workspace",
+          )
+        : null;
+      if (
+        !workspace ||
+        (workspace.environmentFailureRevision !== null &&
+          workspace.environmentFailureRevision === workspace.environmentRevision)
+      ) {
+        return false;
+      }
+      const currentImageRef =
+        workspace.environmentRevision === 0 ? workspace.environmentBaseImageRef : workspace.environmentImage;
+      const currentImageDigest =
+        workspace.environmentRevision === 0 ? workspace.environmentBaseImageDigest : workspace.environmentImageDigest;
+      const currentIdentity =
+        workspace.environmentRevision === 0 && currentImageDigest
+          ? "workspace:" + workspace.workspaceKey + "|rev:0|image:" + currentImageDigest
+          : workspace.environmentIdentity;
+      if (
+        workspace.environmentRevision !== record.environmentRevision ||
+        currentImageRef !== record.environmentImageRef ||
+        currentImageDigest !== record.environmentImageDigest ||
+        currentIdentity !== record.environmentIdentity
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   getDagContext(workItemId: string): DagContext {
     let work = this.getWorkInternal(workItemId);
     if (work.currentRequirementRevision === 0) {
       this.ensureRequirementSnapshot(workItemId);
       work = this.getWorkInternal(workItemId);
     }
-    const requirementSnapshot =
-      work.currentRequirementRevision > 0
-        ? this.getRequirementSnapshot(workItemId, work.currentRequirementRevision)
-        : null;
-    const requirementWorkflow = requirementSnapshot ? this.getWorkflow(work.workflowId, work.workflowVersion) : null;
+    const requirementSnapshot = this.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
+    const requirementWorkflow = this.getWorkflow(work.workflowId, work.workflowVersion);
     const resourceSubjects = this.listDagResourceSubjects(workItemId);
     const primaryResource = work.repositoryId ? "repo:" + work.repositoryId : null;
+    const authorizedResources = [
+      ...Object.keys(resourceSubjects),
+      ...Object.keys(requirementSnapshot.policyContext?.resourcePolicies ?? {}),
+      ...(requirementSnapshot.policyContext?.repository
+        ? ["repo:" + requirementSnapshot.policyContext.repository.repositoryId]
+        : []),
+      ...(primaryResource ? [primaryResource] : ["workspace"]),
+    ];
+    const latestAttempt = this.listAttempts(workItemId).at(-1) ?? null;
+    const resourceEnvironments: Record<
+      string,
+      {
+        revision: number;
+        imageRef: string | null;
+        imageDigest: string | null;
+        identity: string | null;
+        mutationFailure?: { revision: number; errorCode: string; at: number } | null;
+      }
+    > = {};
+    for (const resource of authorizedResources) {
+      const workspace = latestAttempt ? this.getWorkspaceForResource(latestAttempt.workAttemptId, resource) : null;
+      if (!workspace) continue;
+      const imageRef =
+        workspace.environmentRevision === 0 ? workspace.environmentBaseImageRef : workspace.environmentImage;
+      const imageDigest =
+        workspace.environmentRevision === 0 ? workspace.environmentBaseImageDigest : workspace.environmentImageDigest;
+      const identity =
+        workspace.environmentRevision === 0 && imageDigest
+          ? "workspace:" + workspace.workspaceKey + "|rev:0|image:" + imageDigest
+          : workspace.environmentIdentity;
+      resourceEnvironments[canonicalResourceIdentity(resource, primaryResource) ?? "workspace"] = {
+        revision: workspace.environmentRevision,
+        imageRef,
+        imageDigest,
+        identity,
+        mutationFailure:
+          workspace.environmentFailureRevision === workspace.environmentRevision &&
+          workspace.environmentFailureCode &&
+          workspace.environmentFailureAt !== null
+            ? {
+                revision: workspace.environmentFailureRevision,
+                errorCode: workspace.environmentFailureCode,
+                at: workspace.environmentFailureAt,
+              }
+            : null,
+      };
+    }
+    const currentDagRevision =
+      work.currentDagRevision > 0 ? this.getDagRevision(workItemId, work.currentDagRevision) : null;
+    const currentOutputSnapshot = currentDagRevision?.outputContractSnapshot ?? null;
+    const currentObligations = this.getDagObligationsForRequirementRevision(
+      workItemId,
+      work.currentRequirementRevision,
+    );
+    const executionRecords = this.listDagExecutions(workItemId);
+    const executionsById = new Map(executionRecords.map((execution) => [execution.nodeExecutionId, execution]));
     const factRecords = this.listDagFacts(workItemId);
     const factContext: DagContext = {
       subject: work.currentSubjectRevision,
@@ -4901,81 +5562,215 @@ export class WorkOrchestrationStore {
       cancelled: false,
     };
     const facts: Record<string, WorkDagFactRecord["value"]> = {};
-    for (const fact of factRecords) {
-      const currentSubject = subjectForResource(factContext, fact.resourceIdentity);
-      if (fact.subjectRevision === null || fact.subjectRevision === currentSubject) facts[fact.key] = fact.value;
-    }
-
-    const compatibilityFacts = this.completionRuntimeFacts(
-      workItemId,
-      work,
-      this.getDagObligationsForRequirementRevision(workItemId, work.currentRequirementRevision),
-    );
-    for (const [key, value] of Object.entries(compatibilityFacts)) {
-      if (!Object.hasOwn(facts, key)) facts[key] = value;
-    }
-
-    return {
-      subject: work.currentSubjectRevision,
-      primaryResource,
-      resourceSubjects,
-      facts,
-      factRecords: factRecords.map((fact) => ({
+    const projectedFacts = factRecords.map((fact) => {
+      const stale =
+        work.orchestrationEngine === "dynamic-dag"
+          ? !this.isCurrentDagOutput(
+              "fact",
+              fact.key,
+              fact,
+              work,
+              requirementSnapshot,
+              currentOutputSnapshot,
+              currentObligations,
+              resourceSubjects,
+              executionsById,
+            )
+          : fact.subjectRevision !== null &&
+            fact.subjectRevision !== subjectForResource(factContext, fact.resourceIdentity);
+      const projection = {
+        factId: fact.factId,
         key: fact.key,
         value: fact.value,
         subject: fact.subjectRevision,
         resource: fact.resourceIdentity,
+        sourceExecutionId: fact.sourceExecutionId,
+        contractVersion: fact.contractVersion,
+        contractDigest: fact.contractDigest,
+        requirementSemanticsDigest: fact.requirementSemanticsDigest,
+        relevantPolicyDigest: fact.relevantPolicyDigest,
+        sourceKind: "dag_execution" as "dag_execution" | "platform_compatibility" | "legacy_compatibility",
+        stale,
         createdAt: fact.createdAt,
-      })),
-      evidence: [
-        ...this.listEvidence(workItemId).map((evidence) => ({
-          type: evidence.type,
-          subject: evidence.subjectRevision,
-          passed: evidence.status === "passed" && evidence.source !== "agent_reported",
-          stale: evidence.stale,
-          createdAt: evidence.createdAt,
-        })),
-        ...this.listDagEvidence(workItemId).map((evidence) => ({
-          type: evidence.type,
-          subject: evidence.subjectRevision,
-          resource: evidence.resourceIdentity,
-          passed: evidence.passed,
-          stale:
-            (evidence.subjectRevision !== null &&
-              evidence.subjectRevision !==
-                subjectForResource(
-                  {
-                    subject: work.currentSubjectRevision,
-                    primaryResource: work.repositoryId ? "repo:" + work.repositoryId : null,
-                    resourceSubjects: this.listDagResourceSubjects(workItemId),
-                    facts: {},
-                    evidence: [],
-                    artifacts: [],
-                    blockers: [],
-                    cancelled: false,
-                  },
-                  evidence.resourceIdentity,
-                )) ||
-            !requirementSnapshot ||
-            !requirementWorkflow ||
-            evidence.requirementSemanticsDigest !==
-              evidenceRequirementSemanticsDigest(
+      };
+      if (!stale) {
+        const contract = currentOutputSnapshot ? getFactContract(fact.key, currentOutputSnapshot) : null;
+        const resource = canonicalResourceIdentity(fact.resourceIdentity, primaryResource);
+        if (contract?.scope !== "resource" || resource === primaryResource) facts[fact.key] = fact.value;
+      }
+      return projection;
+    });
+
+    if (work.orchestrationEngine === "dynamic-dag" && currentOutputSnapshot) {
+      const attemptContract = getFactContract("attempt.latest_succeeded", currentOutputSnapshot);
+      const latestAttempt = this.listAttempts(workItemId).at(-1);
+      if (
+        latestAttempt &&
+        attemptContract?.producers.some((producer) => producer.kind === "platform") &&
+        attemptContract.validity.requirementSemantics === "none" &&
+        attemptContract.validity.policyContext === "none"
+      ) {
+        const value = latestAttempt.status === "succeeded";
+        facts["attempt.latest_succeeded"] = value;
+        projectedFacts.push({
+          factId: "platform-attempt:" + latestAttempt.workAttemptId,
+          key: "attempt.latest_succeeded",
+          value,
+          subject: null,
+          resource: null,
+          sourceExecutionId: "platform-attempt:" + latestAttempt.workAttemptId,
+          contractVersion: currentOutputSnapshot.version,
+          contractDigest: attemptContract.digest,
+          requirementSemanticsDigest: "",
+          relevantPolicyDigest: "",
+          sourceKind: "platform_compatibility",
+          stale: false,
+          createdAt: latestAttempt.finishedAt ?? latestAttempt.startedAt,
+        });
+      }
+
+      const projectedApprovalKeys = new Set<string>();
+      for (const obligation of currentObligations) {
+        if (obligation.satisfaction.kind !== "fact") continue;
+        const approval = parseApprovalRequirementFactKey(obligation.satisfaction.key);
+        if (!approval || projectedApprovalKeys.has(obligation.satisfaction.key)) continue;
+        const sourceKey = "approval." + approval.scope;
+        const sourceValue = facts[sourceKey];
+        if (typeof sourceValue !== "boolean") continue;
+        const contract = getFactContract(obligation.satisfaction.key, currentOutputSnapshot);
+        if (!contract?.producers.some((producer) => producer.kind === "platform")) continue;
+        const sourceRecord = [...projectedFacts].reverse().find((record) => record.key === sourceKey && !record.stale);
+        const factId = "platform-approval:" + workItemId + ":" + approval.scope + ":" + approval.subjectType;
+        facts[obligation.satisfaction.key] = sourceValue;
+        if (!sourceRecord?.sourceExecutionId) continue;
+        const relevantPolicyDigest =
+          contract.validity.policyContext === "required"
+            ? workDagRelevantPolicyDigest(requirementSnapshot.policyContext, null)
+            : "";
+        if (contract.validity.policyContext === "required" && !relevantPolicyDigest) continue;
+        const requirementSemanticsDigest =
+          contract.validity.requirementSemantics === "required"
+            ? outputRequirementSemanticsDigest(
+                currentObligations,
+                "fact",
+                obligation.satisfaction.key,
+                null,
+                relevantPolicyDigest,
+                contract.digest,
+              )
+            : "";
+        if (contract.validity.requirementSemantics === "required" && !requirementSemanticsDigest) continue;
+        projectedFacts.push({
+          factId,
+          key: obligation.satisfaction.key,
+          value: sourceValue,
+          subject: sourceRecord.subject ?? work.currentSubjectRevision,
+          resource: null,
+          sourceExecutionId: factId,
+          contractVersion: currentOutputSnapshot.version,
+          contractDigest: contract.digest,
+          requirementSemanticsDigest,
+          relevantPolicyDigest,
+          sourceKind: "platform_compatibility",
+          stale: false,
+          createdAt: sourceRecord.createdAt,
+        });
+        projectedApprovalKeys.add(obligation.satisfaction.key);
+      }
+    } else if (work.orchestrationEngine !== "dynamic-dag") {
+      const compatibilityFacts = this.completionRuntimeFacts(workItemId, work, currentObligations);
+      for (const [key, value] of Object.entries(compatibilityFacts)) {
+        if (!Object.hasOwn(facts, key)) facts[key] = value;
+      }
+    }
+    projectedFacts.sort(
+      (left, right) =>
+        left.createdAt - right.createdAt ||
+        left.key.localeCompare(right.key) ||
+        left.factId.localeCompare(right.factId),
+    );
+
+    const legacyEvidence = this.listEvidence(workItemId).map((evidence) => ({
+      type: evidence.type,
+      subject: evidence.subjectRevision,
+      passed: evidence.status === "passed" && evidence.source !== "agent_reported",
+      stale: work.orchestrationEngine === "dynamic-dag" || evidence.stale,
+      createdAt: evidence.createdAt,
+    }));
+    const dagEvidence = this.listDagEvidence(workItemId).map((evidence) => ({
+      type: evidence.type,
+      subject: evidence.subjectRevision,
+      resource: evidence.resourceIdentity,
+      passed: evidence.passed,
+      sourceExecutionId: evidence.sourceExecutionId,
+      contractVersion: evidence.contractVersion,
+      contractDigest: evidence.contractDigest,
+      stale:
+        work.orchestrationEngine === "dynamic-dag"
+          ? !this.isCurrentDagOutput(
+              "evidence",
+              evidence.type,
+              evidence,
+              work,
+              requirementSnapshot,
+              currentOutputSnapshot,
+              currentObligations,
+              resourceSubjects,
+              executionsById,
+            )
+          : evidence.subjectRevision !== null &&
+              evidence.subjectRevision !== subjectForResource(factContext, evidence.resourceIdentity)
+            ? true
+            : evidence.requirementSemanticsDigest !==
+              legacyEvidenceRequirementSemanticsDigest(
                 requirementWorkflow.definition,
                 requirementSnapshot.requirements,
                 evidence.type,
                 requirementSnapshot.policyObligations,
                 requirementSnapshot.policyContextDigest,
               ),
-          createdAt: evidence.createdAt,
-        })),
-      ],
-      artifacts: this.listDagArtifacts(workItemId).map((artifact) => ({
-        type: artifact.type,
-        subject: artifact.subjectRevision,
-        resource: artifact.resourceIdentity,
-      })),
+      createdAt: evidence.createdAt,
+    }));
+    const artifacts = this.listDagArtifacts(workItemId).map((artifact) => ({
+      type: artifact.type,
+      subject: artifact.subjectRevision,
+      resource: artifact.resourceIdentity,
+      stale:
+        work.orchestrationEngine === "dynamic-dag"
+          ? !this.isCurrentDagOutput(
+              "artifact",
+              artifact.type,
+              artifact,
+              work,
+              requirementSnapshot,
+              currentOutputSnapshot,
+              currentObligations,
+              resourceSubjects,
+              executionsById,
+            )
+          : false,
+      createdAt: artifact.createdAt,
+      artifactId: artifact.artifactId,
+      sourceExecutionId: artifact.sourceExecutionId,
+      contractVersion: artifact.contractVersion,
+      contractDigest: artifact.contractDigest,
+      requirementSemanticsDigest: artifact.requirementSemanticsDigest,
+      relevantPolicyDigest: artifact.relevantPolicyDigest,
+    }));
+
+    return {
+      subject: work.currentSubjectRevision,
+      primaryResource,
+      resourceSubjects,
+      authorizedResources: [...new Set(authorizedResources)].sort(),
+      ...(currentOutputSnapshot ? { outputContracts: currentOutputSnapshot } : {}),
+      facts,
+      factRecords: projectedFacts,
+      evidence: [...legacyEvidence, ...dagEvidence],
+      artifacts,
       blockers: work.status === "blocked" ? [work.blockedReason ?? "work.blocked"] : [],
       cancelled: work.status === "cancelled",
+      resourceEnvironments,
     };
   }
 
@@ -5000,9 +5795,26 @@ export class WorkOrchestrationStore {
       subjectRevision: work.currentSubjectRevision,
       factsDigest: stableDigest({
         facts: context.facts,
+        factRecords: [...(context.factRecords ?? [])].sort(
+          (left, right) =>
+            (left.createdAt ?? 0) - (right.createdAt ?? 0) ||
+            left.key.localeCompare(right.key) ||
+            (left.factId ?? "").localeCompare(right.factId ?? ""),
+        ),
         blockers: context.blockers,
         cancelled: context.cancelled,
-        artifacts: this.listDagArtifacts(workItemId),
+        artifacts: [...context.artifacts].sort(
+          (left, right) =>
+            (left.createdAt ?? 0) - (right.createdAt ?? 0) ||
+            left.type.localeCompare(right.type) ||
+            (left.artifactId ?? "").localeCompare(right.artifactId ?? ""),
+        ),
+        requirementEffectiveDigest: snapshot.effectiveDigest,
+        policyContextDigest: snapshot.policyContextDigest,
+        outputContractDigest:
+          work.currentDagRevision > 0
+            ? (this.getDagRevision(workItemId, work.currentDagRevision).outputContractSnapshot?.digest ?? "")
+            : "",
       }),
       evidenceDigest: stableDigest({
         legacy: this.listEvidence(workItemId).map((item) => ({
@@ -5025,8 +5837,10 @@ export class WorkOrchestrationStore {
           fence: execution.fence,
           externalRef: execution.externalRef,
           result: execution.result,
+          startEnvironment: execution.startEnvironment,
         })),
       ),
+      environmentDigest: stableDigest(context.resourceEnvironments ?? {}),
     };
     return {
       frozen,
@@ -5109,14 +5923,34 @@ export class WorkOrchestrationStore {
 
       const workflow = this.getWorkflow(current.workflowId, current.workflowVersion);
       const snapshot = this.getRequirementSnapshot(input.workItemId, current.currentRequirementRevision);
-      const policyContext =
-        input.policyContext ?? workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+      const workflowOnlyContext = workflowOnlyDagPolicyContext(
+        workflow.workflowId,
+        workflow.version,
+        workflow.definition,
+      );
+      const policyContext = snapshot.policyContext ?? workflowOnlyContext;
+      const policyContextBound = snapshot.policyContext
+        ? verifyWorkDagPolicyContextSnapshot(snapshot.policyContext) &&
+          snapshot.policyContext.digest === snapshot.policyContextDigest &&
+          workDagPolicyContextRef(snapshot.policyContext) === snapshot.policyContextRef
+        : snapshot.policyContextDigest === workflowOnlyContext.digest &&
+          snapshot.policyContextRef === workDagPolicyContextRef(workflowOnlyContext);
+      const suppliedPolicyContextMatches =
+        !input.policyContext ||
+        (verifyWorkDagPolicyContextSnapshot(input.policyContext) &&
+          input.policyContext.digest === policyContext.digest &&
+          workDagPolicyContextRef(input.policyContext) === workDagPolicyContextRef(policyContext));
 
       const dagContext = this.getDagContext(input.workItemId);
+      const authorizedResources = [
+        ...Object.keys(dagContext.resourceSubjects ?? {}),
+        ...Object.keys(policyContext.resourcePolicies ?? {}),
+        ...(policyContext.repository ? ["repo:" + policyContext.repository.repositoryId] : []),
+      ];
       const obligations = expandResourceEvidenceObligations(
         this.getEffectiveDagObligations(input.workItemId),
         input.graph,
-        Object.keys(dagContext.resourceSubjects ?? {}),
+        authorizedResources,
       );
       const dagExecutions: DagExecution[] = this.listDagExecutions(input.workItemId).map((execution) => ({
         nodeId: execution.nodeId,
@@ -5126,15 +5960,26 @@ export class WorkOrchestrationStore {
         key: execution.idempotencyKey,
       }));
       const outstandingObligations = obligations.filter((obligation) => {
-        const condition = evaluatePredicate(obligation.condition, dagContext, dagExecutions, obligation.resource);
-        if (condition !== true) return false;
-        return evaluatePredicate(obligation.satisfaction, dagContext, dagExecutions, obligation.resource) !== true;
+        const state = obligationState(obligation, dagContext, dagExecutions);
+        return state === "unresolved_condition" || state === "missing_satisfaction";
+      });
+      const outputContractSnapshot = createWorkDagOutputContractSnapshot({
+        graph: input.graph,
+        policyContext,
+        obligations,
+        requirementIds: snapshot.unresolved
+          .filter((requirement) => requirement.strength === "required")
+          .map((requirement) => requirement.id),
+        workflowRequiredEvidence: workflow.definition.validation.requiredEvidence,
       });
       const validationCodes: string[] = [];
       if (current.orchestrationEngine !== "dynamic-dag") validationCodes.push("PLAN_DYNAMIC_DAG_NOT_ENABLED");
-      if (current.activeWorkAttemptId && !snapshot.policyContextDigest) {
-        validationCodes.push("PLAN_POLICY_CONTEXT_DRIFT");
-      } else if (snapshot.policyContextDigest && snapshot.policyContextDigest !== policyContext.digest) {
+      if (
+        !policyContextBound ||
+        !suppliedPolicyContextMatches ||
+        snapshot.policyContextDigest !== policyContext.digest ||
+        (current.activeWorkAttemptId && !policyContext.deployment)
+      ) {
         validationCodes.push("PLAN_POLICY_CONTEXT_DRIFT");
       }
       validationCodes.push(
@@ -5142,6 +5987,9 @@ export class WorkOrchestrationStore {
           outstandingOnly: true,
           policyContext,
           reasonCode,
+          outputContracts: outputContractSnapshot,
+          runtime: dagContext,
+          executions: dagExecutions,
         }).codes,
       );
       const subjectBoundKinds = new Set(["verification", "review", "publication", "approval", "change_request"]);
@@ -5197,7 +6045,16 @@ export class WorkOrchestrationStore {
       if (uniqueCodes.length > 0) return finish("rejected", uniqueCodes, null);
 
       const semanticDigest = graphSemanticDigest(input.graph);
-      const policyRevision = snapshot.policyRef + ":" + snapshot.policyDigest + ":" + snapshot.policyContextDigest;
+      const policyRevision =
+        snapshot.policyRef +
+        ":" +
+        snapshot.policyDigest +
+        ":" +
+        snapshot.policyContextDigest +
+        ":" +
+        outputContractSnapshot.version +
+        ":" +
+        outputContractSnapshot.digest;
       if (previous?.semanticDigest === semanticDigest && previous.policyRevision === policyRevision) {
         return finish("noop", [], null);
       }
@@ -5205,7 +6062,7 @@ export class WorkOrchestrationStore {
       const nextRevision = current.currentDagRevision + 1;
       this.db
         .prepare(
-          "INSERT INTO work_dag_revisions(work_item_id,revision,parent_revision,attempt_id,planner_identity,planner_version,validator_version,policy_revision,requirement_revision,reason_code,planner_input_digest,graph_json,semantic_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO work_dag_revisions(work_item_id,revision,parent_revision,attempt_id,planner_identity,planner_version,validator_version,policy_revision,requirement_revision,reason_code,planner_input_digest,graph_json,semantic_digest,output_contract_snapshot_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           input.workItemId,
@@ -5221,6 +6078,7 @@ export class WorkOrchestrationStore {
           input.plannerInputDigest,
           JSON.stringify(input.graph),
           semanticDigest,
+          JSON.stringify(outputContractSnapshot),
           now,
         );
 
@@ -5696,6 +6554,68 @@ export class WorkOrchestrationStore {
       );
   }
 
+  private outputBindingMetadata(
+    kind: "fact" | "evidence" | "artifact",
+    keyOrType: string,
+    resourceIdentity: string | null,
+    outputSnapshot: WorkDagOutputContractSnapshot,
+    producer: DagNode,
+    requirementSnapshot: RequirementSnapshot,
+    obligations: readonly DagObligation[],
+  ): {
+    contractVersion: string;
+    contractDigest: string;
+    requirementSemanticsDigest: string;
+    relevantPolicyDigest: string;
+  } {
+    const contract =
+      kind === "fact"
+        ? getFactContract(keyOrType, outputSnapshot)
+        : kind === "evidence"
+          ? getEvidenceContract(keyOrType, outputSnapshot)
+          : getArtifactContract(keyOrType, outputSnapshot);
+    if (!contract) throw new Error("DAG_OUTPUT_CONTRACT_UNKNOWN");
+    const canonicalResource =
+      contract.scope === "resource"
+        ? canonicalResourceIdentity(resourceIdentity, outputSnapshot.primaryResource)
+        : null;
+    if (
+      contract.scope === "resource" &&
+      !canonicalResource &&
+      !(resourceIdentity === "workspace" && !outputSnapshot.primaryResource)
+    ) {
+      throw new Error("DAG_OUTPUT_RESOURCE_BINDING_REQUIRED");
+    }
+    const relevantPolicyDigest =
+      contract.validity.policyContext === "required"
+        ? workDagRelevantPolicyDigest(
+            requirementSnapshot.policyContext,
+            canonicalResource,
+            producer.kind === "external_action" ? producer.capability : undefined,
+          )
+        : "";
+    if (contract.validity.policyContext === "required" && !relevantPolicyDigest) {
+      throw new Error("DAG_OUTPUT_POLICY_CONTEXT_UNBOUND");
+    }
+    const requirementSemanticsDigest =
+      contract.validity.requirementSemantics === "required"
+        ? outputRequirementSemanticsDigest(
+            obligations,
+            kind,
+            keyOrType,
+            canonicalResource,
+            relevantPolicyDigest,
+            contract.digest,
+          )
+        : "";
+    return {
+      contractVersion: outputSnapshot.version,
+      contractDigest: contract.digest,
+      requirementSemanticsDigest,
+      relevantPolicyDigest,
+    };
+  }
+
   reconcileDagNodeResult(
     nodeExecutionId: string,
     ownerId: string,
@@ -5737,6 +6657,38 @@ export class WorkOrchestrationStore {
       }
       if (id) evidenceIds.add(id);
     }
+    const normalizedExecutionEnvironment = result.executionEnvironment
+      ? normalizeExecutionEnvironmentBinding(result.executionEnvironment)
+      : null;
+    const executionEnvironment = normalizedExecutionEnvironment
+      ? {
+          ...normalizedExecutionEnvironment,
+          workerId: requiredText(result.executionEnvironment?.workerId, 200),
+        }
+      : null;
+    if (result.executionEnvironment && !executionEnvironment?.workerId) {
+      throw new Error("DAG_RESULT_ENVIRONMENT_WORKER_REQUIRED");
+    }
+    for (const item of evidence) {
+      if (item.environmentRevision === undefined) continue;
+      const evidenceEnvironment = normalizeExecutionEnvironmentBinding({
+        revision: item.environmentRevision,
+        imageRef: item.environmentImageRef,
+        imageDigest: item.environmentImageDigest,
+        identity: item.environmentIdentity,
+      });
+      if (
+        !executionEnvironment ||
+        !evidenceEnvironment ||
+        evidenceEnvironment.revision < executionEnvironment.revision ||
+        (evidenceEnvironment.revision === executionEnvironment.revision &&
+          (evidenceEnvironment.imageRef !== executionEnvironment.imageRef ||
+            evidenceEnvironment.imageDigest !== executionEnvironment.imageDigest ||
+            evidenceEnvironment.identity !== executionEnvironment.identity))
+      ) {
+        throw new Error("DAG_RESULT_EVIDENCE_ENVIRONMENT_MISMATCH");
+      }
+    }
     const digest = resultDigest(result);
     this.db.exec("BEGIN IMMEDIATE");
     let committed = false;
@@ -5770,6 +6722,148 @@ export class WorkOrchestrationStore {
       const claimDagRevision = this.getDagRevision(execution.workItemId, execution.createdDagRevision);
       const claimNode = claimDagRevision.graph.nodes.find((node) => node.id === execution.nodeId);
       if (!claimNode) throw new Error("DAG_NODE_NOT_FOUND");
+      const executionRequirementRevision =
+        execution.boundRequirementRevision ?? claimDagRevision.requirementSnapshotRevision;
+      const outputSnapshot =
+        claimDagRevision.outputContractSnapshot ??
+        createWorkDagOutputContractSnapshot({
+          graph: claimDagRevision.graph,
+          obligations: this.getDagObligationsForRequirementRevision(execution.workItemId, executionRequirementRevision),
+          requirementIds: this.getRequirementSnapshot(execution.workItemId, executionRequirementRevision)
+            .unresolved.filter((requirement) => requirement.strength === "required")
+            .map((requirement) => requirement.id),
+        });
+      const outputContractErrors = validateNodeOutputs(claimNode, result, outputSnapshot);
+      if (outputContractErrors.length) throw new Error(outputContractErrors[0]);
+      if (executionEnvironment) {
+        const identityMatch =
+          /^workspace:([A-Za-z0-9][A-Za-z0-9._-]{0,199})\|rev:(0|[1-9][0-9]*)\|image:(sha256:[a-f0-9]{64})$/i.exec(
+            executionEnvironment.identity,
+          );
+        const workspace = identityMatch ? this.getWorkspaceByKey(identityMatch[1]!) : null;
+        const work = this.getWorkInternal(execution.workItemId);
+        const primaryResource = work.repositoryId ? "repo:" + work.repositoryId : null;
+        if (
+          !workspace ||
+          workspace.workItemId !== execution.workItemId ||
+          workspace.ownerWorkerId !== executionEnvironment.workerId ||
+          canonicalResourceIdentity(workspace.resourceKey, primaryResource) !==
+            canonicalResourceIdentity(claimNode.resource, primaryResource) ||
+          executionEnvironment.revision > workspace.environmentRevision
+        ) {
+          throw new Error("DAG_RESULT_ENVIRONMENT_WORKSPACE_MISMATCH");
+        }
+        if (
+          executionEnvironment.revision === 0 &&
+          workspace.environmentBaseImageDigest &&
+          (executionEnvironment.imageRef !== workspace.environmentBaseImageRef ||
+            executionEnvironment.imageDigest !== workspace.environmentBaseImageDigest)
+        ) {
+          throw new Error("DAG_RESULT_ENVIRONMENT_BASE_MISMATCH");
+        }
+        if (
+          executionEnvironment.revision === workspace.environmentRevision &&
+          executionEnvironment.revision > 0 &&
+          (executionEnvironment.imageRef !== workspace.environmentImage ||
+            executionEnvironment.imageDigest !== workspace.environmentImageDigest ||
+            executionEnvironment.identity !== workspace.environmentIdentity)
+        ) {
+          throw new Error("DAG_RESULT_ENVIRONMENT_REVISION_MISMATCH");
+        }
+        const persistedStartEnvironment = this.db
+          .prepare(
+            "SELECT image_ref,image_digest,identity FROM work_workspace_environment_revisions WHERE workspace_id=? AND revision=?",
+          )
+          .get(workspace.workspaceId, executionEnvironment.revision) as Row | undefined;
+        if (
+          !persistedStartEnvironment ||
+          String(persistedStartEnvironment.image_ref) !== executionEnvironment.imageRef ||
+          String(persistedStartEnvironment.image_digest) !== executionEnvironment.imageDigest ||
+          String(persistedStartEnvironment.identity) !== executionEnvironment.identity
+        ) {
+          throw new Error("DAG_RESULT_ENVIRONMENT_UNPERSISTED");
+        }
+        for (const item of evidence) {
+          if (item.environmentRevision === undefined) continue;
+          const binding = normalizeExecutionEnvironmentBinding({
+            revision: item.environmentRevision,
+            imageRef: item.environmentImageRef,
+            imageDigest: item.environmentImageDigest,
+            identity: item.environmentIdentity,
+          });
+          const bindingWorkspaceKey = binding
+            ? /^workspace:([A-Za-z0-9][A-Za-z0-9._-]{0,199})\|rev:(0|[1-9][0-9]*)\|image:(sha256:[a-f0-9]{64})$/i.exec(
+                binding.identity,
+              )?.[1]
+            : undefined;
+          const evidenceWorkspace = bindingWorkspaceKey ? this.getWorkspaceByKey(bindingWorkspaceKey) : null;
+          if (
+            !binding ||
+            !evidenceWorkspace ||
+            evidenceWorkspace.workspaceId !== workspace.workspaceId ||
+            evidenceWorkspace.workItemId !== execution.workItemId ||
+            binding.revision > workspace.environmentRevision ||
+            canonicalResourceIdentity(evidenceWorkspace.resourceKey, primaryResource) !==
+              canonicalResourceIdentity(claimNode.resource, primaryResource)
+          ) {
+            throw new Error("DAG_RESULT_EVIDENCE_ENVIRONMENT_UNPERSISTED");
+          }
+          const persistedEvidenceEnvironment = this.db
+            .prepare(
+              "SELECT image_ref,image_digest,identity FROM work_workspace_environment_revisions WHERE workspace_id=? AND revision=?",
+            )
+            .get(workspace.workspaceId, binding.revision) as Row | undefined;
+          if (
+            !persistedEvidenceEnvironment ||
+            String(persistedEvidenceEnvironment.image_ref) !== binding.imageRef ||
+            String(persistedEvidenceEnvironment.image_digest) !== binding.imageDigest ||
+            String(persistedEvidenceEnvironment.identity) !== binding.identity
+          ) {
+            throw new Error("DAG_RESULT_EVIDENCE_ENVIRONMENT_UNPERSISTED");
+          }
+        }
+      }
+      const requirementSnapshot = this.getRequirementSnapshot(execution.workItemId, executionRequirementRevision);
+      const executionObligations = this.getDagObligationsForRequirementRevision(
+        execution.workItemId,
+        executionRequirementRevision,
+      );
+      const factBindings = facts.map((fact) => ({
+        fact,
+        metadata: this.outputBindingMetadata(
+          "fact",
+          fact.key,
+          execution.resourceIdentity,
+          outputSnapshot,
+          claimNode,
+          requirementSnapshot,
+          executionObligations,
+        ),
+      }));
+      const artifactBindings = artifacts.map((artifact) => ({
+        artifact,
+        metadata: this.outputBindingMetadata(
+          "artifact",
+          artifact.type,
+          artifact.resourceIdentity ?? execution.resourceIdentity,
+          outputSnapshot,
+          claimNode,
+          requirementSnapshot,
+          executionObligations,
+        ),
+      }));
+      const evidenceBindings = evidence.map((item) => ({
+        item,
+        metadata: this.outputBindingMetadata(
+          "evidence",
+          item.type,
+          item.resourceIdentity ?? execution.resourceIdentity,
+          outputSnapshot,
+          claimNode,
+          requirementSnapshot,
+          executionObligations,
+        ),
+      }));
       const assertOutputBinding = (resourceIdentity: string | null | undefined, subjectRevision: string | null) => {
         const outputResource = resourceIdentity ?? execution.resourceIdentity;
         if (outputResource !== execution.resourceIdentity) throw new Error("DAG_RESULT_RESOURCE_MISMATCH");
@@ -5782,9 +6876,23 @@ export class WorkOrchestrationStore {
       for (const item of evidence) assertOutputBinding(item.resourceIdentity, item.subjectRevision);
       const changed = this.db
         .prepare(
-          "UPDATE work_dag_executions SET state=?,finished_at=?,result_json=?,result_digest=?,updated_at=? WHERE node_execution_id=? AND state IN ('claimed','running') AND claim_owner=? AND fence=?",
+          "UPDATE work_dag_executions SET state=?,finished_at=?,result_json=?,result_digest=?,start_environment_revision=?,start_environment_image_ref=?,start_environment_image_digest=?,start_environment_identity=?,start_environment_worker_id=?,updated_at=? WHERE node_execution_id=? AND state IN ('claimed','running') AND claim_owner=? AND fence=?",
         )
-        .run(result.status, now, JSON.stringify(result), digest, now, nodeExecutionId, owner, fence);
+        .run(
+          result.status,
+          now,
+          JSON.stringify(result),
+          digest,
+          executionEnvironment?.revision ?? null,
+          executionEnvironment?.imageRef ?? null,
+          executionEnvironment?.imageDigest ?? null,
+          executionEnvironment?.identity ?? null,
+          executionEnvironment?.workerId ?? null,
+          now,
+          nodeExecutionId,
+          owner,
+          fence,
+        );
       if (changed.changes !== 1) {
         const latest = this.fromDagExecutionRow(
           this.db.prepare("SELECT * FROM work_dag_executions WHERE node_execution_id=?").get(nodeExecutionId) as Row,
@@ -5798,6 +6906,7 @@ export class WorkOrchestrationStore {
       const work = this.getWorkInternal(execution.workItemId);
       const bindsFactsToCurrentSubject =
         claimNode.mutates ||
+        (claimNode.kind === "review" && execution.subjectRevision === null) ||
         (claimNode.kind === "verification" &&
           result.status === "failed" &&
           result.summary === "STALE_VERIFICATION_SUBJECT");
@@ -5816,10 +6925,10 @@ export class WorkOrchestrationStore {
             execution.resourceIdentity,
           )
         : execution.subjectRevision;
-      for (const fact of facts) {
+      for (const { fact, metadata } of factBindings) {
         this.db
           .prepare(
-            "INSERT INTO work_dag_facts(fact_id,work_item_id,fact_key,value_json,subject_revision,resource_identity,source_execution_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO work_dag_facts(fact_id,work_item_id,fact_key,value_json,subject_revision,resource_identity,source_execution_id,contract_version,contract_digest,requirement_semantics_digest,relevant_policy_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
           )
           .run(
             randomUUID(),
@@ -5829,13 +6938,17 @@ export class WorkOrchestrationStore {
             resultFactSubject,
             execution.resourceIdentity,
             nodeExecutionId,
+            metadata.contractVersion,
+            metadata.contractDigest,
+            metadata.requirementSemanticsDigest,
+            metadata.relevantPolicyDigest,
             now,
           );
       }
-      for (const artifact of artifacts) {
+      for (const { artifact, metadata } of artifactBindings) {
         this.db
           .prepare(
-            "INSERT INTO work_dag_artifacts(artifact_id,work_item_id,artifact_type,artifact_ref,subject_revision,resource_identity,source_execution_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            "INSERT INTO work_dag_artifacts(artifact_id,work_item_id,artifact_type,artifact_ref,subject_revision,resource_identity,source_execution_id,contract_version,contract_digest,requirement_semantics_digest,relevant_policy_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
           )
           .run(
             artifact.artifactId,
@@ -5845,18 +6958,17 @@ export class WorkOrchestrationStore {
             artifact.subjectRevision,
             artifact.resourceIdentity ?? execution.resourceIdentity,
             nodeExecutionId,
+            metadata.contractVersion,
+            metadata.contractDigest,
+            metadata.requirementSemanticsDigest,
+            metadata.relevantPolicyDigest,
             now,
           );
       }
-      const executionDagRevision = this.getDagRevision(execution.workItemId, execution.createdDagRevision);
-      const executionRequirementRevision =
-        execution.boundRequirementRevision ?? executionDagRevision.requirementSnapshotRevision;
-      const requirementSnapshot = this.getRequirementSnapshot(execution.workItemId, executionRequirementRevision);
-      const requirementWorkflow = this.getWorkflow(work.workflowId, work.workflowVersion);
-      for (const item of evidence) {
+      for (const { item, metadata } of evidenceBindings) {
         this.db
           .prepare(
-            "INSERT INTO work_dag_evidence(evidence_id,work_item_id,evidence_type,passed,subject_revision,resource_identity,verifier_identity,artifact_ref,source_execution_id,requirement_semantics_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO work_dag_evidence(evidence_id,work_item_id,evidence_type,passed,subject_revision,resource_identity,verifier_identity,artifact_ref,source_execution_id,requirement_semantics_digest,contract_version,contract_digest,relevant_policy_digest,environment_revision,environment_image_ref,environment_image_digest,environment_identity,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           )
           .run(
             item.evidenceId?.trim() || randomUUID(),
@@ -5868,13 +6980,14 @@ export class WorkOrchestrationStore {
             item.verifierIdentity.trim(),
             item.artifactRef?.trim() || null,
             nodeExecutionId,
-            evidenceRequirementSemanticsDigest(
-              requirementWorkflow.definition,
-              requirementSnapshot.requirements,
-              item.type,
-              requirementSnapshot.policyObligations,
-              requirementSnapshot.policyContextDigest,
-            ),
+            metadata.requirementSemanticsDigest,
+            metadata.contractVersion,
+            metadata.contractDigest,
+            metadata.relevantPolicyDigest,
+            item.environmentRevision ?? null,
+            item.environmentImageRef ?? null,
+            item.environmentImageDigest ?? null,
+            item.environmentIdentity ?? null,
             now,
           );
       }
@@ -6009,24 +7122,26 @@ export class WorkOrchestrationStore {
       if (work.currentRequirementRevision === 0) throw new Error("REQUIREMENT_SNAPSHOT_NOT_FOUND");
       const snapshot = this.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
       const factId = randomUUID();
+      const currentDagRevision =
+        work.currentDagRevision > 0 ? this.getDagRevision(workItemId, work.currentDagRevision) : null;
+      const outputSnapshot = currentDagRevision?.outputContractSnapshot ?? null;
+      const contract = outputSnapshot ? getFactContract("planner.failure", outputSnapshot) : null;
       this.db
         .prepare(
-          "INSERT INTO work_dag_facts(fact_id,work_item_id,fact_key,value_json,subject_revision,resource_identity,source_execution_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+          "INSERT INTO work_dag_facts(fact_id,work_item_id,fact_key,value_json,subject_revision,resource_identity,source_execution_id,contract_version,contract_digest,requirement_semantics_digest,relevant_policy_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           factId,
           workItemId,
           "planner.failure",
-          JSON.stringify({
-            plannerIdentity: identity,
-            plannerVersion: version,
-            reasonCode: reason,
-            errorCode: error,
-            inputDigest,
-          }),
+          JSON.stringify(error),
           null,
           null,
           "planner:" + factId,
+          contract ? outputSnapshot!.version : "",
+          contract?.digest ?? "",
+          "",
+          "",
           now,
         );
       const changed = this.db
@@ -6192,8 +7307,11 @@ export class WorkOrchestrationStore {
     readyNodeIds: string[];
     runningNodeIds: string[];
     waitingNodeIds: string[];
+    environmentDigest: string;
   } {
     const work = this.getWorkInternal(workItemId);
+    const context = this.getDagContext(workItemId);
+    const environmentDigest = stableDigest(context.resourceEnvironments ?? {});
     let obligations = this.getEffectiveDagObligations(workItemId);
     if (work.currentDagRevision < 1) {
       const missing = [
@@ -6207,17 +7325,20 @@ export class WorkOrchestrationStore {
         readyNodeIds: [],
         runningNodeIds: [],
         waitingNodeIds: [],
+        environmentDigest,
       };
     }
 
     const revision = this.getDagRevision(workItemId, work.currentDagRevision);
     const nodeIds = new Set(revision.graph.nodes.map((node) => node.id));
-    const context = this.getDagContext(workItemId);
-    obligations = expandResourceEvidenceObligations(
-      obligations,
-      revision.graph,
-      Object.keys(context.resourceSubjects ?? {}),
-    );
+    const requirementSnapshot = this.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
+    const pinnedPolicyContext = requirementSnapshot.policyContext;
+    const authorizedResources = [
+      ...Object.keys(context.resourceSubjects ?? {}),
+      ...Object.keys(pinnedPolicyContext?.resourcePolicies ?? {}),
+      ...(pinnedPolicyContext?.repository ? ["repo:" + pinnedPolicyContext.repository.repositoryId] : []),
+    ];
+    obligations = expandResourceEvidenceObligations(obligations, revision.graph, authorizedResources);
     const latestByNode = new Map<string, WorkDagNodeExecutionRecord>();
     for (const execution of this.listDagExecutions(workItemId)) {
       if (!nodeIds.has(execution.nodeId)) continue;
@@ -6264,6 +7385,7 @@ export class WorkOrchestrationStore {
       readyNodeIds: ready,
       runningNodeIds: running,
       waitingNodeIds: waiting,
+      environmentDigest,
     };
   }
 
@@ -6276,6 +7398,7 @@ export class WorkOrchestrationStore {
     expectedRequirementRevision: number,
     expectedSubjectRevision: string | null,
     now = Date.now(),
+    expectedEnvironmentDigest?: string,
   ): WorkItemRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -6288,6 +7411,10 @@ export class WorkOrchestrationStore {
       ) {
         throw new Error("STALE_DAG_COMPLETION");
       }
+      if (expectedEnvironmentDigest !== undefined) {
+        const currentEnvironmentDigest = stableDigest(this.getDagContext(workItemId).resourceEnvironments ?? {});
+        if (currentEnvironmentDigest !== expectedEnvironmentDigest) throw new Error("STALE_DAG_COMPLETION");
+      }
       if (work.status === "cancelled") throw new Error("DAG_COMPLETION_NOT_READY");
       if (TERMINAL_WORK_STATUSES.has(work.status)) {
         if (work.status === "completed") {
@@ -6297,7 +7424,12 @@ export class WorkOrchestrationStore {
         throw new Error("DAG_COMPLETION_NOT_READY");
       }
       const evaluation = this.evaluateDagCompletion(workItemId);
-      if (!evaluation.ready) throw new Error("DAG_COMPLETION_NOT_READY");
+      if (
+        !evaluation.ready ||
+        (expectedEnvironmentDigest !== undefined && evaluation.environmentDigest !== expectedEnvironmentDigest)
+      ) {
+        throw new Error(expectedEnvironmentDigest !== undefined ? "STALE_DAG_COMPLETION" : "DAG_COMPLETION_NOT_READY");
+      }
       const changed = this.db
         .prepare(
           "UPDATE work_items SET status='completed',completed_at=?,next_action_type=NULL,next_action_at=NULL,next_action_context=NULL,state_revision=state_revision+1,updated_at=? WHERE work_item_id=? AND principal_id=? AND scope=? AND state_revision=? AND current_dag_revision=? AND current_requirement_revision=? AND ((current_subject_revision IS NULL AND ? IS NULL) OR current_subject_revision=?)",
@@ -6633,6 +7765,9 @@ export class WorkOrchestrationStore {
       plannerInputDigest: String(row.planner_input_digest),
       graph: JSON.parse(String(row.graph_json)) as DagGraph,
       semanticDigest: String(row.semantic_digest),
+      outputContractSnapshot: row.output_contract_snapshot_json
+        ? (JSON.parse(String(row.output_contract_snapshot_json)) as WorkDagRevisionRecord["outputContractSnapshot"])
+        : null,
       createdAt: Number(row.created_at),
     };
   }
@@ -6677,6 +7812,20 @@ export class WorkOrchestrationStore {
       startedAt: row.started_at == null ? null : Number(row.started_at),
       finishedAt: row.finished_at == null ? null : Number(row.finished_at),
       result: row.result_json == null ? null : (JSON.parse(String(row.result_json)) as DagNodeResult),
+      startEnvironment:
+        row.start_environment_revision == null ||
+        row.start_environment_image_ref == null ||
+        row.start_environment_image_digest == null ||
+        row.start_environment_identity == null ||
+        row.start_environment_worker_id == null
+          ? null
+          : {
+              revision: Number(row.start_environment_revision),
+              imageRef: String(row.start_environment_image_ref),
+              imageDigest: String(row.start_environment_image_digest),
+              identity: String(row.start_environment_identity),
+              workerId: String(row.start_environment_worker_id),
+            },
       externalRef: row.external_ref == null ? null : String(row.external_ref),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
@@ -6714,6 +7863,10 @@ export class WorkOrchestrationStore {
         }
       })(),
       environmentUpdatedAt: row.environment_updated_at == null ? null : Number(row.environment_updated_at),
+      environmentFailureRevision:
+        row.environment_failure_revision == null ? null : Number(row.environment_failure_revision),
+      environmentFailureCode: row.environment_failure_code == null ? null : String(row.environment_failure_code),
+      environmentFailureAt: row.environment_failure_at == null ? null : Number(row.environment_failure_at),
       state: String(row.state) as WorkspaceRecord["state"],
       cleanupPolicy: String(row.cleanup_policy) as WorkspaceRecord["cleanupPolicy"],
       createdAt: Number(row.created_at),
@@ -6791,6 +7944,22 @@ export class WorkOrchestrationStore {
     };
   }
   private fromRequirementSnapshotRow(row: Row): RequirementSnapshot {
+    let policyContext: WorkDagPolicyContext | null = null;
+    const rawPolicyContext = String(row.policy_context_json ?? "");
+    if (rawPolicyContext) {
+      try {
+        const candidate = JSON.parse(rawPolicyContext) as WorkDagPolicyContext;
+        if (
+          verifyWorkDagPolicyContextSnapshot(candidate) &&
+          candidate.digest === String(row.policy_context_digest ?? "") &&
+          workDagPolicyContextRef(candidate) === String(row.policy_context_ref ?? "")
+        ) {
+          policyContext = candidate;
+        }
+      } catch {
+        policyContext = null;
+      }
+    }
     return {
       workItemId: String(row.work_item_id),
       revision: Number(row.revision),
@@ -6807,6 +7976,7 @@ export class WorkOrchestrationStore {
       ),
       policyContextRef: String(row.policy_context_ref ?? ""),
       policyContextDigest: String(row.policy_context_digest ?? ""),
+      policyContext,
       policyRef: String(row.policy_ref),
       policyDigest: String(row.policy_digest),
       effectiveDigest: String(row.effective_digest),

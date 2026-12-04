@@ -53,6 +53,13 @@ function runGit(args: string[], cwd: string | undefined, env: NodeJS.ProcessEnv)
   });
 }
 
+function isGitAuthenticationFailure(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /authentication failed|could not read username|http basic: access denied|invalid username or password|permission denied \(publickey\)|401 unauthorized|403 forbidden/i.test(
+    message,
+  );
+}
+
 function sshCommand(keyPath: string): string {
   const escaped = keyPath.replace(/'/g, "'\\''");
   return `ssh -i '${escaped}' -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=accept-new`;
@@ -265,10 +272,10 @@ export async function prepareRepositoryWorkspace(
     }
   }
   let credentialTempDir: string | undefined;
+  const configuredCredential = input.credentialRef ? input.credentials?.[input.credentialRef] : undefined;
   try {
-    if (input.credentialRef) {
-      const credential = input.credentials?.[input.credentialRef];
-      if (!credential) throw new Error("SOURCE_REPOSITORY_CREDENTIAL_NOT_CONFIGURED");
+    if (input.credentialRef && configuredCredential) {
+      const credential = configuredCredential;
       if (credential.type === "ssh-key") {
         if (!path.isAbsolute(credential.path) || credential.path === "/" || !existsSync(credential.path)) {
           throw new Error("SOURCE_REPOSITORY_CREDENTIAL_NOT_CONFIGURED");
@@ -294,7 +301,17 @@ export async function prepareRepositoryWorkspace(
         env.EXPERT_GIT_HTTP_USERNAME = credential.username || "x-access-token";
       }
     }
-    const run = input.runGit ?? runGit;
+    const executeGit = input.runGit ?? runGit;
+    const run = async (args: string[], cwd: string | undefined, gitEnv: NodeJS.ProcessEnv): Promise<void> => {
+      try {
+        await executeGit(args, cwd, gitEnv);
+      } catch (error) {
+        if (!configuredCredential && isGitAuthenticationFailure(error)) {
+          throw new Error("SOURCE_REPOSITORY_CREDENTIAL_NOT_CONFIGURED");
+        }
+        throw error;
+      }
+    };
     mkdirSync(input.root, { recursive: true });
     const workspaceRoot = input.workspaceKey ? path.join(input.root, input.workspaceKey) : input.root;
     if (input.workspaceKey && path.dirname(workspaceRoot) !== path.resolve(input.root)) {

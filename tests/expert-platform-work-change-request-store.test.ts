@@ -151,6 +151,127 @@ test("change request rejects provider result for a different pushed commit", () 
   }
 });
 
+test("change request rejects a provider or repository target mismatch", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-change-request-provider-target-mismatch-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const providerMismatch = store.createOrReuse(
+      { ...fixture(), publicationId: "pub-provider", idempotencyKey: "publication:pub-provider" },
+      1000,
+    );
+    const providerClaim = store.claim("worker-1", 1100, 30_000)!;
+    assert.equal(providerClaim.changeRequestId, providerMismatch.changeRequestId);
+    assert.throws(
+      () =>
+        store.complete(
+          providerClaim,
+          {
+            success: true,
+            provider: "gitlab",
+            externalId: "17",
+            url: "https://gitlab.com/example/project/-/merge_requests/17",
+            headCommit: "c".repeat(40),
+            baseBranch: "main",
+          },
+          1200,
+        ),
+      /CHANGE_REQUEST_PROVIDER_MISMATCH/,
+    );
+
+    const targetMismatch = store.createOrReuse(
+      { ...fixture(), publicationId: "pub-target", idempotencyKey: "publication:pub-target" },
+      1300,
+    );
+    const targetClaim = store.claim("worker-1", 1400, 30_000)!;
+    assert.equal(targetClaim.changeRequestId, targetMismatch.changeRequestId);
+    assert.throws(
+      () =>
+        store.complete(
+          targetClaim,
+          {
+            success: true,
+            provider: "github",
+            externalId: "17",
+            url: "https://github.com/other/project/pull/17",
+            headCommit: "c".repeat(40),
+            baseBranch: "main",
+          },
+          1500,
+        ),
+      /CHANGE_REQUEST_TARGET_MISMATCH/,
+    );
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("expired creating lease blocks retry until an external outcome is reconciled", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-change-request-outcome-unknown-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const record = store.createOrReuse(fixture(), 1000);
+    const first = store.claim("worker-1", 1100, 100)!;
+    assert.equal(first.fencing, 1);
+    assert.equal(store.claim("worker-1", 1201, 100), null);
+    const blocked = store.get(record.changeRequestId);
+    assert.equal(blocked.state, "blocked");
+    assert.equal(blocked.lastErrorCode, "CHANGE_REQUEST_OUTCOME_UNKNOWN");
+    assert.throws(
+      () =>
+        store.complete(
+          first,
+          {
+            success: true,
+            provider: "github",
+            externalId: "17",
+            url: "https://github.com/example/project/pull/17",
+            headCommit: "c".repeat(40),
+            baseBranch: "main",
+          },
+          1202,
+        ),
+      /STALE_CHANGE_REQUEST_OPERATION/,
+    );
+    const reconciled = (store as any).reconcileUnknown(
+      record.changeRequestId,
+      {
+        outcome: "created",
+        provider: "github",
+        externalId: "17",
+        url: "https://github.com/example/project/pull/17",
+        headCommit: "c".repeat(40),
+        baseBranch: "main",
+      },
+      1300,
+    );
+    assert.equal(reconciled.state, "created");
+    assert.equal(reconciled.provider, "github");
+    assert.equal(reconciled.externalId, "17");
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("confirmed absence after unknown outcome safely re-enables change request creation", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-change-request-outcome-absent-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const record = store.createOrReuse(fixture(), 1000);
+    store.claim("worker-1", 1100, 100);
+    assert.equal(store.claim("worker-1", 1201, 100), null);
+    const reconciled = (store as any).reconcileUnknown(record.changeRequestId, { outcome: "not_created" }, 1300);
+    assert.equal(reconciled.state, "pending");
+    const retry = store.claim("worker-1", 1300, 100);
+    assert.equal(retry?.changeRequestId, record.changeRequestId);
+    assert.equal(retry?.fencing, 3);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("transient change request failures use durable bounded backoff", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "work-change-request-retry-"));
   try {

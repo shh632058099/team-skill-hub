@@ -114,6 +114,7 @@ function context(overrides: Partial<WorkDagPlannerContext> = {}): WorkDagPlanner
       factsDigest: "f",
       evidenceDigest: "e",
       executionDigest: "x",
+      environmentDigest: "env",
     },
     frozenDigest: "d",
     digest: "d",
@@ -150,6 +151,135 @@ function context(overrides: Partial<WorkDagPlannerContext> = {}): WorkDagPlanner
     ...overrides,
   };
 }
+
+test("stats-only repository analysis plans one read-only Agent and never invents build, test, review or delivery nodes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-dag-stats-only-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+  try {
+    const work = store.createOrReuseWork({
+      principalId: "a",
+      scope: "s",
+      idempotencyKey: "stats-only-" + dir,
+      sourceType: "mcp",
+      title: "Count repository files and lines",
+      description: "Count the source files and total lines in the OTA repository. This is a read-only statistics task.",
+      workflowId: "investigation",
+      repositoryId: "repo-ota",
+    });
+    store.ensureRequirementSnapshot(work.workItemId, 1);
+    const workflow = store.getWorkflow("investigation");
+    const requirementSnapshot = store.getRequirementSnapshot(work.workItemId);
+    assert.equal(workflow.definition.change?.mode, "readonly");
+    const baseContext = context();
+    const input = context({
+      work: {
+        ...baseContext.work,
+        workItemId: work.workItemId,
+        workflowId: workflow.workflowId,
+        workflowVersion: workflow.version,
+        repositoryId: "repo-ota",
+      },
+      workflow,
+      requirementSnapshot,
+      obligations: [],
+      executions: [],
+      currentGraph: null,
+      runtime: { ...baseContext.runtime, facts: {}, evidence: [], artifacts: [], blockers: [], cancelled: false },
+      facts: [],
+      evidence: [],
+      artifacts: [],
+    });
+    const graph = await new WorkDagSeedPlanner().propose(input, "initial");
+    assert.deepEqual(
+      graph.nodes.map((node) => [node.kind, node.capability, node.mutates]),
+      [["agent", "analysis", false]],
+    );
+    assert.deepEqual(graph.edges, []);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("127f7e47: unconditional ctest remains planned when the conditional code-change fast path sees no workspace mutation", async () => {
+  const base = context();
+  const workflow = structuredClone(base.workflow);
+  workflow.definition.change = { mode: "conditional_code_change" };
+  workflow.definition.review = { required: true };
+  workflow.definition.validation = { requiredEvidence: ["build", "unit_test"], required: [] };
+  workflow.definition.publication = { required: true, mode: "work_branch", approvalRequired: false };
+  const ctestRequirement = {
+    id: "user:ctest",
+    source: "user" as const,
+    strength: "required" as const,
+    condition: { kind: "always" as const },
+    satisfaction: { kind: "evidence" as const, type: "ctest" },
+  };
+  const conditionalPublication = {
+    id: "policy:publication",
+    source: "policy" as const,
+    strength: "required" as const,
+    condition: { kind: "fact" as const, key: "workspace.changed", equals: true },
+    satisfaction: { kind: "fact" as const, key: "publication.succeeded", equals: true },
+  };
+  const input = context({
+    work: { ...base.work, currentSubjectRevision: "base-commit" },
+    workflow,
+    requirementSnapshot: {
+      ...base.requirementSnapshot,
+      originalRequest: "Review first, run ctest unconditionally, and publish only if code changes",
+      requirements: [ctestRequirement],
+      unresolved: [],
+    },
+    obligations: [ctestRequirement, conditionalPublication],
+    runtime: {
+      ...base.runtime,
+      subject: "base-commit",
+      facts: { "workspace.changed": false, "review.accepted": true },
+      evidence: [],
+      artifacts: [],
+      blockers: [],
+      cancelled: false,
+    },
+  });
+
+  const graph = await new WorkDagSeedPlanner().propose(input, "initial");
+  assert.ok(
+    graph.nodes.some((node) => node.kind === "verification" && node.capability === "ctest"),
+    JSON.stringify(graph),
+  );
+  assert.equal(
+    graph.nodes.some((node) => node.kind === "review"),
+    false,
+  );
+  assert.equal(
+    graph.nodes.some((node) => node.kind === "publication" || node.kind === "change_request"),
+    false,
+  );
+});
+
+test("planner resolves an unknown condition even when its satisfaction is already true", async () => {
+  const obligations = [
+    {
+      id: "conditional-review",
+      condition: { kind: "fact" as const, key: "workspace.changed", equals: true },
+      satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
+    },
+  ];
+  const input = context({
+    obligations,
+    runtime: {
+      ...context().runtime,
+      facts: { "review.accepted": true },
+    },
+  });
+
+  const graph = await new WorkDagSeedPlanner().propose(input, "user_update");
+  assert.ok(
+    graph.nodes.some((item) => item.kind === "agent"),
+    "the planner must keep a path to resolve the unknown condition",
+  );
+});
 
 test("all built-in semantic Workflow policies use the same generic seed planner and validator", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-semantic-workflows-"));
@@ -214,6 +344,58 @@ test("code-change seed agent is explicitly scoped as code_change before downstre
   assert.equal(graph.nodes[0]?.mutates, true);
 });
 
+test("conditional delivery does not turn an unconditional code change into review-first mutation", async () => {
+  const planner = new WorkDagSeedPlanner();
+  const base = context();
+  const obligations: any = [
+    {
+      id: "expert",
+      condition: { kind: "always" },
+      satisfaction: { kind: "evidence", type: "expert_result" },
+    },
+    {
+      id: "build",
+      condition: { kind: "always" },
+      satisfaction: { kind: "evidence", type: "build" },
+    },
+    {
+      id: "unit",
+      condition: { kind: "always" },
+      satisfaction: { kind: "evidence", type: "unit_test" },
+    },
+    {
+      id: "review",
+      condition: { kind: "always" },
+      satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+    },
+    {
+      id: "repo-build-if-changed",
+      condition: { kind: "fact", key: "workspace.changed", equals: true },
+      satisfaction: { kind: "evidence", type: "build" },
+    },
+    {
+      id: "repo-unit-if-changed",
+      condition: { kind: "fact", key: "workspace.changed", equals: true },
+      satisfaction: { kind: "evidence", type: "unit_test" },
+    },
+    {
+      id: "publish-if-changed",
+      condition: { kind: "fact", key: "workspace.changed", equals: true },
+      satisfaction: { kind: "fact", key: "publication.succeeded", equals: true },
+    },
+    {
+      id: "cr-if-changed",
+      condition: { kind: "fact", key: "workspace.changed", equals: true },
+      satisfaction: { kind: "fact", key: "change_request.created", equals: true },
+    },
+  ];
+  const graph = await planner.propose(context({ obligations }), "initial");
+  assert.deepEqual(
+    graph.nodes.map((node) => [node.kind, node.capability, node.mutates]),
+    [["agent", "code_change", true]],
+  );
+});
+
 test("seed planner derives conditional mutation from obligations instead of workflow change mode", async () => {
   const planner = new WorkDagSeedPlanner();
   const base = context();
@@ -267,6 +449,51 @@ test("seed planner derives conditional mutation from obligations instead of work
   assert.deepEqual(
     repair.nodes.map((node) => [node.kind, node.capability, node.mutates]),
     [["agent", "repair", true]],
+  );
+});
+
+test("conditional code-change stays review-first when build and unit are unconditional", async () => {
+  const planner = new WorkDagSeedPlanner();
+  const base = context();
+  const workflow: any = {
+    ...base.workflow,
+    definition: {
+      ...structuredClone(base.workflow.definition),
+      change: { mode: "conditional_code_change", delivery: "merge_request" },
+    },
+  };
+  const obligations: any = [
+    {
+      id: "review",
+      condition: { kind: "always" },
+      satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+    },
+    {
+      id: "build-always",
+      condition: { kind: "always" },
+      satisfaction: { kind: "evidence", type: "build" },
+    },
+    {
+      id: "unit-always",
+      condition: { kind: "always" },
+      satisfaction: { kind: "evidence", type: "unit_test" },
+    },
+    {
+      id: "repo-build-if-changed",
+      condition: { kind: "fact", key: "workspace.changed", equals: true },
+      satisfaction: { kind: "evidence", type: "build" },
+    },
+    {
+      id: "repo-unit-if-changed",
+      condition: { kind: "fact", key: "workspace.changed", equals: true },
+      satisfaction: { kind: "evidence", type: "unit_test" },
+    },
+  ];
+
+  const graph = await planner.propose(context({ workflow, obligations }), "initial");
+  assert.deepEqual(
+    graph.nodes.map((node) => [node.kind, node.capability, node.mutates]),
+    [["review", "review", false]],
   );
 });
 
@@ -514,6 +741,59 @@ test("seed planner does not repeat already satisfied review and delivery gates o
     },
   });
   const graph = await planner.propose(satisfied, "user_update");
+  assert.deepEqual(graph, { nodes: [], edges: [] });
+});
+
+test("seed planner does not repeat satisfied repository-scoped evidence", async () => {
+  const base = context();
+  const graph = await new WorkDagSeedPlanner().propose(
+    context({
+      work: { ...base.work, currentSubjectRevision: "workspace:composite" },
+      obligations: [
+        {
+          id: "repo-a:unit",
+          resource: "repo:a",
+          condition: { kind: "always" },
+          satisfaction: { kind: "evidence", type: "unit_test" },
+        },
+      ],
+      runtime: {
+        ...base.runtime,
+        subject: "workspace:composite",
+        resourceSubjects: { "repo:a": "workspace:a", "repo:b": "workspace:b" },
+        evidence: [{ type: "unit_test", subject: "workspace:a", resource: "repo:a", passed: true, stale: false }],
+      },
+    }),
+    "user_update",
+  );
+  assert.deepEqual(graph, { nodes: [], edges: [] });
+});
+
+test("seed planner evaluates a resource-scoped obligation condition on that resource", async () => {
+  const base = context();
+  const graph = await new WorkDagSeedPlanner().propose(
+    context({
+      work: { ...base.work, currentSubjectRevision: "workspace:composite" },
+      obligations: [
+        {
+          id: "repo-a:build",
+          resource: "repo:a",
+          condition: { kind: "fact", key: "workspace.changed", equals: true },
+          satisfaction: { kind: "evidence", type: "build" },
+        },
+      ],
+      runtime: {
+        ...base.runtime,
+        subject: "workspace:composite",
+        resourceSubjects: { "repo:a": "workspace:a", "repo:b": "workspace:b" },
+        factRecords: [
+          { key: "workspace.changed", value: false, subject: "workspace:a", resource: "repo:a" },
+          { key: "workspace.changed", value: true, subject: "workspace:b", resource: "repo:b" },
+        ],
+      },
+    }),
+    "user_update",
+  );
   assert.deepEqual(graph, { nodes: [], edges: [] });
 });
 

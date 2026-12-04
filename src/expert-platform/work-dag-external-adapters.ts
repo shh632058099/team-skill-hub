@@ -6,6 +6,7 @@ export interface ExternalActionHandler {
   capability: string;
   mutates: boolean;
   resourcePrefix?: string;
+  outputs?: WorkDagExternalActionPolicyContext["outputs"];
   correlationRef?(context: WorkDagExecutionContext): string | null;
   execute(context: WorkDagExecutionContext): Promise<DagNodeResult | DagDeferredExecution>;
   reconcile?(context: WorkDagExecutionContext): Promise<DagNodeResult | null>;
@@ -23,6 +24,14 @@ export class ExternalActionRegistry {
     if (typeof handler.mutates !== "boolean") throw new Error("INVALID_EXTERNAL_ACTION_BEHAVIOR");
     if (resourcePrefix !== undefined && !CAPABILITY.test(resourcePrefix)) {
       throw new Error("INVALID_EXTERNAL_ACTION_RESOURCE_PREFIX");
+    }
+    for (const [key, valueType] of Object.entries(handler.outputs?.facts ?? {})) {
+      if (!CAPABILITY.test(key) || !["string", "number", "boolean", "null"].includes(valueType)) {
+        throw new Error("INVALID_EXTERNAL_ACTION_OUTPUT_CONTRACT");
+      }
+    }
+    for (const type of handler.outputs?.artifacts ?? []) {
+      if (!CAPABILITY.test(type)) throw new Error("INVALID_EXTERNAL_ACTION_OUTPUT_CONTRACT");
     }
     if (this.handlers.has(capability)) throw new Error("DUPLICATE_EXTERNAL_ACTION_CAPABILITY");
     this.handlers.set(capability, {
@@ -42,6 +51,7 @@ export class ExternalActionRegistry {
         capability: handler.capability,
         mutates: handler.mutates,
         ...(handler.resourcePrefix ? { resourcePrefix: handler.resourcePrefix } : {}),
+        ...(handler.outputs ? { outputs: structuredClone(handler.outputs) } : {}),
       }))
       .sort((left, right) => left.capability.localeCompare(right.capability));
   }

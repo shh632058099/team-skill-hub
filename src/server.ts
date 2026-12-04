@@ -30,7 +30,7 @@ import {
   type ExpertMcpProfile,
 } from "./expert-platform/expert-store.js";
 import { ExpertTaskStore } from "./expert-platform/task-store.js";
-import { ExpertDispatchService } from "./expert-platform/expert-dispatch-service.js";
+import { ExpertDispatchService, resolveSkillHubAllowedHosts } from "./expert-platform/expert-dispatch-service.js";
 import { WorkOrchestrationStore, type WorkStatus } from "./expert-platform/work-orchestration-store.js";
 import { WorkOrchestrator } from "./expert-platform/work-orchestrator.js";
 import { McpWorkAdapter } from "./expert-platform/mcp-work-adapter.js";
@@ -167,16 +167,7 @@ export async function startServer(
     roles: ["admin", "developer", "internal", "customer"],
     tenantId: "default",
   };
-  const configuredAllowedHosts = (process.env.SKILL_HUB_ALLOWED_HOSTS ?? "")
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
-  const allowedHosts =
-    config.host === "0.0.0.0"
-      ? [...new Set(["localhost", "127.0.0.1", "[::1]", ...configuredAllowedHosts])]
-      : configuredAllowedHosts.length > 0
-        ? configuredAllowedHosts
-        : undefined;
+  const allowedHosts = resolveSkillHubAllowedHosts(config.host);
   const app = createMcpFastifyApp({
     host: config.host,
     ...(allowedHosts ? { allowedHosts } : {}),
@@ -264,7 +255,7 @@ export async function startServer(
     const experts = new ExpertStore(workRuntimeDb);
     const registryDb =
       process.env.EXPERT_WORKER_REGISTRY_DB?.trim() || path.join(path.dirname(workRuntimeDb), "expert-workers.sqlite");
-    const dispatch = new ExpertDispatchService(experts, tasks);
+    const dispatch = new ExpertDispatchService(experts, tasks, allowedHosts);
     const orchestrator = new WorkOrchestrator(
       work,
       tasks,

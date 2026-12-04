@@ -49,12 +49,19 @@ export type PublicationOperationResult =
       treeSha?: string;
       artifactRef?: string;
       pushRefspec?: string;
+      remoteCommitSha?: string;
+      remoteRef?: string;
     }
   | {
       success: false;
       errorCode: string;
       errorContext?: string;
     };
+
+export type PublicationPushReconciliationResult =
+  | { outcome: "pushed"; remoteCommitSha: string; remoteRef: string }
+  | { outcome: "not_pushed"; remoteCommitSha: null; remoteRef: string }
+  | { outcome: "unknown" };
 
 export interface WorkPublicationRecord {
   publicationId: string;
@@ -158,6 +165,22 @@ function requiredText(value: string, max: number): string {
   const result = value.trim();
   if (!result || result.length > max) throw new Error("INVALID_PUBLICATION");
   return result;
+}
+
+function expectedPushTargetRef(publication: Pick<WorkPublicationRecord, "commitSha" | "pushRefspec">): string {
+  if (!publication.commitSha || !publication.pushRefspec) throw new Error("PUBLICATION_ARTIFACT_NOT_PREPARED");
+  const separator = publication.pushRefspec.indexOf(":");
+  const source = publication.pushRefspec.slice(0, separator);
+  const target = publication.pushRefspec.slice(separator + 1);
+  if (
+    separator <= 0 ||
+    source.toLowerCase() !== publication.commitSha.toLowerCase() ||
+    !target.startsWith("refs/heads/") ||
+    target.length <= "refs/heads/".length
+  ) {
+    throw new Error("PUBLICATION_IDENTITY_INVALID");
+  }
+  return target;
 }
 
 export class WorkPublicationStore {
@@ -452,7 +475,7 @@ export class WorkPublicationStore {
         if (current.state === "pushing") {
           const changed = this.db
             .prepare(
-              "UPDATE work_publications SET state='failed',last_error_code='WORK_CANCELLED_OUTCOME_UNKNOWN',last_error_context='Publication push was in flight when Work was cancelled; reconcile remote outcome manually.',operation_fencing=?,operation_lease_until=NULL,operation_claimed_worker_id=NULL,next_attempt_at=NULL,updated_at=? WHERE publication_id=? AND operation_fencing=? AND state='pushing'",
+              "UPDATE work_publications SET state='blocked',last_error_code='WORK_CANCELLED_OUTCOME_UNKNOWN',last_error_context='Publication push was in flight when Work was cancelled; reconcile remote outcome manually.',operation_fencing=?,operation_lease_until=NULL,operation_claimed_worker_id=NULL,next_attempt_at=NULL,updated_at=? WHERE publication_id=? AND operation_fencing=? AND state='pushing'",
             )
             .run(fencing, now, current.publicationId, Number(row.operation_fencing ?? 0));
           if (changed.changes !== 1) throw new Error("STALE_PUBLICATION_OPERATION");
@@ -499,6 +522,15 @@ export class WorkPublicationStore {
     if (Object.keys(patch).some((key) => !allowedKeys.has(key))) throw new Error("PUBLICATION_IDENTITY_IMMUTABLE");
 
     const merged = { ...current, ...patch };
+    const establishesArtifactIdentity = current.state === "preparing" && nextState === "prepared";
+    if (
+      !establishesArtifactIdentity &&
+      (("commitSha" in patch && patch.commitSha !== current.commitSha) ||
+        ("treeSha" in patch && patch.treeSha !== current.treeSha) ||
+        ("artifactRef" in patch && patch.artifactRef !== current.artifactRef))
+    ) {
+      throw new Error("PUBLICATION_IDENTITY_IMMUTABLE");
+    }
     if (
       "pushRefspec" in patch &&
       (nextState !== "prepared" || current.pushRefspec !== null) &&
@@ -542,10 +574,18 @@ export class WorkPublicationStore {
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new Error("INVALID_PUBLICATION_LEASE");
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.db
+        .prepare(
+          "UPDATE work_publications SET state='blocked',last_error_code='PUBLICATION_PUSH_OUTCOME_UNKNOWN'," +
+            "last_error_context='push lease expired before acknowledgement; reconcile the remote ref before retrying'," +
+            "operation_fencing=operation_fencing+1,operation_lease_until=NULL,operation_claimed_worker_id=NULL," +
+            "next_attempt_at=NULL,updated_at=? WHERE state='pushing' AND (operation_lease_until IS NULL OR operation_lease_until<?)",
+        )
+        .run(now, now);
       const row = this.db
         .prepare(
           "SELECT * FROM work_publications WHERE owner_worker_id=? " +
-            "AND state IN ('preparing','approved','pushing') " +
+            "AND state IN ('preparing','approved') " +
             "AND (operation_lease_until IS NULL OR operation_lease_until<?) " +
             "AND (next_attempt_at IS NULL OR next_attempt_at<=?) " +
             "ORDER BY created_at,publication_id LIMIT 1",
@@ -658,7 +698,11 @@ export class WorkPublicationStore {
         nextState = "prepared";
         preparedAt = now;
       } else {
-        if (!current.commitSha || !current.pushRefspec) throw new Error("PUBLICATION_ARTIFACT_NOT_PREPARED");
+        const expectedRef = expectedPushTargetRef(current);
+        if (result.remoteCommitSha?.toLowerCase() !== current.commitSha?.toLowerCase()) {
+          throw new Error("PUBLICATION_REMOTE_COMMIT_MISMATCH");
+        }
+        if (result.remoteRef !== expectedRef) throw new Error("PUBLICATION_REMOTE_REF_MISMATCH");
         nextState = "pushed";
         pushedAt = now;
       }
@@ -687,6 +731,63 @@ export class WorkPublicationStore {
         );
       this.db.exec("COMMIT");
       return this.getPublication(claim.publicationId);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  reconcilePushOutcome(
+    publicationId: string,
+    result: PublicationPushReconciliationResult,
+    now = Date.now(),
+  ): WorkPublicationRecord {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare("SELECT * FROM work_publications WHERE publication_id=?").get(publicationId) as
+        Row | undefined;
+      if (!row) throw new Error("PUBLICATION_NOT_FOUND");
+      const current = this.fromRow(row);
+      if (
+        current.state !== "blocked" ||
+        (current.lastErrorCode !== "PUBLICATION_PUSH_OUTCOME_UNKNOWN" &&
+          current.lastErrorCode !== "WORK_CANCELLED_OUTCOME_UNKNOWN")
+      ) {
+        throw new Error("PUBLICATION_PUSH_OUTCOME_NOT_RECONCILABLE");
+      }
+      if (result.outcome === "unknown") {
+        this.db.exec("COMMIT");
+        return current;
+      }
+      const expectedRef = expectedPushTargetRef(current);
+      if (result.remoteRef !== expectedRef) throw new Error("PUBLICATION_REMOTE_REF_MISMATCH");
+
+      let state: WorkPublicationState;
+      let pushedAt: number | null = current.pushedAt;
+      let nextAttemptAt: number | null = null;
+      if (result.outcome === "pushed") {
+        if (result.remoteCommitSha.toLowerCase() !== current.commitSha?.toLowerCase()) {
+          throw new Error("PUBLICATION_REMOTE_COMMIT_MISMATCH");
+        }
+        state = "pushed";
+        pushedAt = now;
+      } else {
+        if (result.remoteCommitSha !== null) throw new Error("PUBLICATION_REMOTE_COMMIT_MISMATCH");
+        const cancelled = current.lastErrorCode === "WORK_CANCELLED_OUTCOME_UNKNOWN";
+        state = cancelled ? "cancelled" : "approved";
+        nextAttemptAt = cancelled ? null : now;
+        pushedAt = null;
+      }
+      const changed = this.db
+        .prepare(
+          "UPDATE work_publications SET state=?,pushed_at=?,last_error_code=NULL,last_error_context=NULL," +
+            "next_attempt_at=?,operation_lease_until=NULL,operation_claimed_worker_id=NULL,updated_at=? " +
+            "WHERE publication_id=? AND state='blocked' AND operation_fencing=?",
+        )
+        .run(state, pushedAt, nextAttemptAt, now, publicationId, Number(row.operation_fencing ?? 0));
+      if (changed.changes !== 1) throw new Error("STALE_PUBLICATION_OPERATION");
+      this.db.exec("COMMIT");
+      return this.getPublication(publicationId);
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;

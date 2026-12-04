@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { ExpertDispatchService } from "../src/expert-platform/expert-dispatch-service.js";
+import { ExpertDispatchService, resolveSkillHubAllowedHosts } from "../src/expert-platform/expert-dispatch-service.js";
 import { ExpertStore } from "../src/expert-platform/expert-store.js";
 import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
 
@@ -283,7 +283,7 @@ test("dispatch does not combine principals and repositories across deployments",
   }
 });
 
-test("dispatch requires an explicit repository when the selected expert has multiple URL repositories", () => {
+test("d9af61b2: missing repository fails closed with REPOSITORY_REQUIRED instead of silently selecting thread_pool", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "expert-dispatch-multi-repo-"));
   const db = path.join(dir, "runtime.sqlite");
   try {
@@ -617,6 +617,116 @@ test("dispatch combines workflow workspace access with caller backend preference
         }),
       /RUNTIME_PROFILE_MISMATCH/,
     );
+    experts.close();
+    tasks.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("WORKER_MCP_HOST_NOT_ALLOWED: required MCP endpoints are checked against the deployed Hub allow-list before dispatch", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-mcp-allowed-hosts-"));
+  const db = path.join(dir, "runtime.sqlite");
+  try {
+    const experts = new ExpertStore(db);
+    const tasks = new ExpertTaskStore(db);
+    experts.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: [], active: true });
+    experts.putMcpProfile({
+      id: "default",
+      url: "http://team-skill-hub:8080/mcp",
+      credentialRef: "hub-ro",
+      allowedTools: ["discover"],
+      required: true,
+    });
+    const deployment = {
+      id: "ota-mcp",
+      expertId: "ota",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.org/ota.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: {
+        backend: "codex" as const,
+        modelConfig: {
+          providerId: "router",
+          model: "codex-test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses" as const,
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+      mcp: { profileRef: "default" },
+    };
+    experts.putDeployment(deployment);
+    const input = {
+      principalId: "alice",
+      scope: "team",
+      problem: "review OTA",
+      expertId: "ota",
+      selectionMode: "explicit" as const,
+      repositoryId: "repo",
+    };
+
+    assert.deepEqual(resolveSkillHubAllowedHosts("0.0.0.0", { SKILL_HUB_ALLOWED_HOSTS: "team-skill-hub" }), [
+      "localhost",
+      "127.0.0.1",
+      "[::1]",
+      "team-skill-hub",
+    ]);
+    assert.throws(
+      () => new ExpertDispatchService(experts, tasks, ["localhost", "127.0.0.1"]).resolve(input),
+      /WORKER_MCP_HOST_NOT_ALLOWED:team-skill-hub/,
+    );
+
+    const allowed = new ExpertDispatchService(experts, tasks, ["localhost", "127.0.0.1", "team-skill-hub"]).resolve(
+      input,
+    );
+    assert.equal(allowed.deploymentSnapshot?.mcp?.urlOverride, "http://team-skill-hub:8080/mcp");
+
+    experts.putMcpProfile({
+      id: "default",
+      url: "http://team-skill-hub:8080/mcp",
+      credentialRef: "hub-ro",
+      allowedTools: ["discover"],
+      required: false,
+    });
+    const optional = new ExpertDispatchService(experts, tasks, ["localhost", "127.0.0.1"]).resolve(input);
+    assert.equal(optional.deploymentSnapshot?.mcp?.required, false);
+    experts.close();
+    tasks.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("91dc4baa: explicit expertId plus repositoryId auto-resolves a unique matching Deployment", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-dispatch-explicit-unique-deployment-"));
+  const db = path.join(dir, "runtime.sqlite");
+  try {
+    const experts = new ExpertStore(db);
+    const tasks = new ExpertTaskStore(db);
+    experts.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: [], active: true });
+    experts.putDeployment({
+      id: "ota-unique",
+      expertId: "ota",
+      repositoryIds: ["ota-repo"],
+      repositories: [{ id: "ota-repo", url: "https://example.test/ota.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+    const resolved = new ExpertDispatchService(experts, tasks).resolve({
+      principalId: "alice",
+      scope: "org",
+      problem: "inspect OTA repository",
+      expertId: "ota",
+      selectionMode: "explicit",
+      repositoryId: "ota-repo",
+    });
+    assert.equal(resolved.expertId, "ota");
+    assert.equal(resolved.repositoryId, "ota-repo");
+    assert.equal(resolved.deploymentId, "ota-unique");
     experts.close();
     tasks.close();
   } finally {

@@ -159,6 +159,7 @@ test("registered external action executes through normal DAG claim and reconcili
     registry.register({
       capability: "ticket.create",
       mutates: true,
+      outputs: { facts: { "ticket.created": "boolean" }, artifacts: ["external_ticket"] },
       correlationRef: (context) => "ticket:" + context.execution.idempotencyKey,
       execute: async () => ({
         status: "succeeded",

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import type { WorkflowDefinition } from "../src/expert-platform/work-orchestration-store.js";
 import { workflowOnlyDagPolicyContext } from "../src/expert-platform/work-dag-policy-context.js";
 import { type DagGraph, type DagNode } from "../src/expert-platform/work-dag.js";
+import { createWorkDagOutputContractSnapshot } from "../src/expert-platform/work-dag-output-contracts.js";
 import {
   validateDagProposal,
   plannerInputDigest,
@@ -46,7 +47,7 @@ const node = (id: string, kind: DagNode["kind"], mutates = false): DagNode => ({
   kind,
   capability: kind,
   subject: "s",
-  resource: "w",
+  resource: "workspace",
   mutates,
   requirements: [],
 });
@@ -80,6 +81,267 @@ test("dynamic validator uses explicit PolicyContext mutation constraint instead 
     }).codes.includes("PLAN_WORKSPACE_WRITE_NOT_ALLOWED"),
     true,
   );
+});
+
+test("validator requires reachable contract-authorized producers for node and edge predicates", () => {
+  const wf = workflow("code_change");
+  const policyContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const producer = {
+    ...node("producer", "agent", true),
+    capability: "code_change",
+    resource: "repo:repo",
+    subject: null,
+  };
+  const consumer = {
+    ...node("consumer", "verification"),
+    capability: "unit_test",
+    resource: "repo:repo",
+    requirements: [{ kind: "fact" as const, key: "workspace.changed", equals: true }],
+  };
+  const contractGraph: DagGraph = { nodes: [producer], edges: [] };
+  const outputContracts = createWorkDagOutputContractSnapshot({ graph: contractGraph });
+  const contract = outputContracts.facts["workspace.changed"]!;
+  const validFactRecord = {
+    factId: "fact:workspace-changed",
+    key: "workspace.changed",
+    value: true,
+    subject: "subject:repo",
+    resource: "repo:repo",
+    sourceExecutionId: "execution:producer",
+    contractVersion: outputContracts.version,
+    contractDigest: contract.digest,
+    stale: false,
+  };
+  const validate = (
+    graph: DagGraph,
+    options: { factRecords?: (typeof validFactRecord)[]; facts?: Record<string, boolean> } = {},
+  ) =>
+    validateDagProposal(graph, wf, [], {
+      outstandingOnly: true,
+      policyContext,
+      outputContracts,
+      runtime: {
+        subject: "subject:repo",
+        primaryResource: "repo:repo",
+        resourceSubjects: { "repo:repo": "subject:repo" },
+        facts: options.facts ?? {},
+        factRecords: options.factRecords ?? [],
+        evidence: [],
+        artifacts: [],
+        blockers: [],
+        cancelled: false,
+        outputContracts,
+      },
+      executions: [],
+    });
+
+  assert.equal(
+    validate({ nodes: [{ ...producer, requirements: [consumer.requirements[0]!] }], edges: [] }).accepted,
+    false,
+    "a node cannot depend on its own output",
+  );
+  assert.equal(
+    validate({ nodes: [consumer, producer], edges: [{ from: "consumer", to: "producer" }] }).accepted,
+    false,
+    "a downstream producer cannot satisfy an upstream node requirement",
+  );
+  assert.equal(
+    validate({ nodes: [producer, consumer], edges: [{ from: "producer", to: "consumer" }] }).accepted,
+    true,
+    "a reachable upstream producer with the right resource and contract is valid",
+  );
+  assert.equal(
+    validate({ nodes: [consumer], edges: [] }, { factRecords: [validFactRecord] }).accepted,
+    true,
+    "a current persisted fact can satisfy the predicate without a new producer",
+  );
+  assert.equal(
+    validate({
+      nodes: [{ ...consumer, requirements: [{ kind: "fact", key: "unregistered.fact", equals: true }] }],
+      edges: [],
+    }).accepted,
+    false,
+    "unregistered predicate keys are not accepted",
+  );
+  assert.equal(
+    validate({
+      nodes: [{ ...producer, resource: "repo:other" }, consumer],
+      edges: [{ from: "producer", to: "consumer" }],
+    }).accepted,
+    false,
+    "a producer from another repository cannot satisfy this resource predicate",
+  );
+  assert.equal(
+    validate({
+      nodes: [producer, { ...consumer, requirements: [] }],
+      edges: [
+        { from: "producer", to: "consumer", predicate: { kind: "fact", key: "workspace.changed", equals: true } },
+      ],
+    }).accepted,
+    true,
+    "an edge may consume an authorized output from its predecessor",
+  );
+  assert.equal(
+    validate({
+      nodes: [consumer, producer],
+      edges: [
+        { from: "consumer", to: "producer", predicate: { kind: "fact", key: "workspace.changed", equals: true } },
+      ],
+    }).accepted,
+    false,
+    "an edge cannot depend on a downstream producer",
+  );
+});
+
+test("validator requires satisfaction path for unresolved conditions unless an agent replan boundary defers it", () => {
+  const graph: DagGraph = {
+    nodes: [
+      {
+        ...node("condition-agent", "agent", true),
+        capability: "code_change",
+        subject: null,
+        resource: "workspace",
+      },
+    ],
+    edges: [],
+  };
+  const obligations = [
+    {
+      id: "conditional-build",
+      condition: { kind: "fact" as const, key: "workspace.changed", equals: true },
+      satisfaction: { kind: "evidence" as const, type: "build" },
+    },
+  ];
+  const noReplanWorkflow: WorkflowDefinition = {
+    ...workflow("code_change", ["build"]),
+    planning: { maxReplans: 5, replanPolicy: ["on_failure"] },
+  };
+  const noReplanPolicy = workflowOnlyDagPolicyContext("wf", 1, noReplanWorkflow);
+  const noReplanContracts = createWorkDagOutputContractSnapshot({
+    graph,
+    policyContext: noReplanPolicy,
+    obligations,
+    workflowRequiredEvidence: noReplanWorkflow.validation.requiredEvidence,
+  });
+  const runtime = {
+    subject: "subject",
+    primaryResource: null,
+    facts: {},
+    factRecords: [],
+    evidence: [],
+    artifacts: [],
+    blockers: [],
+    cancelled: false,
+    outputContracts: noReplanContracts,
+  };
+  const noReplan = validateDagProposal(graph, noReplanWorkflow, obligations, {
+    outstandingOnly: true,
+    policyContext: noReplanPolicy,
+    outputContracts: noReplanContracts,
+    runtime,
+  });
+  assert.ok(noReplan.codes.includes("PLAN_MISSING_REQUIRED_EVIDENCE_PATH"));
+
+  const replanWorkflow: WorkflowDefinition = {
+    ...noReplanWorkflow,
+    planning: { maxReplans: 5, replanPolicy: ["always_after_agent_turn"] },
+  };
+  const replanPolicy = workflowOnlyDagPolicyContext("wf", 1, replanWorkflow);
+  const replanContracts = createWorkDagOutputContractSnapshot({
+    graph,
+    policyContext: replanPolicy,
+    obligations,
+    workflowRequiredEvidence: replanWorkflow.validation.requiredEvidence,
+  });
+  const replan = validateDagProposal(graph, replanWorkflow, obligations, {
+    outstandingOnly: true,
+    policyContext: replanPolicy,
+    outputContracts: replanContracts,
+    runtime: { ...runtime, outputContracts: replanContracts },
+  });
+  assert.equal(replan.accepted, true, replan.codes.join(", "));
+});
+
+test("validator preserves review-before-publication for unresolved conditional review obligations", () => {
+  const wf: WorkflowDefinition = {
+    ...workflow("code_change", []),
+    planning: { maxReplans: 5, replanPolicy: ["on_failure"] },
+  };
+  const graph: DagGraph = {
+    nodes: [
+      { ...node("condition-agent", "agent", true), capability: "code_change", subject: null, resource: "workspace" },
+      { ...node("review", "review"), capability: "review", subject: null, resource: "workspace" },
+      { ...node("prepare", "publication"), capability: "prepare", subject: null, resource: "workspace" },
+      { ...node("push", "publication"), capability: "push", subject: null, resource: "workspace" },
+    ],
+    edges: [{ from: "prepare", to: "push" }],
+  };
+  const obligations = [
+    {
+      id: "review-if-changed",
+      condition: { kind: "fact" as const, key: "workspace.changed", equals: true },
+      satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
+    },
+  ];
+  const policyContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const outputContracts = createWorkDagOutputContractSnapshot({ graph, policyContext, obligations });
+  const runtime = {
+    subject: "subject",
+    primaryResource: null,
+    facts: {},
+    factRecords: [],
+    evidence: [],
+    artifacts: [],
+    blockers: [],
+    cancelled: false,
+    outputContracts,
+  };
+  const result = validateDagProposal(graph, wf, obligations, {
+    outstandingOnly: true,
+    policyContext,
+    outputContracts,
+    runtime,
+  });
+  assert.ok(result.codes.includes("PLAN_PUBLICATION_WITHOUT_REVIEW"));
+});
+
+test("validator requires a producer path for an unknown condition even when satisfaction is already true", () => {
+  const wf = workflow("code_change");
+  const policyContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const producer = {
+    ...node("condition-producer", "agent", true),
+    capability: "code_change",
+    resource: "workspace",
+    subject: null,
+  };
+  const outputContracts = createWorkDagOutputContractSnapshot({ graph: { nodes: [producer], edges: [] } });
+  const obligations = [
+    {
+      id: "conditional-review",
+      condition: { kind: "fact" as const, key: "workspace.changed", equals: true },
+      satisfaction: { kind: "always" as const },
+    },
+  ];
+  const graph: DagGraph = { nodes: [], edges: [] };
+  const result = validateDagProposal(graph, wf, obligations, {
+    outstandingOnly: true,
+    policyContext,
+    outputContracts,
+    runtime: {
+      subject: "subject",
+      primaryResource: null,
+      facts: {},
+      factRecords: [],
+      evidence: [],
+      artifacts: [],
+      blockers: [],
+      cancelled: false,
+      outputContracts,
+    },
+    executions: [],
+  });
+  assert.equal(result.accepted, false);
+  assert.ok(result.codes.includes("PLAN_MISSING_REQUIRED_OBLIGATION_PATH"));
 });
 
 test("policy validator rejects writable plans under readonly policy", () => {
@@ -702,6 +964,7 @@ test("planner frozen input digest covers every CAS identity", () => {
     factsDigest: "f",
     evidenceDigest: "e",
     executionDigest: "x",
+    environmentDigest: "env",
   };
   const digest = plannerInputDigest(base);
   for (const [key, value] of Object.entries(base)) {

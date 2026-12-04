@@ -9,9 +9,47 @@ import { ExpertDispatchService } from "../src/expert-platform/expert-dispatch-se
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import { WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
 import { createExpertTaskDagAdapters } from "../src/expert-platform/work-dag-expert-adapters.js";
+import {
+  workDagPolicyContextDigest,
+  workflowOnlyDagPolicyContext,
+} from "../src/expert-platform/work-dag-policy-context.js";
+
+const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
+
+function repositoryPolicyContext(
+  workStore: WorkOrchestrationStore,
+  work: ReturnType<WorkOrchestrationStore["getWorkInternal"]>,
+  evidenceTypes: string[] = ["unit_test"],
+) {
+  const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
+  const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+  const context = {
+    ...base,
+    repository: {
+      repositoryId: "repo",
+      policyDigest: "repo-policy-v1",
+      verificationCapabilities: [...new Set(["unit", ...evidenceTypes])].sort(),
+      requiredEvidence: [...evidenceTypes].sort(),
+      publicationPermissions: [],
+    },
+    deployment: {
+      deploymentId: "ota-ro",
+      configVersion: 1,
+      expertId: "ota",
+      runtimeProfile: "codex-readonly",
+      digest: "ota-ro@1",
+    },
+    executorCapabilities: {
+      ...base.executorCapabilities,
+      verification: [...new Set(["unit", ...evidenceTypes])].sort(),
+    },
+  };
+  return { ...context, digest: workDagPolicyContextDigest(context) };
+}
+
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 
-test("agent and verification DAG nodes bridge to durable ExpertTasks with one shared Attempt", async () => {
+test("250a69b1: clean workspace Agent output normalizes to the base commit before verification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-expert-adapter-"));
   const file = join(dir, "runtime.db");
   const experts = new ExpertStore(file);
@@ -31,7 +69,10 @@ test("agent and verification DAG nodes bridge to durable ExpertTasks with one sh
           branch: "main",
           verificationPolicy: {
             version: 1,
-            required: [{ id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" }],
+            required: [
+              { id: "build", type: "command", argv: ["true"], timeoutMs: 1000, evidenceType: "build" },
+              { id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" },
+            ],
           },
         },
       ],
@@ -72,6 +113,17 @@ test("agent and verification DAG nodes bridge to durable ExpertTasks with one sh
       repositoryId: "repo",
     });
     workStore.ensureRequirementSnapshot(work.workItemId);
+    const currentWork = workStore.getWorkInternal(work.workItemId);
+    const policyContext = repositoryPolicyContext(workStore, currentWork);
+    workStore.bindRequirementPolicyContext(
+      work.workItemId,
+      "alice",
+      "team",
+      currentWork.stateRevision,
+      currentWork.currentRequirementRevision,
+      policyContext,
+      90,
+    );
     const graph: DagGraph = {
       nodes: [
         {
@@ -139,6 +191,11 @@ test("agent and verification DAG nodes bridge to durable ExpertTasks with one sh
     assert.match(agentClaim.problem, /Downstream build, verification, review, publication, and change-request steps/i);
     assert.match(agentClaim.problem, /Node capability:\s*analysis/i);
     const sharedWorkspace = workStore.getWorkspaceForResource(attempt.workAttemptId, "workspace")!;
+    assert.equal(
+      workStore.getWorkspaceForResource(attempt.workAttemptId, "repo:repo")?.workspaceId,
+      sharedWorkspace.workspaceId,
+      "primary repository identity must resolve the persisted workspace alias",
+    );
     workStore.assignWorkspaceOwner(
       sharedWorkspace.workspaceId,
       "worker",
@@ -165,9 +222,31 @@ test("agent and verification DAG nodes bridge to durable ExpertTasks with one sh
       121,
       { repositoryUrl: "https://example.test/repo.git", repositoryBranch: "main", commitSha: "a".repeat(40) },
       [],
+      {
+        baseCommit: "a".repeat(40),
+        changedFiles: [],
+        addedFiles: [],
+        deletedFiles: [],
+        diffStat: { filesChanged: 0, insertions: 0, deletions: 0 },
+        contentRevision: "c".repeat(64),
+      },
+      undefined,
+      {
+        revision: 0,
+        imageRef: "team-skill-hub-expert-codex:0.1.1",
+        imageDigest: "sha256:" + "1".repeat(64),
+        identity: "workspace:" + sharedWorkspace.workspaceKey + "|rev:0|image:sha256:" + "1".repeat(64),
+      },
     );
     assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 122), true);
+    const agentExecution = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "agent")!;
+    assert.equal((agentExecution as any).startEnvironment?.revision, 0);
+    assert.equal((agentExecution as any).startEnvironment?.imageDigest, "sha256:" + "1".repeat(64));
     assert.equal(workStore.getWorkInternal(work.workItemId).currentSubjectRevision, "a".repeat(40));
+    assert.equal(
+      workStore.listDagFacts(work.workItemId).some((fact) => fact.key === "workspace.changed" && fact.value === false),
+      true,
+    );
 
     assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 130), true);
     execution = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "verify")!;
@@ -207,9 +286,12 @@ test("agent and verification DAG nodes bridge to durable ExpertTasks with one sh
           exitCode: 0,
           durationMs: 1,
           errorCode: null,
-          subjectRevision: "workspace:" + cleanWorkspaceRevision,
-          environmentIdentity: "env",
-          verifierIdentity: "worker",
+          subjectRevision: "a".repeat(40),
+          environmentRevision: inheritedEnvironment.revision,
+          environmentImageRef: inheritedEnvironment.imageRef!,
+          environmentImageDigest: inheritedEnvironment.imageDigest!,
+          environmentIdentity: inheritedEnvironment.identity!,
+          verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
         },
       ],
       {
@@ -220,11 +302,44 @@ test("agent and verification DAG nodes bridge to durable ExpertTasks with one sh
         diffStat: { filesChanged: 0, insertions: 0, deletions: 0 },
         contentRevision: cleanWorkspaceRevision,
       },
+      undefined,
+      {
+        revision: inheritedEnvironment.revision,
+        imageRef: inheritedEnvironment.imageRef!,
+        imageDigest: inheritedEnvironment.imageDigest!,
+        identity: inheritedEnvironment.identity!,
+      },
     );
     assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 142), true);
     const unitEvidence = workStore.listDagEvidence(work.workItemId).find((item) => item.type === "unit_test");
     assert.equal(unitEvidence?.passed, true);
     assert.equal(unitEvidence?.subjectRevision, "a".repeat(40));
+    assert.equal((unitEvidence as any)?.environmentRevision, inheritedEnvironment.revision);
+    assert.equal((unitEvidence as any)?.environmentImageDigest, inheritedEnvironment.imageDigest);
+    assert.equal((unitEvidence as any)?.environmentIdentity, inheritedEnvironment.identity);
+    assert.equal(
+      workStore.getDagContext(work.workItemId).evidence.find((item) => item.type === "unit_test")?.stale,
+      false,
+      "primary workspace alias must not make current environment-bound evidence stale",
+    );
+    const advancedEnvironment = workStore.advanceWorkspaceExecutionEnvironment(
+      sharedWorkspace.workspaceId,
+      "worker",
+      inheritedEnvironment.revision,
+      {
+        baseImageRef: inheritedEnvironment.baseImageRef!,
+        baseImageDigest: inheritedEnvironment.baseImageDigest!,
+        imageRef: "team-skill-hub-env:dag-r2",
+        imageDigest: "sha256:" + "3".repeat(64),
+        packages: ["libssl-dev", "clang-tidy"],
+      },
+      143,
+    );
+    assert.equal(advancedEnvironment.revision, inheritedEnvironment.revision + 1);
+    assert.equal(
+      workStore.getDagContext(work.workItemId).evidence.find((item) => item.type === "unit_test")?.stale,
+      true,
+    );
     assert.equal(workStore.getWorkInternal(work.workItemId).currentSubjectRevision, "a".repeat(40));
     assert.equal(workStore.listAttempts(work.workItemId).length, 1);
   } finally {
@@ -412,7 +527,10 @@ test("verification subject drift refreshes the Work subject without poisoning DA
           branch: "main",
           verificationPolicy: {
             version: 1,
-            required: [{ id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" }],
+            required: [
+              { id: "build", type: "command", argv: ["true"], timeoutMs: 1000, evidenceType: "build" },
+              { id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" },
+            ],
           },
         },
       ],
@@ -534,7 +652,7 @@ test("verification subject drift refreshes the Work subject without poisoning DA
           errorCode: null,
           subjectRevision: "workspace:" + newRevision,
           environmentIdentity: "env",
-          verifierIdentity: "worker",
+          verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
         },
       ],
       {
@@ -958,6 +1076,17 @@ test("terminal ExpertTask is not reused before its owning DAG execution is recon
       repositoryId: "repo",
     });
     workStore.ensureRequirementSnapshot(work.workItemId);
+    const bindingWork = workStore.getWorkInternal(work.workItemId);
+    const policyContext = repositoryPolicyContext(workStore, bindingWork);
+    workStore.bindRequirementPolicyContext(
+      work.workItemId,
+      "alice",
+      "team",
+      bindingWork.stateRevision,
+      bindingWork.currentRequirementRevision,
+      policyContext,
+      9,
+    );
     const graph: DagGraph = {
       nodes: ["a", "b"].map((id) => ({
         id,
@@ -1050,22 +1179,20 @@ test("terminal ExpertTask is not reused before its owning DAG execution is recon
       })),
       edges: [],
     };
-    assert.equal(
-      workStore.submitDagProposal({
-        workItemId: work.workItemId,
-        principalId: "alice",
-        scope: "team",
-        expectedWorkRevision: nextInput.frozen.workRevision,
-        expectedDagRevision: nextInput.frozen.dagRevision,
-        expectedRequirementRevision: nextInput.frozen.requirementRevision,
-        plannerIdentity: "p",
-        plannerVersion: "1",
-        plannerInputDigest: nextInput.digest,
-        reasonCode: "agent_result",
-        graph: nextGraph,
-      }).status,
-      "accepted",
-    );
+    const nextProposal = workStore.submitDagProposal({
+      workItemId: work.workItemId,
+      principalId: "alice",
+      scope: "team",
+      expectedWorkRevision: nextInput.frozen.workRevision,
+      expectedDagRevision: nextInput.frozen.dagRevision,
+      expectedRequirementRevision: nextInput.frozen.requirementRevision,
+      plannerIdentity: "p",
+      plannerVersion: "1",
+      plannerInputDigest: nextInput.digest,
+      reasonCode: "agent_result",
+      graph: nextGraph,
+    });
+    assert.equal(nextProposal.status, "accepted", JSON.stringify(nextProposal.decisionCodes));
 
     const current = workStore.getWorkInternal(work.workItemId);
     const cClaim = workStore.claimDagNode(
@@ -1399,7 +1526,10 @@ test("verification failure context reaches the repair continuation Worker prompt
           branch: "main",
           verificationPolicy: {
             version: 1,
-            required: [{ id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" }],
+            required: [
+              { id: "build", type: "command", argv: ["true"], timeoutMs: 1000, evidenceType: "build" },
+              { id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" },
+            ],
           },
         },
       ],
@@ -1421,11 +1551,21 @@ test("verification failure context reaches the repair continuation Worker prompt
     workStore.putWorkflow("dynamic-repair-context", 1, {
       ...structuredClone(base),
       validation: {
-        requiredEvidence: ["unit_test"],
-        required: [{ id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" }],
+        requiredEvidence: ["build", "unit_test"],
+        required: [],
       },
-      completion: { require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"] },
+      review: { required: true, reviewerExpertId: "reviewer" },
+      completion: {
+        require: [
+          "latest_work_attempt_succeeded",
+          "required_evidence_passed",
+          "no_unresolved_blocker",
+          "review_accepted",
+        ],
+      },
       planning: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
+      change: { mode: "conditional_code_change" },
+      publication: { required: false, mode: "work_branch", approvalRequired: false },
       graph: { mode: "dynamic-dag" },
     });
     const work = workStore.createOrReuseWork({
@@ -1442,6 +1582,17 @@ test("verification failure context reaches the repair continuation Worker prompt
     });
     workStore.ensureRequirementSnapshot(work.workItemId);
     const dispatch = new ExpertDispatchService(experts, tasks);
+    const bindingWork = workStore.getWorkInternal(work.workItemId);
+    const policyContext = repositoryPolicyContext(workStore, bindingWork, ["build", "unit_test"]);
+    workStore.bindRequirementPolicyContext(
+      work.workItemId,
+      "alice",
+      "team",
+      bindingWork.stateRevision,
+      bindingWork.currentRequirementRevision,
+      policyContext,
+      9,
+    );
     const scheduler = new WorkDagScheduler(workStore, createExpertTaskDagAdapters(workStore, tasks, dispatch));
     const install = (graph: DagGraph, reasonCode: string, now: number) => {
       const input = workStore.getDagPlannerInput(work.workItemId);
@@ -1461,7 +1612,7 @@ test("verification failure context reaches the repair continuation Worker prompt
         },
         now,
       );
-      assert.equal(proposal.status, "accepted");
+      assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
     };
 
     install(
@@ -1487,12 +1638,37 @@ test("verification failure context reaches the repair continuation Worker prompt
       backend: "codex",
       runtimeProfiles: ["codex-readonly"],
     })!;
+    const firstAttempt = workStore.getActiveAttempt(work.workItemId)!;
+    const workspace = workStore.getWorkspaceForResource(firstAttempt.workAttemptId, "workspace")!;
+    workStore.assignWorkspaceOwner(
+      workspace.workspaceId,
+      "worker",
+      "/srv/work/" + workspace.workspaceKey,
+      12,
+      "a".repeat(40),
+    );
+    const baseEnvironment = workStore.bindWorkspaceExecutionEnvironmentBase(
+      workspace.workspaceId,
+      "worker",
+      "team-skill-hub-expert-codex:0.1.1",
+      "sha256:" + "1".repeat(64),
+      12,
+    );
+    const baseEnvironmentBinding = {
+      revision: 0,
+      imageRef: baseEnvironment.baseImageRef!,
+      imageDigest: baseEnvironment.baseImageDigest!,
+      identity: "workspace:" + workspace.workspaceKey + "|rev:0|image:" + baseEnvironment.baseImageDigest!,
+    };
     tasks.complete(
       firstClaim,
       "implementation complete",
       13,
       { repositoryUrl: "https://example.test/repo.git", repositoryBranch: "main", commitSha: "a".repeat(40) },
       [],
+      undefined,
+      undefined,
+      baseEnvironmentBinding,
     );
     assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 14), true);
 
@@ -1508,8 +1684,29 @@ test("verification failure context reaches the repair continuation Worker prompt
             mutates: false,
             requirements: [],
           },
+          {
+            id: "build",
+            kind: "verification",
+            capability: "build",
+            subject: "a".repeat(40),
+            resource: "workspace",
+            mutates: false,
+            requirements: [],
+          },
+          {
+            id: "review",
+            kind: "review",
+            capability: "review",
+            subject: "a".repeat(40),
+            resource: "workspace",
+            mutates: false,
+            requirements: [],
+          },
         ],
-        edges: [],
+        edges: [
+          { from: "verify", to: "build" },
+          { from: "build", to: "review" },
+        ],
       },
       "agent_result",
       20,
@@ -1518,7 +1715,17 @@ test("verification failure context reaches the repair continuation Worker prompt
     const verifyClaim = tasks.claim("worker", 22, 1000, "ota", {
       backend: "codex",
       runtimeProfiles: ["codex-readonly"],
-    })!;
+    });
+    assert.ok(
+      verifyClaim,
+      JSON.stringify(
+        workStore.listDagExecutions(work.workItemId).map((item) => ({
+          nodeId: item.nodeId,
+          state: item.state,
+          result: item.result,
+        })),
+      ),
+    );
     tasks.complete(
       verifyClaim,
       "verification task completed",
@@ -1534,10 +1741,16 @@ test("verification failure context reaches the repair continuation Worker prompt
           durationMs: 1,
           errorCode: "VERIFICATION_EXIT_NONZERO",
           subjectRevision: "a".repeat(40),
-          environmentIdentity: "env",
-          verifierIdentity: "worker",
+          environmentRevision: baseEnvironmentBinding.revision,
+          environmentImageRef: baseEnvironmentBinding.imageRef,
+          environmentImageDigest: baseEnvironmentBinding.imageDigest,
+          environmentIdentity: baseEnvironmentBinding.identity,
+          verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
         },
       ],
+      undefined,
+      undefined,
+      baseEnvironmentBinding,
     );
     assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 24), true);
     const failed = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "verify")!;
@@ -1574,11 +1787,42 @@ test("verification failure context reaches the repair continuation Worker prompt
             capability: "repair",
             subject: null,
             resource: "workspace",
+            mutates: true,
+            requirements: [],
+          },
+          {
+            id: "build-after-repair",
+            kind: "verification",
+            capability: "build",
+            subject: "a".repeat(40),
+            resource: "workspace",
+            mutates: false,
+            requirements: [],
+          },
+          {
+            id: "unit-after-repair",
+            kind: "verification",
+            capability: "unit_test",
+            subject: "a".repeat(40),
+            resource: "workspace",
+            mutates: false,
+            requirements: [],
+          },
+          {
+            id: "review-after-repair",
+            kind: "review",
+            capability: "review",
+            subject: "a".repeat(40),
+            resource: "workspace",
             mutates: false,
             requirements: [],
           },
         ],
-        edges: [],
+        edges: [
+          { from: "repair", to: "build-after-repair" },
+          { from: "build-after-repair", to: "unit-after-repair" },
+          { from: "unit-after-repair", to: "review-after-repair" },
+        ],
       },
       "verification_failure",
       30,
@@ -1590,7 +1834,7 @@ test("verification failure context reaches the repair continuation Worker prompt
     })!;
     assert.match(repairClaim.problem, /verify/);
     assert.match(repairClaim.problem, /VERIFICATION_ENVIRONMENT:unit:VERIFICATION_EXIT_127/);
-    assert.match(repairClaim.problem, /RequirementSnapshot revision: 2/);
+    assert.match(repairClaim.problem, /RequirementSnapshot revision: 3/);
     assert.match(repairClaim.problem, /repair-snapshot-v2/);
     assert.match(
       repairClaim.problem,
@@ -1603,7 +1847,7 @@ test("verification failure context reaches the repair continuation Worker prompt
     );
     assert.ok(
       repairClaim.problem.lastIndexOf("Node completion criterion:") >
-        repairClaim.problem.lastIndexOf("RequirementSnapshot revision: 2"),
+        repairClaim.problem.lastIndexOf("RequirementSnapshot revision: 3"),
     );
     tasks.complete(
       repairClaim,
@@ -1619,6 +1863,8 @@ test("verification failure context reaches the repair continuation Worker prompt
         diffStat: { filesChanged: 1, insertions: 2, deletions: 1 },
         contentRevision: "b".repeat(64),
       },
+      undefined,
+      baseEnvironmentBinding,
     );
     assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 34), true);
     assert.equal(workStore.getDagContext(work.workItemId).facts["workspace.changed"], true);

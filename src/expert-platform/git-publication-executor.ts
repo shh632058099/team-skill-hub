@@ -55,6 +55,7 @@ export interface PushGitPublicationInput {
 export interface PushGitPublicationResult {
   status: "pushed" | "already_pushed";
   remoteCommitSha: string;
+  remoteRef: string;
 }
 
 const GIT_CONFIG_ARGS = ["-c", "core.autocrlf=false", "-c", "core.safecrlf=true", "-c", "credential.helper="] as const;
@@ -258,20 +259,38 @@ export async function pushGitPublication(input: PushGitPublicationInput): Promis
     const remoteBefore = await runPushGit(input, ["ls-remote", "--heads", "origin", targetRef], env);
     if (remoteBefore.code !== 0) throw new Error("PUBLICATION_PUSH_FAILED");
     const existingSha = parseRemoteHead(remoteBefore.stdout, targetRef);
-    if (existingSha === commitSha) return { status: "already_pushed", remoteCommitSha: commitSha };
+    if (existingSha === commitSha) {
+      return { status: "already_pushed", remoteCommitSha: commitSha, remoteRef: targetRef };
+    }
     if (existingSha !== null) throw new Error("PUBLICATION_REF_CONFLICT");
 
-    const pushed = await runPushGit(input, ["push", "--porcelain", "origin", refspec], env);
-    if (pushed.code !== 0) throw new Error("PUBLICATION_PUSH_FAILED");
+    let pushed: { stdout: string; stderr: string; code: number };
+    try {
+      pushed = await runPushGit(input, ["push", "--porcelain", "origin", refspec], env);
+    } catch {
+      throw new Error("PUBLICATION_PUSH_OUTCOME_UNKNOWN");
+    }
 
-    const remoteAfter = await runPushGit(input, ["ls-remote", "--heads", "origin", targetRef], env);
-    if (remoteAfter.code !== 0) throw new Error("PUBLICATION_PUSH_FAILED");
+    let remoteAfter: { stdout: string; stderr: string; code: number };
+    try {
+      remoteAfter = await runPushGit(input, ["ls-remote", "--heads", "origin", targetRef], env);
+    } catch {
+      throw new Error("PUBLICATION_PUSH_OUTCOME_UNKNOWN");
+    }
+    if (remoteAfter.code !== 0) throw new Error("PUBLICATION_PUSH_OUTCOME_UNKNOWN");
     const pushedSha = parseRemoteHead(remoteAfter.stdout, targetRef);
+    if (pushed.code !== 0) {
+      if (pushedSha === commitSha) {
+        return { status: "already_pushed", remoteCommitSha: commitSha, remoteRef: targetRef };
+      }
+      if (pushedSha === null) throw new Error("PUBLICATION_PUSH_FAILED");
+      throw new Error("PUBLICATION_REF_CONFLICT");
+    }
     if (pushedSha !== commitSha) {
       if (pushedSha !== null) throw new Error("PUBLICATION_REF_CONFLICT");
-      throw new Error("PUBLICATION_PUSH_FAILED");
+      throw new Error("PUBLICATION_PUSH_OUTCOME_UNKNOWN");
     }
-    return { status: "pushed", remoteCommitSha: commitSha };
+    return { status: "pushed", remoteCommitSha: commitSha, remoteRef: targetRef };
   } finally {
     if (credentialTempDir) rmSync(credentialTempDir, { recursive: true, force: true });
     delete env.EXPERT_GIT_HTTP_TOKEN;

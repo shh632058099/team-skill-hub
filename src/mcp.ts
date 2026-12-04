@@ -6,7 +6,7 @@ import { observeReuse } from "./reuse-observability.js";
 import * as z from "zod/v4";
 import type { SkillHubApplicationService } from "./application.js";
 import { loadClientIntegrationStatus } from "./client-integration/release.js";
-import { ExpertDispatchService } from "./expert-platform/expert-dispatch-service.js";
+import { ExpertDispatchService, resolveSkillHubAllowedHosts } from "./expert-platform/expert-dispatch-service.js";
 import { ExpertStore } from "./expert-platform/expert-store.js";
 import { ExpertTaskStore } from "./expert-platform/task-store.js";
 import { WorkOrchestrationStore } from "./expert-platform/work-orchestration-store.js";
@@ -57,7 +57,11 @@ function createMcpExpertRuntime(): McpExpertRuntime {
   }
   const expertTaskStore = new ExpertTaskStore(expertRuntimeDb);
   const expertStore = new ExpertStore(expertRuntimeDb);
-  const expertDispatchService = new ExpertDispatchService(expertStore, expertTaskStore);
+  const expertDispatchService = new ExpertDispatchService(
+    expertStore,
+    expertTaskStore,
+    resolveSkillHubAllowedHosts(process.env.HOST ?? "127.0.0.1"),
+  );
   const workOrchestrationStore = new WorkOrchestrationStore(expertRuntimeDb);
   const workPublicationStore = new WorkPublicationStore(expertRuntimeDb);
   const workChangeRequestStore = new WorkChangeRequestStore(expertRuntimeDb);

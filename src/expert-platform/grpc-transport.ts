@@ -20,8 +20,10 @@ import type {
   WorkChangeRequestStore,
 } from "./work-change-request-store.js";
 import {
+  normalizeExecutionEnvironmentBinding,
   normalizeVerificationEvidenceResults,
   normalizeVerificationPolicy,
+  type ExecutionEnvironmentBinding,
   type VerificationEvidenceResult,
 } from "./verification-policy.js";
 import { normalizeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
@@ -85,6 +87,7 @@ interface CompleteTaskRequest {
   verification_results_json?: string;
   workspace_change_summary_json?: string;
   runtime_session_id?: string;
+  execution_environment_json?: string;
 }
 interface FailTaskRequest {
   claim?: LeaseRequest;
@@ -160,6 +163,8 @@ interface PublicationOperationCompleteRequest {
   push_refspec?: string;
   error_code?: string;
   error_context?: string;
+  remote_commit_sha?: string;
+  remote_ref?: string;
 }
 interface ChangeRequestOperationClaimRequest {
   worker_id: string;
@@ -598,6 +603,12 @@ export async function startExpertWorkerGrpcServer(
       const workspaceChangeSummary = call.request.workspace_change_summary_json
         ? normalizeWorkspaceChangeSummary(JSON.parse(call.request.workspace_change_summary_json))
         : undefined;
+      const executionEnvironment = call.request.execution_environment_json
+        ? normalizeExecutionEnvironmentBinding(
+            JSON.parse(call.request.execution_environment_json),
+            claim.workspaceKey ?? undefined,
+          )
+        : undefined;
       tasks.complete(
         claim,
         call.request.result,
@@ -606,6 +617,7 @@ export async function startExpertWorkerGrpcServer(
         verificationResults,
         workspaceChangeSummary,
         call.request.runtime_session_id || undefined,
+        executionEnvironment ?? undefined,
       );
       callback(null, {});
     } catch (error) {
@@ -728,6 +740,37 @@ export async function startExpertWorkerGrpcServer(
         callback(null, {});
         return;
       }
+      if (call.request.stage === "environment.base.verified") {
+        if (!options.workStore) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        const activeTask = tasks.getActiveClaimTask(claim);
+        const workspaceKey = activeTask.workspaceKey;
+        if (!workspaceKey) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
+        let report: { workspaceKey?: unknown; imageRef?: unknown; imageDigest?: unknown };
+        try {
+          report = JSON.parse(call.request.details || "{}") as typeof report;
+        } catch {
+          throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        }
+        if (
+          report.workspaceKey !== workspaceKey ||
+          typeof report.imageRef !== "string" ||
+          !report.imageRef.trim() ||
+          typeof report.imageDigest !== "string" ||
+          !/^sha256:[a-f0-9]{64}$/i.test(report.imageDigest)
+        ) {
+          throw new Error("INVALID_EXECUTION_ENVIRONMENT_REPORT");
+        }
+        const workspace = options.workStore.getWorkspaceByKey(workspaceKey);
+        options.workStore.bindWorkspaceExecutionEnvironmentBase(
+          workspace.workspaceId,
+          claim.workerId,
+          report.imageRef,
+          report.imageDigest,
+        );
+        callback(null, {});
+        return;
+      }
+
       if (call.request.stage === "environment.install.requested") {
         if (!options.workStore) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
         const activeTask = tasks.getActiveClaimTask(claim);
@@ -760,7 +803,7 @@ export async function startExpertWorkerGrpcServer(
         const activeTask = tasks.getActiveClaimTask(claim);
         const workspaceKey = activeTask.workspaceKey;
         if (!workspaceKey) throw new Error("EXECUTION_ENVIRONMENT_REPORT_UNAVAILABLE");
-        let report: { expectedRevision?: unknown; workspaceKey?: unknown };
+        let report: { expectedRevision?: unknown; workspaceKey?: unknown; errorCode?: unknown };
         try {
           report = JSON.parse(call.request.details || "{}") as typeof report;
         } catch {
@@ -777,6 +820,8 @@ export async function startExpertWorkerGrpcServer(
           claim.runId,
           claim.fencing,
           expectedRevision,
+          Date.now(),
+          typeof report.errorCode === "string" ? report.errorCode : "EXECUTION_ENVIRONMENT_INSTALL_FAILED",
         );
         callback(null, {});
         return;
@@ -1028,6 +1073,8 @@ export async function startExpertWorkerGrpcServer(
             ...(call.request.tree_sha ? { treeSha: call.request.tree_sha } : {}),
             ...(call.request.artifact_ref ? { artifactRef: call.request.artifact_ref } : {}),
             ...(call.request.push_refspec ? { pushRefspec: call.request.push_refspec } : {}),
+            ...(call.request.remote_commit_sha ? { remoteCommitSha: call.request.remote_commit_sha } : {}),
+            ...(call.request.remote_ref ? { remoteRef: call.request.remote_ref } : {}),
           }
         : {
             success: false,
@@ -1442,6 +1489,8 @@ export class ExpertWorkerClient {
                 tree_sha: result.treeSha ?? "",
                 artifact_ref: result.artifactRef ?? "",
                 push_refspec: result.pushRefspec ?? "",
+                remote_commit_sha: result.remoteCommitSha ?? "",
+                remote_ref: result.remoteRef ?? "",
               }
             : {
                 error_code: result.errorCode,
@@ -1584,6 +1633,7 @@ export class ExpertWorkerClient {
     verificationResults?: VerificationEvidenceResult[],
     workspaceChangeSummary?: WorkspaceChangeSummary,
     runtimeSessionId?: string,
+    executionEnvironment?: ExecutionEnvironmentBinding,
   ): Promise<Empty> {
     return unary((callback) =>
       this.client.CompleteTask(
@@ -1596,6 +1646,7 @@ export class ExpertWorkerClient {
           verification_results_json: verificationResults?.length ? JSON.stringify(verificationResults) : "",
           workspace_change_summary_json: workspaceChangeSummary ? JSON.stringify(workspaceChangeSummary) : "",
           runtime_session_id: runtimeSessionId ?? "",
+          execution_environment_json: executionEnvironment ? JSON.stringify(executionEnvironment) : "",
         },
         this.metadata,
         callback,

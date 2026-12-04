@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { ExpertDispatchService } from "../src/expert-platform/expert-dispatch-service.js";
 import { ExpertStore } from "../src/expert-platform/expert-store.js";
 import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
@@ -18,7 +19,10 @@ import {
 } from "../src/expert-platform/work-dag-policy-context.js";
 import { createExpertTaskDagAdapters } from "../src/expert-platform/work-dag-expert-adapters.js";
 import { validateDagProposal } from "../src/expert-platform/work-dag-policy.js";
-import { evaluatePredicate, type DagGraph } from "../src/expert-platform/work-dag.js";
+import { workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
+
+const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
+import { evaluatePredicate, subjectForResource, type DagGraph } from "../src/expert-platform/work-dag.js";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import { WorkPublicationStore } from "../src/expert-platform/work-publication-store.js";
 import { WorkChangeRequestStore } from "../src/expert-platform/work-change-request-store.js";
@@ -28,6 +32,7 @@ function permissiveResourcePolicyContext(
   store: WorkOrchestrationStore,
   workItemId: string,
   resourceKeys: readonly string[],
+  options: { repositoryPolicyDigests?: Record<string, string>; organizationDigest?: string } = {},
 ) {
   const work = store.getWorkInternal(workItemId);
   const workflow = store.getWorkflow(work.workflowId, work.workflowVersion);
@@ -42,32 +47,140 @@ function permissiveResourcePolicyContext(
     wait: ["*"],
     external_action: ["*"],
   };
-  return {
-    ...base,
-    resourcePolicies: Object.fromEntries(
-      resourceKeys.map((resourceKey) => {
-        const repositoryId = resourceKey.slice("repo:".length);
-        return [
-          resourceKey,
-          {
-            repository: {
-              repositoryId,
-              policyDigest: "test-repository-policy:" + repositoryId,
-              verificationCapabilities: ["*"],
-              publicationPermissions: ["prepare-commit", "push-work-branch", "create-change-request"],
-            },
-            deployment: {
-              deploymentId: "test-deployment:" + repositoryId,
-              configVersion: 1,
-              expertId: "test",
-              runtimeProfile: "codex-workspace-write",
-              digest: "test-deployment-policy:" + repositoryId,
-            },
-            executorCapabilities: wildcardCapabilities,
+  const resourcePolicies = Object.fromEntries(
+    resourceKeys.map((resourceKey) => {
+      const repositoryId = resourceKey.slice("repo:".length);
+      return [
+        resourceKey,
+        {
+          repository: {
+            repositoryId,
+            policyDigest: options.repositoryPolicyDigests?.[repositoryId] ?? "test-repository-policy:" + repositoryId,
+            verificationCapabilities: ["*"],
+            publicationPermissions: ["prepare-commit", "push-work-branch", "create-change-request"],
           },
-        ];
-      }),
-    ),
+          deployment: {
+            deploymentId: "test-deployment:" + repositoryId,
+            configVersion: 1,
+            expertId: "test",
+            runtimeProfile: "codex-workspace-write",
+            digest: "test-deployment-policy:" + repositoryId,
+          },
+          executorCapabilities: wildcardCapabilities,
+        },
+      ];
+    }),
+  );
+  const primaryPolicy = resourcePolicies["repo:" + work.repositoryId] ?? null;
+  const context = {
+    ...base,
+    organization: options.organizationDigest
+      ? { ...base.organization, digest: options.organizationDigest }
+      : base.organization,
+    repository: primaryPolicy?.repository ?? base.repository,
+    deployment: primaryPolicy?.deployment ?? base.deployment,
+    executorCapabilities: primaryPolicy?.executorCapabilities ?? base.executorCapabilities,
+    resourcePolicies,
+    digest: "",
+  };
+  context.digest = workDagPolicyContextDigest(context as any);
+  return context;
+}
+
+function bindResourcePolicyContext(
+  store: WorkOrchestrationStore,
+  workItemId: string,
+  resourceKeys: readonly string[],
+  now = 50,
+  options: { repositoryPolicyDigests?: Record<string, string>; organizationDigest?: string } = {},
+) {
+  const policyContext = permissiveResourcePolicyContext(store, workItemId, resourceKeys, options);
+  let work = store.getWorkInternal(workItemId);
+  if (work.currentRequirementRevision === 0) {
+    store.ensureRequirementSnapshot(workItemId, now);
+    work = store.getWorkInternal(workItemId);
+  }
+  const snapshot = store.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
+  const bound = store.bindRequirementPolicyContext(
+    workItemId,
+    work.principalId,
+    work.scope,
+    work.stateRevision,
+    snapshot.revision,
+    policyContext as any,
+    now,
+  );
+  return { policyContext, work: bound.work, snapshot: bound.snapshot };
+}
+
+type ResourceEnvironmentBinding = {
+  revision: number;
+  imageRef: string;
+  imageDigest: string;
+  identity: string;
+  workerId: string;
+};
+
+function bindResourceEnvironment(
+  store: WorkOrchestrationStore,
+  workItemId: string,
+  resourceKey: string,
+  repositoryId: string,
+  workerId: string,
+  now = Date.now(),
+): ResourceEnvironmentBinding {
+  let attempt = store.getActiveAttempt(workItemId);
+  if (!attempt) {
+    const work = store.getWorkInternal(workItemId);
+    attempt = store.createWorkAttempt(
+      workItemId,
+      work.principalId,
+      work.scope,
+      work.stateRevision,
+      {
+        reason: "initial",
+        expertId: "test",
+        deploymentId: "test-deployment:" + (work.repositoryId ?? repositoryId),
+        deploymentConfigVersion: 1,
+        createdBy: work.principalId,
+      },
+      now,
+    );
+  }
+  const workspace = store.ensureWorkspace(workItemId, attempt.workAttemptId, {
+    resourceKey,
+    repositoryId,
+    repositoryUrl: "https://example.test/" + repositoryId + ".git",
+    branch: "main",
+  });
+  if (workspace.ownerWorkerId !== workerId) {
+    store.assignWorkspaceOwner(workspace.workspaceId, workerId, "/srv/workspaces/" + workspace.workspaceKey, now + 1);
+  }
+  const environment = store.bindWorkspaceExecutionEnvironmentBase(
+    workspace.workspaceId,
+    workerId,
+    "team-skill-hub-test:1",
+    "sha256:" + "1".repeat(64),
+    now + 2,
+  );
+  const imageRef = environment.imageRef ?? environment.baseImageRef;
+  const imageDigest = environment.imageDigest ?? environment.baseImageDigest;
+  if (!imageRef || !imageDigest) throw new Error("TEST_RESOURCE_ENVIRONMENT_NOT_BOUND");
+  return {
+    revision: environment.revision,
+    imageRef,
+    imageDigest,
+    identity: environment.identity ?? `workspace:${workspace.workspaceKey}|rev:0|image:${imageDigest}`,
+    workerId,
+  };
+}
+
+function evidenceEnvironmentFields(binding: ResourceEnvironmentBinding) {
+  return {
+    environmentRevision: binding.revision,
+    environmentImageRef: binding.imageRef,
+    environmentImageDigest: binding.imageDigest,
+    environmentIdentity: binding.identity,
   };
 }
 
@@ -264,6 +377,36 @@ test("integration join waits for both repository branches", async () => {
   );
 });
 
+test("adding a secondary repository preserves the legacy primary workspace subject", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-primary-subject-backfill-"));
+  try {
+    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    multiResourceVerificationWorkflow(store);
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "primary-subject-backfill",
+      sourceType: "mcp",
+      title: "multi",
+      description: "verify two repositories",
+      workflowId: "multi-resource-verify",
+      repositoryId: "repo-a",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const current = store.getWorkInternal(work.workItemId);
+    store.setCurrentSubjectRevision(work.workItemId, "alice", "team", current.stateRevision, "workspace:a1", 10);
+    store.setDagResourceSubject(work.workItemId, "repo:repo-b", "workspace:b1", 11);
+
+    const context = store.getDagContext(work.workItemId);
+    assert.equal(context.resourceSubjects?.["repo:repo-a"], "workspace:a1");
+    assert.equal(context.resourceSubjects?.["repo:repo-b"], "workspace:b1");
+    assert.equal(subjectForResource(context, "workspace"), "workspace:a1");
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("resource subjects isolate evidence staleness across repositories", () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-resource-subjects-"));
   try {
@@ -283,6 +426,7 @@ test("resource subjects isolate evidence staleness across repositories", () => {
     store.setDagResourceSubject(work.workItemId, "repo:repo-a", "workspace:a1", 10);
     store.setDagResourceSubject(work.workItemId, "repo:repo-b", "workspace:b1", 11);
 
+    const { policyContext } = bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 12);
     const plannerInput = store.getDagPlannerInput(work.workItemId);
     const proposal = store.submitDagProposal({
       workItemId: work.workItemId,
@@ -295,7 +439,7 @@ test("resource subjects isolate evidence staleness across repositories", () => {
       plannerVersion: "1",
       plannerInputDigest: plannerInput.digest,
       reasonCode: "initial",
-      policyContext: permissiveResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"]),
+      policyContext,
       graph: {
         nodes: [
           {
@@ -321,6 +465,10 @@ test("resource subjects isolate evidence staleness across repositories", () => {
       },
     });
     assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    const resourceBindings = {
+      "repo:repo-a": bindResourceEnvironment(store, work.workItemId, "repo:repo-a", "repo-a", "hub", 15),
+      "repo:repo-b": bindResourceEnvironment(store, work.workItemId, "repo:repo-b", "repo-b", "hub", 18),
+    };
 
     for (const [nodeId, subject, resource, now] of [
       ["build-a", "workspace:a1", "repo:repo-a", 20],
@@ -344,13 +492,15 @@ test("resource subjects isolate evidence staleness across repositories", () => {
         running.fence,
         {
           status: "succeeded",
+          executionEnvironment: resourceBindings[resource],
           evidence: [
             {
               type: "build",
               passed: true,
               subjectRevision: subject,
               resourceIdentity: resource,
-              verifierIdentity: "test",
+              verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+              ...evidenceEnvironmentFields(resourceBindings[resource]),
             },
           ],
         },
@@ -376,6 +526,333 @@ test("resource subjects isolate evidence staleness across repositories", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+test("resource policy changes invalidate only matching outputs while shared policy changes invalidate all", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-resource-policy-scope-"));
+  try {
+    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    multiResourceVerificationWorkflow(store);
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "resource-policy-scope",
+      sourceType: "mcp",
+      title: "multi",
+      description: "verify two repositories",
+      workflowId: "multi-resource-verify",
+      repositoryId: "repo-a",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    store.setDagResourceSubject(work.workItemId, "repo:repo-a", "workspace:a1", 10);
+    store.setDagResourceSubject(work.workItemId, "repo:repo-b", "workspace:b1", 11);
+    const { policyContext } = bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 12);
+    const input = store.getDagPlannerInput(work.workItemId);
+    const proposal = store.submitDagProposal({
+      workItemId: work.workItemId,
+      principalId: "alice",
+      scope: "team",
+      expectedWorkRevision: input.frozen.workRevision,
+      expectedDagRevision: 0,
+      expectedRequirementRevision: input.frozen.requirementRevision,
+      plannerIdentity: "test",
+      plannerVersion: "1",
+      plannerInputDigest: input.digest,
+      reasonCode: "initial",
+      policyContext,
+      graph: {
+        nodes: [
+          {
+            id: "build-a",
+            kind: "verification",
+            capability: "build",
+            subject: "workspace:a1",
+            resource: "repo:repo-a",
+            mutates: false,
+            requirements: [],
+          },
+          {
+            id: "build-b",
+            kind: "verification",
+            capability: "build",
+            subject: "workspace:b1",
+            resource: "repo:repo-b",
+            mutates: false,
+            requirements: [],
+          },
+        ],
+        edges: [],
+      },
+    });
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    const resourceBindings = {
+      "repo:repo-a": bindResourceEnvironment(store, work.workItemId, "repo:repo-a", "repo-a", "hub", 15),
+      "repo:repo-b": bindResourceEnvironment(store, work.workItemId, "repo:repo-b", "repo-b", "hub", 18),
+    };
+    for (const [nodeId, subject, resource, now] of [
+      ["build-a", "workspace:a1", "repo:repo-a", 20],
+      ["build-b", "workspace:b1", "repo:repo-b", 30],
+    ] as const) {
+      const current = store.getWorkInternal(work.workItemId);
+      const claimed = store.claimDagNode(
+        work.workItemId,
+        "alice",
+        "team",
+        nodeId,
+        "hub",
+        current.stateRevision,
+        current.currentDagRevision,
+        now,
+      );
+      const running = store.startDagNodeExecution(claimed.nodeExecutionId, "hub", claimed.fence, now + 1);
+      store.reconcileDagNodeResult(
+        running.nodeExecutionId,
+        "hub",
+        running.fence,
+        {
+          status: "succeeded",
+          executionEnvironment: resourceBindings[resource],
+          evidence: [
+            {
+              type: "build",
+              passed: true,
+              subjectRevision: subject,
+              resourceIdentity: resource,
+              verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+              ...evidenceEnvironmentFields(resourceBindings[resource]),
+            },
+          ],
+        },
+        now + 2,
+      );
+    }
+    let context = store.getDagContext(work.workItemId);
+    assert.equal(context.evidence.find((item) => item.resource === "repo:repo-a")?.stale, false);
+    assert.equal(context.evidence.find((item) => item.resource === "repo:repo-b")?.stale, false);
+    const activeAttempt = store.getActiveAttempt(work.workItemId);
+    if (activeAttempt) {
+      const current = store.getWorkInternal(work.workItemId);
+      store.finishWorkAttempt(
+        work.workItemId,
+        activeAttempt.workAttemptId,
+        "alice",
+        "team",
+        current.stateRevision,
+        "succeeded",
+        "running",
+        39,
+      );
+    }
+
+    bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 40, {
+      repositoryPolicyDigests: { "repo-b": "test-repository-policy:repo-b-v2" },
+    });
+    context = store.getDagContext(work.workItemId);
+    assert.equal(context.evidence.find((item) => item.resource === "repo:repo-a")?.stale, false);
+    assert.equal(context.evidence.find((item) => item.resource === "repo:repo-b")?.stale, true);
+
+    bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 50, {
+      organizationDigest: "organization-policy-v2",
+    });
+    context = store.getDagContext(work.workItemId);
+    assert.equal(context.evidence.find((item) => item.resource === "repo:repo-a")?.stale, true);
+    assert.equal(context.evidence.find((item) => item.resource === "repo:repo-b")?.stale, true);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("review Fact projections stay resource-scoped across unrelated and shared policy changes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-review-fact-policy-scope-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+  try {
+    const base = store.getWorkflow("investigation").definition;
+    store.putWorkflow("multi-resource-review", 1, {
+      ...structuredClone(base),
+      change: { ...base.change, mode: "readonly" },
+      validation: { requiredEvidence: [], required: [] },
+      review: { ...base.review, required: false },
+      publication: { required: false, mode: "work_branch", approvalRequired: false },
+      completion: { require: ["no_unresolved_blocker"] },
+      graph: { mode: "dynamic-dag" },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "review-fact-policy-scope",
+      sourceType: "mcp",
+      title: "multi review",
+      description: "review two repositories",
+      workflowId: "multi-resource-review",
+      repositoryId: "repo-a",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    store.setDagResourceSubject(work.workItemId, "repo:repo-a", "workspace:a1", 10);
+    store.setDagResourceSubject(work.workItemId, "repo:repo-b", "workspace:b1", 11);
+    const { policyContext } = bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 12);
+    const input = store.getDagPlannerInput(work.workItemId);
+    const proposal = store.submitDagProposal({
+      workItemId: work.workItemId,
+      principalId: "alice",
+      scope: "team",
+      expectedWorkRevision: input.frozen.workRevision,
+      expectedDagRevision: input.frozen.dagRevision,
+      expectedRequirementRevision: input.frozen.requirementRevision,
+      plannerIdentity: "test",
+      plannerVersion: "1",
+      plannerInputDigest: input.digest,
+      reasonCode: "initial",
+      policyContext,
+      graph: {
+        nodes: [
+          {
+            id: "review-a",
+            kind: "review",
+            capability: "review",
+            subject: "workspace:a1",
+            resource: "repo:repo-a",
+            mutates: false,
+            requirements: [],
+          },
+          {
+            id: "review-b",
+            kind: "review",
+            capability: "review",
+            subject: "workspace:b1",
+            resource: "repo:repo-b",
+            mutates: false,
+            requirements: [],
+          },
+        ],
+        edges: [],
+      },
+    });
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+
+    for (const [nodeId, now] of [
+      ["review-a", 20],
+      ["review-b", 30],
+    ] as const) {
+      const current = store.getWorkInternal(work.workItemId);
+      const claimed = store.claimDagNode(
+        work.workItemId,
+        "alice",
+        "team",
+        nodeId,
+        "hub",
+        current.stateRevision,
+        current.currentDagRevision,
+        now,
+      );
+      const running = store.startDagNodeExecution(claimed.nodeExecutionId, "hub", claimed.fence, now + 1);
+      store.reconcileDagNodeResult(
+        running.nodeExecutionId,
+        "hub",
+        running.fence,
+        { status: "succeeded", facts: [{ key: "review.accepted", value: true }] },
+        now + 2,
+      );
+    }
+
+    let context = store.getDagContext(work.workItemId);
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "review.accepted", equals: true }, context, [], "repo:repo-a"),
+      true,
+    );
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "review.accepted", equals: true }, context, [], "repo:repo-b"),
+      true,
+    );
+
+    const repoAFact = store.listDagFacts(work.workItemId).find((item) => item.resourceIdentity === "repo:repo-a")!;
+    const rawDb = new DatabaseSync(join(dir, "runtime.db"));
+    try {
+      rawDb
+        .prepare("UPDATE work_dag_facts SET resource_identity=? WHERE fact_id=?")
+        .run("repo:repo-b", repoAFact.factId);
+      const tampered = store.getDagContext(work.workItemId);
+      assert.equal(tampered.factRecords?.find((item) => item.factId === repoAFact.factId)?.stale, true);
+    } finally {
+      rawDb
+        .prepare("UPDATE work_dag_facts SET resource_identity=? WHERE fact_id=?")
+        .run("repo:repo-a", repoAFact.factId);
+      rawDb.close();
+    }
+
+    let current = store.getWorkInternal(work.workItemId);
+    const currentRequirements = store.getRequirementSnapshot(work.workItemId, current.currentRequirementRevision);
+    store.updateRequirementSnapshot(
+      work.workItemId,
+      "alice",
+      "team",
+      current.stateRevision,
+      currentRequirements.revision,
+      [
+        ...currentRequirements.requirements,
+        {
+          id: "user:repo-b-review",
+          source: "user",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+          resource: "repo:repo-b",
+        },
+      ],
+      "repo-b-review-v1",
+      35,
+    );
+    context = store.getDagContext(work.workItemId);
+    assert.equal(
+      context.factRecords?.find((item) => item.key === "review.accepted" && item.resource === "repo:repo-a")?.stale,
+      false,
+    );
+    assert.equal(
+      context.factRecords?.find((item) => item.key === "review.accepted" && item.resource === "repo:repo-b")?.stale,
+      true,
+    );
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "review.accepted", equals: true }, context, [], "repo:repo-a"),
+      true,
+    );
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "review.accepted", equals: true }, context, [], "repo:repo-b"),
+      "unknown",
+    );
+
+    bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 40, {
+      repositoryPolicyDigests: { "repo-b": "test-repository-policy:repo-b-v2" },
+    });
+    context = store.getDagContext(work.workItemId);
+    assert.equal(
+      context.factRecords?.find((item) => item.key === "review.accepted" && item.resource === "repo:repo-a")?.stale,
+      false,
+    );
+    assert.equal(
+      context.factRecords?.find((item) => item.key === "review.accepted" && item.resource === "repo:repo-b")?.stale,
+      true,
+    );
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "review.accepted", equals: true }, context, [], "repo:repo-a"),
+      true,
+    );
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "review.accepted", equals: true }, context, [], "repo:repo-b"),
+      "unknown",
+    );
+
+    bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 50, {
+      organizationDigest: "organization-policy-v2",
+    });
+    context = store.getDagContext(work.workItemId);
+    assert.equal(
+      context.factRecords?.filter((item) => item.key === "review.accepted").every((item) => item.stale),
+      true,
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("resource-scoped DAG facts become stale only for the repository whose subject changed", () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-resource-facts-"));
   try {
@@ -394,6 +871,7 @@ test("resource-scoped DAG facts become stale only for the repository whose subje
     store.ensureRequirementSnapshot(work.workItemId);
     store.setDagResourceSubject(work.workItemId, "repo:repo-a", "workspace:a1", 10);
     store.setDagResourceSubject(work.workItemId, "repo:repo-b", "workspace:b1", 11);
+    const { policyContext } = bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 12);
     const input = store.getDagPlannerInput(work.workItemId);
     const proposal = store.submitDagProposal({
       workItemId: work.workItemId,
@@ -406,7 +884,7 @@ test("resource-scoped DAG facts become stale only for the repository whose subje
       plannerVersion: "1",
       plannerInputDigest: input.digest,
       reasonCode: "initial",
-      policyContext: permissiveResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"]),
+      policyContext,
       graph: {
         nodes: [
           {
@@ -452,28 +930,28 @@ test("resource-scoped DAG facts become stale only for the repository whose subje
         running.nodeExecutionId,
         "hub",
         running.fence,
-        { status: "succeeded", facts: [{ key: "repo.ready", value: true }] },
+        { status: "succeeded", facts: [{ key: "verification.stale", value: false }] },
         now + 2,
       );
     }
     let context = store.getDagContext(work.workItemId);
     assert.equal(
-      evaluatePredicate({ kind: "fact", key: "repo.ready", equals: true }, context, [], "repo:repo-a"),
+      evaluatePredicate({ kind: "fact", key: "verification.stale", equals: false }, context, [], "repo:repo-a"),
       true,
     );
     assert.equal(
-      evaluatePredicate({ kind: "fact", key: "repo.ready", equals: true }, context, [], "repo:repo-b"),
+      evaluatePredicate({ kind: "fact", key: "verification.stale", equals: false }, context, [], "repo:repo-b"),
       true,
     );
 
     store.setDagResourceSubject(work.workItemId, "repo:repo-a", "workspace:a2", 40);
     context = store.getDagContext(work.workItemId);
     assert.equal(
-      evaluatePredicate({ kind: "fact", key: "repo.ready", equals: true }, context, [], "repo:repo-a"),
+      evaluatePredicate({ kind: "fact", key: "verification.stale", equals: false }, context, [], "repo:repo-a"),
       "unknown",
     );
     assert.equal(
-      evaluatePredicate({ kind: "fact", key: "repo.ready", equals: true }, context, [], "repo:repo-b"),
+      evaluatePredicate({ kind: "fact", key: "verification.stale", equals: false }, context, [], "repo:repo-b"),
       true,
     );
     store.close();
@@ -500,6 +978,7 @@ test("node result cannot forge evidence or artifacts for another repository reso
     store.ensureRequirementSnapshot(work.workItemId);
     store.setDagResourceSubject(work.workItemId, "repo:repo-a", "workspace:a1", 10);
     store.setDagResourceSubject(work.workItemId, "repo:repo-b", "workspace:b1", 11);
+    const { policyContext } = bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 12);
     const input = store.getDagPlannerInput(work.workItemId);
     const proposal = store.submitDagProposal({
       workItemId: work.workItemId,
@@ -512,7 +991,7 @@ test("node result cannot forge evidence or artifacts for another repository reso
       plannerVersion: "1",
       plannerInputDigest: input.digest,
       reasonCode: "initial",
-      policyContext: permissiveResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"]),
+      policyContext,
       graph: {
         nodes: [
           {
@@ -538,6 +1017,7 @@ test("node result cannot forge evidence or artifacts for another repository reso
       },
     });
     assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    const environmentBinding = bindResourceEnvironment(store, work.workItemId, "repo:repo-a", "repo-a", "hub", 15);
     const current = store.getWorkInternal(work.workItemId);
     const claimed = store.claimDagNode(
       work.workItemId,
@@ -559,13 +1039,15 @@ test("node result cannot forge evidence or artifacts for another repository reso
           running.fence,
           {
             status: "succeeded",
+            executionEnvironment: environmentBinding,
             evidence: [
               {
                 type: "build",
                 passed: true,
                 subjectRevision: "workspace:b1",
                 resourceIdentity: "repo:repo-b",
-                verifierIdentity: "test",
+                verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+                ...evidenceEnvironmentFields(environmentBinding),
               },
             ],
           },
@@ -593,7 +1075,7 @@ test("node result cannot forge evidence or artifacts for another repository reso
           },
           23,
         ),
-      /DAG_RESULT_RESOURCE_MISMATCH/,
+      /DAG_OUTPUT_ARTIFACT_PRODUCER_FORBIDDEN/,
     );
     assert.throws(
       () =>
@@ -603,13 +1085,15 @@ test("node result cannot forge evidence or artifacts for another repository reso
           running.fence,
           {
             status: "succeeded",
+            executionEnvironment: environmentBinding,
             evidence: [
               {
                 type: "build",
                 passed: true,
                 subjectRevision: "workspace:b1",
                 resourceIdentity: "repo:repo-a",
-                verifierIdentity: "test",
+                verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+                ...evidenceEnvironmentFields(environmentBinding),
               },
             ],
           },
@@ -643,6 +1127,7 @@ test("mutating node facts bind to the authoritative post-mutation resource subje
     });
     store.ensureRequirementSnapshot(work.workItemId);
     store.setDagResourceSubject(work.workItemId, "repo:repo-a", "workspace:a1", 10);
+    const { policyContext } = bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a"], 12);
     const input = store.getDagPlannerInput(work.workItemId);
     const proposal = store.submitDagProposal({
       workItemId: work.workItemId,
@@ -655,7 +1140,7 @@ test("mutating node facts bind to the authoritative post-mutation resource subje
       plannerVersion: "1",
       plannerInputDigest: input.digest,
       reasonCode: "initial",
-      policyContext: permissiveResourcePolicyContext(store, work.workItemId, ["repo:repo-a"]),
+      policyContext,
       graph: {
         nodes: [
           {
@@ -747,15 +1232,18 @@ test("runtime compares repo-scoped pending nodes against the repository subject 
       capability: "build",
       async execute() {
         executions++;
+        const environmentBinding = bindResourceEnvironment(store, work.workItemId, "repo:repo-a", "repo-a", "worker");
         return {
           status: "succeeded",
+          executionEnvironment: environmentBinding,
           evidence: [
             {
               type: "build",
               passed: true,
               subjectRevision: "workspace:a1",
               resourceIdentity: "repo:repo-a",
-              verifierIdentity: "test",
+              verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+              ...evidenceEnvironmentFields(environmentBinding),
             },
           ],
         };
@@ -1036,6 +1524,7 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
+    const { policyContext } = bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 12);
 
     const graph: DagGraph = {
       nodes: [
@@ -1072,7 +1561,7 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
       plannerVersion: "1",
       plannerInputDigest: input.digest,
       reasonCode: "initial",
-      policyContext: permissiveResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"]),
+      policyContext,
       graph,
     });
     assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
@@ -1151,7 +1640,7 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
         plannerVersion: "1",
         plannerInputDigest: followInput.digest,
         reasonCode: "agent_result",
-        policyContext: permissiveResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"]),
+        policyContext,
         graph: {
           nodes: [
             {
@@ -1262,6 +1751,257 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
     store.close();
     tasks.close();
     experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resource environment changes stale only matching verification evidence, not another resource or source-only review", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-resource-environment-currentness-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+  try {
+    const base = store.getWorkflow("investigation").definition;
+    store.putWorkflow("multi-resource-env-review", 1, {
+      ...structuredClone(base),
+      change: { mode: "readonly" },
+      validation: { requiredEvidence: ["build"], required: [] },
+      review: { required: true },
+      publication: { required: false, mode: "work_branch", approvalRequired: false },
+      completion: { require: ["required_evidence_passed", "no_unresolved_blocker", "review_accepted"] },
+      graph: { mode: "dynamic-dag" },
+    } as typeof base);
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "resource-environment-currentness",
+      sourceType: "mcp",
+      title: "resource environment currentness",
+      description: "verify resource-local environment invalidation",
+      workflowId: "multi-resource-env-review",
+      repositoryId: "repo-a",
+    });
+    bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 10);
+    store.setDagResourceSubject(work.workItemId, "repo:repo-a", "repo-a@1", 11);
+    store.setDagResourceSubject(work.workItemId, "repo:repo-b", "repo-b@1", 12);
+    let current = store.getWorkInternal(work.workItemId);
+    const attempt = store.createWorkAttempt(
+      work.workItemId,
+      "alice",
+      "team",
+      current.stateRevision,
+      {
+        reason: "initial",
+        expertId: "multi",
+        deploymentId: "multi-deployment",
+        deploymentConfigVersion: 1,
+      },
+      13,
+    );
+    const workspaceA = store.ensureWorkspace(
+      work.workItemId,
+      attempt.workAttemptId,
+      {
+        resourceKey: "repo:repo-a",
+        repositoryId: "repo-a",
+        repositoryUrl: "https://example.test/a.git",
+        branch: "main",
+      } as any,
+      14,
+    );
+    const workspaceB = store.ensureWorkspace(
+      work.workItemId,
+      attempt.workAttemptId,
+      {
+        resourceKey: "repo:repo-b",
+        repositoryId: "repo-b",
+        repositoryUrl: "https://example.test/b.git",
+        branch: "main",
+      } as any,
+      15,
+    );
+    store.assignWorkspaceOwner(workspaceA.workspaceId, "worker-a", "/srv/work/" + workspaceA.workspaceKey, 16);
+    store.assignWorkspaceOwner(workspaceB.workspaceId, "worker-b", "/srv/work/" + workspaceB.workspaceKey, 17);
+    const baseDigestA = "sha256:" + "1".repeat(64);
+    const baseDigestB = "sha256:" + "2".repeat(64);
+    store.bindWorkspaceExecutionEnvironmentBase(
+      workspaceA.workspaceId,
+      "worker-a",
+      "team-skill-hub-expert-codex:repo-a",
+      baseDigestA,
+      18,
+    );
+    store.bindWorkspaceExecutionEnvironmentBase(
+      workspaceB.workspaceId,
+      "worker-b",
+      "team-skill-hub-expert-codex:repo-b",
+      baseDigestB,
+      19,
+    );
+    const environmentA = {
+      revision: 0,
+      imageRef: "team-skill-hub-expert-codex:repo-a",
+      imageDigest: baseDigestA,
+      identity: "workspace:" + workspaceA.workspaceKey + "|rev:0|image:" + baseDigestA,
+      workerId: "worker-a",
+    };
+    const environmentB = {
+      revision: 0,
+      imageRef: "team-skill-hub-expert-codex:repo-b",
+      imageDigest: baseDigestB,
+      identity: "workspace:" + workspaceB.workspaceKey + "|rev:0|image:" + baseDigestB,
+      workerId: "worker-b",
+    };
+    const graph: DagGraph = {
+      nodes: [
+        {
+          id: "build-a",
+          kind: "verification",
+          capability: "build",
+          subject: "repo-a@1",
+          resource: "repo:repo-a",
+          mutates: false,
+          requirements: [],
+        },
+        {
+          id: "build-b",
+          kind: "verification",
+          capability: "build",
+          subject: "repo-b@1",
+          resource: "repo:repo-b",
+          mutates: false,
+          requirements: [],
+        },
+        {
+          id: "review-a",
+          kind: "review",
+          capability: "review",
+          subject: "repo-a@1",
+          resource: "repo:repo-a",
+          mutates: false,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    };
+    const plannerInput = store.getDagPlannerInput(work.workItemId);
+    const proposal = store.submitDagProposal(
+      {
+        workItemId: work.workItemId,
+        principalId: "alice",
+        scope: "team",
+        expectedWorkRevision: plannerInput.frozen.workRevision,
+        expectedDagRevision: 0,
+        expectedRequirementRevision: plannerInput.frozen.requirementRevision,
+        plannerIdentity: "test-planner",
+        plannerVersion: "1",
+        plannerInputDigest: plannerInput.digest,
+        reasonCode: "initial",
+        graph,
+      },
+      20,
+    );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+
+    let now = 30;
+    const reconcile = (
+      nodeId: string,
+      workerId: string,
+      executionEnvironment: typeof environmentA,
+      result: { status: "succeeded"; evidence?: any[]; facts?: any[] },
+    ) => {
+      current = store.getWorkInternal(work.workItemId);
+      let claim = store.claimDagNode(
+        work.workItemId,
+        "alice",
+        "team",
+        nodeId,
+        workerId,
+        current.stateRevision,
+        1,
+        now++,
+        1000,
+      );
+      claim = store.startDagNodeExecution(claim.nodeExecutionId, workerId, claim.fence, now++);
+      store.reconcileDagNodeResult(
+        claim.nodeExecutionId,
+        workerId,
+        claim.fence,
+        { ...result, executionEnvironment },
+        now++,
+      );
+    };
+    reconcile("build-a", "worker-a", environmentA, {
+      status: "succeeded",
+      evidence: [
+        {
+          type: "build",
+          passed: true,
+          subjectRevision: "repo-a@1",
+          verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+          environmentRevision: 0,
+          environmentImageRef: environmentA.imageRef,
+          environmentImageDigest: environmentA.imageDigest,
+          environmentIdentity: environmentA.identity,
+        },
+      ],
+    });
+    reconcile("build-b", "worker-b", environmentB, {
+      status: "succeeded",
+      evidence: [
+        {
+          type: "build",
+          passed: true,
+          subjectRevision: "repo-b@1",
+          verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+          environmentRevision: 0,
+          environmentImageRef: environmentB.imageRef,
+          environmentImageDigest: environmentB.imageDigest,
+          environmentIdentity: environmentB.identity,
+        },
+      ],
+    });
+    reconcile("review-a", "worker-a", environmentA, {
+      status: "succeeded",
+      facts: [{ key: "review.accepted", value: true }],
+    });
+
+    let context = store.getDagContext(work.workItemId) as any;
+    assert.equal(
+      context.evidence.find((item: any) => item.type === "build" && item.resource === "repo:repo-a")?.stale,
+      false,
+    );
+    assert.equal(
+      context.evidence.find((item: any) => item.type === "build" && item.resource === "repo:repo-b")?.stale,
+      false,
+    );
+    assert.equal(context.facts["review.accepted"], true);
+
+    store.advanceWorkspaceExecutionEnvironment(
+      workspaceA.workspaceId,
+      "worker-a",
+      0,
+      {
+        baseImageRef: environmentA.imageRef,
+        baseImageDigest: environmentA.imageDigest,
+        imageRef: "team-skill-hub-env:repo-a-r1",
+        imageDigest: "sha256:" + "3".repeat(64),
+        packages: ["libssl-dev"],
+      },
+      now++,
+    );
+
+    context = store.getDagContext(work.workItemId) as any;
+    assert.equal(
+      context.evidence.find((item: any) => item.type === "build" && item.resource === "repo:repo-a")?.stale,
+      true,
+    );
+    assert.equal(
+      context.evidence.find((item: any) => item.type === "build" && item.resource === "repo:repo-b")?.stale,
+      false,
+    );
+    assert.equal(context.facts["review.accepted"], true);
+    assert.equal(context.factRecords.find((item: any) => item.key === "review.accepted")?.stale, false);
+  } finally {
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

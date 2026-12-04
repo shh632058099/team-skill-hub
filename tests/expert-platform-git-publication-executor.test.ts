@@ -196,7 +196,11 @@ test("controlled push is single-ref, idempotent, and rejects conflicting remote 
       commitSha: prepared.commitSha,
       allowedPushRemote: "origin",
     });
-    assert.deepEqual(first, { status: "pushed", remoteCommitSha: prepared.commitSha });
+    assert.deepEqual(first, {
+      status: "pushed",
+      remoteCommitSha: prepared.commitSha,
+      remoteRef: "refs/heads/" + prepared.branchName,
+    });
     assert.equal(git(fixture.remote, ["rev-parse", "refs/heads/" + prepared.branchName]), prepared.commitSha);
 
     const again = await pushGitPublication({
@@ -209,7 +213,11 @@ test("controlled push is single-ref, idempotent, and rejects conflicting remote 
       commitSha: prepared.commitSha,
       allowedPushRemote: "origin",
     });
-    assert.deepEqual(again, { status: "already_pushed", remoteCommitSha: prepared.commitSha });
+    assert.deepEqual(again, {
+      status: "already_pushed",
+      remoteCommitSha: prepared.commitSha,
+      remoteRef: "refs/heads/" + prepared.branchName,
+    });
 
     const conflictingRepo = path.join(fixture.root, "conflict");
     execFileSync("git", ["clone", fixture.remote, conflictingRepo]);
@@ -238,6 +246,67 @@ test("controlled push is single-ref, idempotent, and rejects conflicting remote 
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
+});
+
+test("push failure reconciles a remote ref that already contains the expected commit", async () => {
+  const commitSha = "a".repeat(40);
+  const branchName = "skillhub/work/reconcile-a1";
+  let lsRemoteCalls = 0;
+  const result = await pushGitPublication({
+    workspacePath: "/tmp/repo",
+    repositoryUrl: "/tmp/remote.git",
+    branchName,
+    branchPrefix: "skillhub/work/",
+    defaultBranch: "main",
+    protectedBranches: ["main"],
+    commitSha,
+    allowedPushRemote: "origin",
+    runGit: async (_cwd, args) => {
+      if (args.includes("ls-remote")) {
+        lsRemoteCalls += 1;
+        return lsRemoteCalls === 1
+          ? { stdout: "", stderr: "", code: 0 }
+          : { stdout: `${commitSha}\trefs/heads/${branchName}\n`, stderr: "", code: 0 };
+      }
+      return { stdout: "", stderr: "connection reset", code: 1 };
+    },
+    skipLocalRepositoryValidationForTest: true,
+  });
+  assert.deepEqual(result, {
+    status: "already_pushed",
+    remoteCommitSha: commitSha,
+    remoteRef: "refs/heads/" + branchName,
+  });
+  assert.equal(lsRemoteCalls, 2);
+});
+
+test("push outcome remains unknown when the remote cannot be queried after an ambiguous push", async () => {
+  let lsRemoteCalls = 0;
+  await assert.rejects(
+    () =>
+      pushGitPublication({
+        workspacePath: "/tmp/repo",
+        repositoryUrl: "/tmp/remote.git",
+        branchName: "skillhub/work/unknown-a1",
+        branchPrefix: "skillhub/work/",
+        defaultBranch: "main",
+        protectedBranches: ["main"],
+        commitSha: "b".repeat(40),
+        allowedPushRemote: "origin",
+        runGit: async (_cwd, args) => {
+          if (args.includes("ls-remote")) {
+            lsRemoteCalls += 1;
+            return lsRemoteCalls === 1
+              ? { stdout: "", stderr: "", code: 0 }
+              : { stdout: "", stderr: "network unavailable", code: 128 };
+          }
+          return { stdout: "", stderr: "connection reset", code: 1 };
+        },
+        skipLocalRepositoryValidationForTest: true,
+      }),
+    /PUBLICATION_PUSH_OUTCOME_UNKNOWN/,
+  );
+  assert.equal(lsRemoteCalls, 2);
 });
 
 test("publication push credential stays out of argv, result, and error text", async () => {

@@ -4,6 +4,7 @@ import {
   type DagNode,
   type DagExecution,
   type DagContext,
+  type DagGraph,
   validateGraph,
   readyNodes,
   evaluatePredicate,
@@ -11,6 +12,10 @@ import {
   completion,
   expandResourceEvidenceObligations,
 } from "../src/expert-platform/work-dag.js";
+import {
+  createWorkDagOutputContractSnapshot,
+  workDagOutputContractCompatibilityDigest,
+} from "../src/expert-platform/work-dag-output-contracts.js";
 
 const node = (id: string, kind: DagNode["kind"] = "agent"): DagNode => ({
   id,
@@ -118,6 +123,476 @@ test("workspace evidence alias matches primary repository evidence", () => {
     evaluatePredicate({ kind: "evidence", type: "integration_test" }, primaryContext, [], "workspace"),
     true,
   );
+});
+
+test("a git artifact cannot satisfy a content evidence predicate", () => {
+  const artifactOnly: DagContext = {
+    ...context,
+    subject: "s1",
+    primaryResource: "repo:repo-a",
+    resourceSubjects: { "repo:repo-a": "s1" },
+    artifacts: [{ type: "git_commit", subject: "s1", resource: "repo:repo-a" }],
+  };
+  assert.equal(evaluatePredicate({ kind: "artifact", type: "git_commit" }, artifactOnly, [], "repo:repo-a"), true);
+  assert.equal(evaluatePredicate({ kind: "evidence", type: "build" }, artifactOnly, [], "repo:repo-a"), "unknown");
+});
+
+test("predicate visibility is filtered by contract consumer and canonical scope", () => {
+  const outputContracts = createWorkDagOutputContractSnapshot({
+    graph: {
+      nodes: [
+        { ...node("repo-a-agent"), resource: "repo:repo-a", subject: null, mutates: true },
+        { ...node("repo-a-cr"), kind: "change_request", resource: "repo:repo-a", subject: "subject:a" },
+      ],
+      edges: [],
+    },
+    workflowRequiredEvidence: ["build"],
+  });
+  const scopedContext = {
+    ...context,
+    subject: null,
+    primaryResource: "repo:repo-a",
+    resourceSubjects: { "repo:repo-a": "subject:a", "repo:repo-b": "subject:b" },
+    facts: { "workspace.changed": true, "attempt.latest_succeeded": true },
+    factRecords: [
+      {
+        key: "workspace.changed",
+        value: true,
+        subject: null,
+        resource: "repo:repo-a",
+        stale: false,
+      },
+      {
+        key: "attempt.latest_succeeded",
+        value: true,
+        subject: null,
+        resource: null,
+        sourceExecutionId: "platform-attempt:current",
+        contractVersion: outputContracts.version,
+        contractDigest: outputContracts.facts["attempt.latest_succeeded"]!.digest,
+        sourceKind: "platform_compatibility",
+        stale: false,
+      },
+    ],
+    evidence: [
+      { type: "build", subject: null, resource: "repo:repo-a", passed: true, stale: false },
+      {
+        type: "build",
+        subject: "subject:a",
+        resource: "repo:repo-a",
+        passed: true,
+        stale: false,
+        sourceExecutionId: "execution:build",
+        contractVersion: outputContracts.version,
+        contractDigest: outputContracts.evidence["build"]!.digest,
+      },
+    ],
+    artifacts: [
+      { type: "change_request", subject: null, resource: "repo:repo-a" },
+      {
+        type: "change_request",
+        subject: "subject:a",
+        resource: "repo:repo-a",
+        sourceExecutionId: "execution:change-request",
+        contractVersion: outputContracts.version,
+        contractDigest: outputContracts.artifacts["change_request"]!.digest,
+      },
+    ],
+    outputContracts,
+  } as DagContext & { outputContracts: typeof outputContracts };
+
+  assert.equal(
+    evaluatePredicate(
+      { kind: "fact", key: "workspace.changed", equals: true },
+      scopedContext,
+      [],
+      null,
+      "requirement_satisfaction",
+    ),
+    "unknown",
+  );
+  assert.equal(
+    evaluatePredicate(
+      { kind: "fact", key: "workspace.changed", equals: true },
+      scopedContext,
+      [],
+      "workspace",
+      "requirement_satisfaction",
+    ),
+    "unknown",
+  );
+  const subjectBoundContext: DagContext = {
+    ...scopedContext,
+    factRecords: [
+      {
+        key: "workspace.changed",
+        value: true,
+        subject: "subject:a",
+        resource: "repo:repo-a",
+        sourceExecutionId: "execution:agent",
+        contractVersion: outputContracts.version,
+        contractDigest: outputContracts.facts["workspace.changed"]!.digest,
+        sourceKind: "dag_execution",
+        stale: false,
+      },
+    ],
+  };
+  assert.equal(
+    evaluatePredicate(
+      { kind: "fact", key: "workspace.changed", equals: true },
+      subjectBoundContext,
+      [],
+      "workspace",
+      "requirement_satisfaction",
+    ),
+    true,
+  );
+  assert.equal(
+    evaluatePredicate({ kind: "evidence", type: "build" }, scopedContext, [], null, "requirement_satisfaction"),
+    "unknown",
+  );
+  assert.equal(
+    evaluatePredicate({ kind: "evidence", type: "build" }, scopedContext, [], "workspace", "requirement_satisfaction"),
+    true,
+  );
+  assert.equal(
+    evaluatePredicate(
+      { kind: "artifact", type: "change_request" },
+      scopedContext,
+      [],
+      null,
+      "requirement_satisfaction",
+    ),
+    "unknown",
+  );
+  assert.equal(
+    evaluatePredicate(
+      { kind: "artifact", type: "change_request" },
+      scopedContext,
+      [],
+      "workspace",
+      "requirement_satisfaction",
+    ),
+    true,
+  );
+
+  const attemptContract = outputContracts.facts["attempt.latest_succeeded"]!;
+  assert.equal(
+    evaluatePredicate(
+      { kind: "fact", key: "attempt.latest_succeeded", equals: true },
+      scopedContext,
+      [],
+      "repo:repo-a",
+      "requirement_satisfaction",
+    ),
+    "unknown",
+  );
+  const globalContext = {
+    ...scopedContext,
+    outputContracts: {
+      ...outputContracts,
+      facts: {
+        ...outputContracts.facts,
+        "attempt.latest_succeeded": {
+          ...attemptContract,
+          scope: "global",
+        },
+      },
+    },
+  } as DagContext & { outputContracts: typeof outputContracts };
+  assert.equal(
+    evaluatePredicate(
+      { kind: "fact", key: "attempt.latest_succeeded", equals: true },
+      globalContext,
+      [],
+      "repo:repo-a",
+      "requirement_satisfaction",
+    ),
+    true,
+  );
+});
+
+test("execution-scoped evidence may retain subject provenance without becoming subject-bound", () => {
+  const outputContracts = createWorkDagOutputContractSnapshot({
+    graph: { nodes: [node("agent")], edges: [] },
+    workflowRequiredEvidence: ["expert_result"],
+  });
+  const contract = outputContracts.evidence.expert_result!;
+  const executionContext: DagContext = {
+    ...context,
+    outputContracts,
+    evidence: [
+      {
+        type: "expert_result",
+        subject: "abc",
+        resource: "workspace",
+        passed: true,
+        stale: false,
+        sourceExecutionId: "execution:agent",
+        contractVersion: outputContracts.version,
+        contractDigest: contract.digest,
+      },
+    ],
+  };
+
+  assert.equal(
+    evaluatePredicate(
+      { kind: "evidence", type: "expert_result" },
+      executionContext,
+      [],
+      null,
+      "requirement_satisfaction",
+    ),
+    true,
+  );
+});
+
+test("a prior accepted review remains current when a later DAG no longer declares a review producer", () => {
+  const obligation = {
+    id: "review",
+    condition: { kind: "always" as const },
+    satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
+    resource: "repo:repo-a",
+  };
+  const sourceContracts = createWorkDagOutputContractSnapshot({
+    graph: { nodes: [{ ...node("review"), kind: "review", capability: "review", resource: "repo:repo-a" }], edges: [] },
+    obligations: [obligation],
+  });
+  const currentContracts = createWorkDagOutputContractSnapshot({
+    graph: { nodes: [{ ...node("agent"), kind: "agent", capability: "analysis", resource: "repo:repo-a" }], edges: [] },
+    obligations: [obligation],
+  });
+  const sourceContract = sourceContracts.facts["review.accepted"]!;
+  const currentContract = currentContracts.facts["review.accepted"]!;
+  assert.notEqual(sourceContract.digest, currentContract.digest);
+  assert.equal(
+    workDagOutputContractCompatibilityDigest(sourceContract),
+    workDagOutputContractCompatibilityDigest(currentContract),
+  );
+
+  const reviewContext: DagContext = {
+    ...context,
+    subject: "subject:a",
+    primaryResource: "repo:repo-a",
+    resourceSubjects: { "repo:repo-a": "subject:a" },
+    outputContracts: currentContracts,
+    factRecords: [
+      {
+        key: "review.accepted",
+        value: true,
+        subject: "subject:a",
+        resource: "repo:repo-a",
+        sourceExecutionId: "execution:review",
+        contractVersion: sourceContracts.version,
+        contractDigest: sourceContract.digest,
+        requirementSemanticsDigest: "pinned-requirement-semantics",
+        relevantPolicyDigest: "pinned-policy",
+        sourceKind: "dag_execution",
+        stale: false,
+      },
+    ],
+  };
+
+  assert.equal(
+    evaluatePredicate(
+      { kind: "fact", key: "review.accepted", equals: true },
+      reviewContext,
+      [],
+      "workspace",
+      "requirement_satisfaction",
+    ),
+    true,
+  );
+});
+
+test("evidence and artifact predicates reject stale or version-mismatched records", () => {
+  const outputContracts = createWorkDagOutputContractSnapshot({
+    graph: {
+      nodes: [
+        { ...node("build"), kind: "verification", capability: "build", resource: "repo:repo-a", subject: "subject:a" },
+        { ...node("cr"), kind: "change_request", capability: "create", resource: "repo:repo-a", subject: "subject:a" },
+      ],
+      edges: [],
+    },
+    workflowRequiredEvidence: ["build"],
+  });
+  const evidenceContract = outputContracts.evidence.build!;
+  const artifactContract = outputContracts.artifacts.change_request!;
+  const staleContext = {
+    ...context,
+    subject: "subject:a",
+    primaryResource: "repo:repo-a",
+    resourceSubjects: { "repo:repo-a": "subject:a" },
+    evidence: [
+      {
+        type: "build",
+        subject: "subject:a",
+        resource: "repo:repo-a",
+        passed: true,
+        stale: false,
+        sourceExecutionId: "execution:build",
+        contractVersion: "older-contract-version",
+        contractDigest: evidenceContract.digest,
+      },
+    ],
+    artifacts: [
+      {
+        type: "change_request",
+        subject: "subject:a",
+        resource: "repo:repo-a",
+        stale: true,
+        sourceExecutionId: "execution:change-request",
+        contractVersion: outputContracts.version,
+        contractDigest: "older-contract-digest",
+      },
+    ],
+    outputContracts,
+  } as DagContext & { outputContracts: typeof outputContracts };
+
+  assert.equal(
+    evaluatePredicate({ kind: "evidence", type: "build" }, staleContext, [], undefined, "requirement_satisfaction"),
+    "unknown",
+  );
+  assert.equal(
+    evaluatePredicate(
+      { kind: "artifact", type: "change_request" },
+      staleContext,
+      [],
+      undefined,
+      "requirement_satisfaction",
+    ),
+    "unknown",
+  );
+
+  const currentContext = {
+    ...staleContext,
+    evidence: [{ ...staleContext.evidence[0]!, contractVersion: outputContracts.version }],
+    artifacts: [{ ...staleContext.artifacts[0]!, stale: false, contractDigest: artifactContract.digest }],
+  };
+  assert.equal(
+    evaluatePredicate({ kind: "evidence", type: "build" }, currentContext, [], undefined, "requirement_satisfaction"),
+    true,
+  );
+  assert.equal(
+    evaluatePredicate(
+      { kind: "artifact", type: "change_request" },
+      currentContext,
+      [],
+      undefined,
+      "requirement_satisfaction",
+    ),
+    true,
+  );
+});
+
+test("edge predicates read the source resource rather than the destination resource", () => {
+  const outputContracts = createWorkDagOutputContractSnapshot({
+    graph: {
+      nodes: [
+        { ...node("source"), resource: "repo:repo-a", subject: null, mutates: true },
+        { ...node("destination"), resource: "repo:repo-b", subject: null },
+      ],
+      edges: [{ from: "source", to: "destination" }],
+    },
+  });
+  const graph = {
+    nodes: [
+      { ...node("source"), resource: "repo:repo-a", subject: null, mutates: true },
+      { ...node("destination"), resource: "repo:repo-b", subject: null },
+    ],
+    edges: [
+      {
+        from: "source",
+        to: "destination",
+        predicate: { kind: "fact" as const, key: "workspace.changed", equals: true },
+      },
+    ],
+  };
+  const scopedContext = {
+    ...context,
+    subject: "resources:composite",
+    primaryResource: "repo:repo-a",
+    resourceSubjects: { "repo:repo-a": "subject:a", "repo:repo-b": "subject:b" },
+    facts: { "workspace.changed": true },
+    factRecords: [
+      {
+        key: "workspace.changed",
+        value: true,
+        subject: "subject:a",
+        resource: "repo:repo-a",
+        sourceExecutionId: "execution:agent",
+        contractVersion: outputContracts.version,
+        contractDigest: outputContracts.facts["workspace.changed"]!.digest,
+        sourceKind: "dag_execution",
+        stale: false,
+      },
+    ],
+    outputContracts,
+  } as DagContext & { outputContracts: typeof outputContracts };
+  assert.deepEqual(
+    readyNodes(graph, [execution("source", "succeeded")], scopedContext).map((item) => item.id),
+    ["destination"],
+  );
+});
+
+test("resource evidence expansion uses pinned authorized resources, never planner graph resources", () => {
+  const obligation = {
+    id: "required-build",
+    condition: { kind: "always" as const },
+    satisfaction: { kind: "evidence" as const, type: "build" },
+  };
+  const untrustedGraph: DagGraph = {
+    nodes: [
+      { ...node("repo-a"), resource: "repo:repo-a", mutates: true },
+      { ...node("repo-b"), resource: "repo:repo-b", mutates: true },
+    ],
+    edges: [],
+  };
+
+  assert.deepEqual(expandResourceEvidenceObligations([obligation], untrustedGraph, []), [obligation]);
+  const authorized = expandResourceEvidenceObligations([obligation], untrustedGraph, ["repo:repo-b", "repo:repo-a"]);
+  assert.deepEqual(
+    authorized.map((item) => item.resource),
+    ["repo:repo-a", "repo:repo-b"],
+  );
+});
+
+test("obligationState distinguishes inactive, satisfied, unresolved condition and missing satisfaction", async () => {
+  const { obligationState } = await import("../src/expert-platform/work-dag.js");
+  assert.equal(typeof obligationState, "function");
+
+  const obligation = {
+    id: "conditional-review",
+    condition: { kind: "fact" as const, key: "workspace.changed", equals: true },
+    satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
+  };
+  const satisfactionAlreadyTrue: DagContext = {
+    ...context,
+    facts: { "review.accepted": true },
+  };
+  assert.equal(obligationState(obligation, satisfactionAlreadyTrue), "unresolved_condition");
+  assert.equal(completion([obligation], [], satisfactionAlreadyTrue).ready, false);
+
+  const conditionFalse: DagContext = {
+    ...context,
+    facts: { "workspace.changed": false, "review.accepted": false },
+  };
+  assert.equal(obligationState(obligation, conditionFalse), "inactive");
+  assert.equal(completion([obligation], [], conditionFalse).ready, true);
+
+  const conditionTrueButUnsatisfied: DagContext = {
+    ...context,
+    facts: { "workspace.changed": true, "review.accepted": false },
+  };
+  assert.equal(obligationState(obligation, conditionTrueButUnsatisfied), "missing_satisfaction");
+  assert.equal(completion([obligation], [], conditionTrueButUnsatisfied).ready, false);
+
+  const bothTrue: DagContext = {
+    ...context,
+    facts: { "workspace.changed": true, "review.accepted": true },
+  };
+  assert.equal(obligationState(obligation, bothTrue), "satisfied");
+  assert.equal(completion([obligation], [], bothTrue).ready, true);
 });
 
 test("evidence predicates fail closed on stale or wrong-subject results", () => {

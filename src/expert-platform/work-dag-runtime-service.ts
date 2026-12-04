@@ -280,27 +280,75 @@ export class WorkDagRuntime {
     );
   }
 
+  private async reconcileManualReplanRequest(
+    workItemId: string,
+    principalId: string,
+    scope: string,
+    request: ReturnType<WorkOrchestrationStore["listDagReplanRequests"]>[number],
+    inFlight: boolean,
+    now: number,
+  ): Promise<boolean> {
+    if (inFlight) return false;
+    const changed = await this.replan(workItemId, principalId, scope, "manual", now);
+    const proposal = this.store
+      .listDagProposals(workItemId)
+      .filter((candidate) => candidate.reasonCode === "manual" && candidate.createdAt >= request.createdAt)
+      .at(-1);
+    const after = this.store.getWorkInternal(workItemId);
+    const terminalPolicyRejection =
+      after.status === "blocked" &&
+      (after.blockedReason === "DAG_REPLAN_NOT_ALLOWED" || after.blockedReason === "DAG_REPLAN_LIMIT_REACHED");
+
+    if (proposal && proposal.status !== "stale") {
+      if (
+        after.status === "blocked" &&
+        (proposal.status === "accepted" || proposal.status === "noop") &&
+        after.currentDagRevision > 0
+      ) {
+        this.store.resumeBlockedWork(workItemId, principalId, scope, after.stateRevision, "queued", now, undefined, {
+          recordBlockerResolved: false,
+          consumeReplanRequest: { requestId: request.requestId, proposalId: proposal.proposalId },
+        });
+      } else {
+        this.store.consumeDagReplanRequest(request.requestId, proposal.proposalId, now);
+      }
+    } else if (terminalPolicyRejection) {
+      this.store.consumeDagReplanRequest(request.requestId, null, now);
+    }
+    return changed;
+  }
+
   async reconcileWork(workItemId: string, principalId: string, scope: string, now = Date.now()): Promise<boolean> {
     let work = this.store.getWork(workItemId, principalId, scope);
     const workflow = this.store.getWorkflow(work.workflowId, work.workflowVersion);
     if (work.orchestrationEngine !== "dynamic-dag" || TERMINAL.has(work.status)) return false;
-    if (work.status === "blocked") return false;
+    let manualRequest = this.store.listDagReplanRequests(workItemId).find((request) => request.state === "pending");
+    if (work.status === "blocked" && !manualRequest) return false;
 
     if (work.currentRequirementRevision === 0) {
       this.store.ensureRequirementSnapshot(workItemId, now);
       return true;
     }
 
-    // Recover a durable intent that was claimed before the process crashed but before
-    // the external executor was entered. No new execution generation is created.
-    if (await this.scheduler.recoverOne(workItemId, principalId, scope, this.ownerId, now)) return true;
+    // A blocked Work may only resume through an explicit manual re-plan request.
+    // Do not recover or reconcile side effects while its blocked state is authoritative.
+    if (work.status !== "blocked") {
+      // Recover a durable intent that was claimed before the process crashed but before
+      // the external executor was entered. No new execution generation is created.
+      if (await this.scheduler.recoverOne(workItemId, principalId, scope, this.ownerId, now)) return true;
 
-    // Reconcile a previously dispatched asynchronous/external action before scheduling
-    // any new mutation. This also performs lease/fence handoff after restart.
-    if (await this.scheduler.reconcileOne(workItemId, principalId, scope, this.ownerId, now)) return true;
+      // Reconcile a previously dispatched asynchronous/external action before scheduling
+      // any new mutation. This also performs lease/fence handoff after restart.
+      if (await this.scheduler.reconcileOne(workItemId, principalId, scope, this.ownerId, now)) return true;
+    }
 
     work = this.store.getWork(workItemId, principalId, scope);
+    manualRequest = this.store.listDagReplanRequests(workItemId).find((request) => request.state === "pending");
+    if (work.status === "blocked" && !manualRequest) return false;
     if (work.currentDagRevision === 0) {
+      if (manualRequest) {
+        return this.reconcileManualReplanRequest(workItemId, principalId, scope, manualRequest, false, now);
+      }
       return this.replan(workItemId, principalId, scope, "initial", now);
     }
 
@@ -308,6 +356,7 @@ export class WorkDagRuntime {
     const currentExecutions = latestCurrentExecutions(revision.graph.nodes, this.store.listDagExecutions(workItemId));
     const unknown = [...currentExecutions.values()].find((execution) => execution.state === "external_outcome_unknown");
     if (unknown) {
+      if (work.status === "blocked") return false;
       const scopedEvaluation = this.store.evaluateDagCompletion(workItemId);
       if (scopedEvaluation.readyNodeIds.length > 0) {
         try {
@@ -345,23 +394,8 @@ export class WorkDagRuntime {
     const inFlight = [...currentExecutions.values()].some(
       (execution) => execution.state === "claimed" || execution.state === "running",
     );
-    const manualRequest = this.store.listDagReplanRequests(workItemId).find((request) => request.state === "pending");
     if (manualRequest) {
-      if (inFlight) return false;
-      const beforeProposalIds = new Set(this.store.listDagProposals(workItemId).map((proposal) => proposal.proposalId));
-      const changed = await this.replan(workItemId, principalId, scope, "manual", now);
-      const proposal = this.store
-        .listDagProposals(workItemId)
-        .filter((candidate) => candidate.reasonCode === "manual" && !beforeProposalIds.has(candidate.proposalId))
-        .at(-1);
-      const after = this.store.getWorkInternal(workItemId);
-      const terminalPolicyRejection =
-        after.status === "blocked" &&
-        (after.blockedReason === "DAG_REPLAN_NOT_ALLOWED" || after.blockedReason === "DAG_REPLAN_LIMIT_REACHED");
-      if (proposal || terminalPolicyRejection) {
-        this.store.consumeDagReplanRequest(manualRequest.requestId, proposal?.proposalId ?? null, now);
-      }
-      return changed;
+      return this.reconcileManualReplanRequest(workItemId, principalId, scope, manualRequest, inFlight, now);
     }
     const blockerResolved = this.store
       .listDagFacts(workItemId)
@@ -556,18 +590,35 @@ export class WorkDagRuntime {
     }
     let evaluation = this.store.evaluateDagCompletion(workItemId);
     if (evaluation.ready) {
-      work = this.store.getWork(workItemId, principalId, scope);
-      this.store.completeDagWork(
-        workItemId,
-        principalId,
-        scope,
-        work.stateRevision,
-        work.currentDagRevision,
-        work.currentRequirementRevision,
-        work.currentSubjectRevision,
-        now,
-      );
-      return true;
+      const completeWithEvaluation = (snapshot: typeof evaluation): void => {
+        const currentWork = this.store.getWork(workItemId, principalId, scope);
+        this.store.completeDagWork(
+          workItemId,
+          principalId,
+          scope,
+          currentWork.stateRevision,
+          currentWork.currentDagRevision,
+          currentWork.currentRequirementRevision,
+          currentWork.currentSubjectRevision,
+          now,
+          snapshot.environmentDigest,
+        );
+      };
+      try {
+        completeWithEvaluation(evaluation);
+        return true;
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== "STALE_DAG_COMPLETION") throw error;
+        evaluation = this.store.evaluateDagCompletion(workItemId);
+        if (!evaluation.ready) return false;
+        try {
+          completeWithEvaluation(evaluation);
+          return true;
+        } catch (retryError) {
+          if (retryError instanceof Error && retryError.message === "STALE_DAG_COMPLETION") return false;
+          throw retryError;
+        }
+      }
     }
 
     if (evaluation.readyNodeIds.length > 0) {

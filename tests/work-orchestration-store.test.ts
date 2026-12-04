@@ -19,6 +19,18 @@ function withStore(run: (store: WorkOrchestrationStore, file: string) => void) {
   }
 }
 
+function markWorkAsLegacy(file: string, workItemId: string) {
+  const db = new DatabaseSync(file);
+  try {
+    const changed = db
+      .prepare("UPDATE work_items SET orchestration_engine='legacy-single-node' WHERE work_item_id=?")
+      .run(workItemId);
+    assert.equal(changed.changes, 1);
+  } finally {
+    db.close();
+  }
+}
+
 test("workflow list exposes all versioned definitions in stable order", () => {
   withStore((store) => {
     const base = store.getWorkflow("code-fix-default").definition;
@@ -222,6 +234,245 @@ test("reopen backfills pre-cutover Work as legacy while all post-cutover Work is
     assert.equal(newWork.orchestrationEngine, "dynamic-dag");
     reopened.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("schema upgrade preserves in-flight Dynamic DAG execution while legacy unbound outputs remain audit-only", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-output-schema-upgrade-"));
+  const file = path.join(dir, "runtime.db");
+  let store: WorkOrchestrationStore | null = new WorkOrchestrationStore(file);
+  try {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-output-schema",
+      sourceType: "mcp",
+      title: "Legacy outputs",
+      description: "migrate historical output rows without trusting them",
+      workflowId: "investigation",
+      repositoryId: "repo-a",
+    });
+    store.ensureRequirementSnapshot(work.workItemId, 1);
+    const plannerInput = store.getDagPlannerInput(work.workItemId);
+    const proposal = store.submitDagProposal(
+      {
+        workItemId: work.workItemId,
+        principalId: "alice",
+        scope: "team-a",
+        expectedWorkRevision: plannerInput.frozen.workRevision,
+        expectedDagRevision: 0,
+        expectedRequirementRevision: plannerInput.frozen.requirementRevision,
+        plannerIdentity: "migration-test",
+        plannerVersion: "1",
+        plannerInputDigest: plannerInput.digest,
+        reasonCode: "initial",
+        graph: {
+          nodes: [
+            {
+              id: "agent",
+              kind: "agent",
+              capability: "analysis",
+              subject: null,
+              resource: "workspace",
+              mutates: false,
+              requirements: [],
+            },
+          ],
+          edges: [],
+        },
+      },
+      2,
+    );
+    assert.equal(proposal.status, "accepted");
+    const beforeUpgrade = store.getWorkInternal(work.workItemId);
+    const claimed = store.claimDagNode(
+      work.workItemId,
+      "alice",
+      "team-a",
+      "agent",
+      "worker-1",
+      beforeUpgrade.stateRevision,
+      1,
+      3,
+      1000,
+    );
+    const running = store.startDagNodeExecution(claimed.nodeExecutionId, "worker-1", claimed.fence, 4);
+    store.close();
+    store = null;
+
+    const legacyDb = new DatabaseSync(file);
+    try {
+      legacyDb
+        .prepare(
+          "INSERT INTO work_dag_facts(fact_id,work_item_id,fact_key,value_json,subject_revision,resource_identity,source_execution_id,contract_version,contract_digest,requirement_semantics_digest,relevant_policy_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          "legacy-fact-1",
+          work.workItemId,
+          "review.accepted",
+          "true",
+          "subject-v1",
+          "repo:repo-a",
+          "legacy-execution",
+          "output-contract@1",
+          "legacy-contract",
+          "legacy-requirements",
+          "legacy-policy",
+          10,
+        );
+      legacyDb
+        .prepare(
+          "INSERT INTO work_dag_evidence(evidence_id,work_item_id,evidence_type,passed,subject_revision,resource_identity,verifier_identity,artifact_ref,source_execution_id,requirement_semantics_digest,contract_version,contract_digest,relevant_policy_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          "legacy-evidence-1",
+          work.workItemId,
+          "unit_test",
+          1,
+          "subject-v1",
+          "repo:repo-a",
+          "legacy-verifier",
+          null,
+          "legacy-execution",
+          "legacy-requirements",
+          "output-contract@1",
+          "legacy-contract",
+          "legacy-policy",
+          11,
+        );
+      legacyDb
+        .prepare(
+          "INSERT INTO work_dag_artifacts(artifact_id,work_item_id,artifact_type,artifact_ref,subject_revision,resource_identity,source_execution_id,contract_version,contract_digest,requirement_semantics_digest,relevant_policy_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          "legacy-artifact-1",
+          work.workItemId,
+          "report",
+          "artifact://legacy-report",
+          "subject-v1",
+          "repo:repo-a",
+          "legacy-execution",
+          "output-contract@1",
+          "legacy-contract",
+          "legacy-requirements",
+          "legacy-policy",
+          12,
+        );
+
+      legacyDb.exec(
+        [
+          "ALTER TABLE work_requirement_snapshots DROP COLUMN policy_context_json;",
+          "ALTER TABLE work_dag_revisions DROP COLUMN output_contract_snapshot_json;",
+          "ALTER TABLE work_dag_executions DROP COLUMN bound_requirement_revision;",
+          "ALTER TABLE work_dag_facts DROP COLUMN resource_identity;",
+          "ALTER TABLE work_dag_facts DROP COLUMN contract_version;",
+          "ALTER TABLE work_dag_facts DROP COLUMN contract_digest;",
+          "ALTER TABLE work_dag_facts DROP COLUMN requirement_semantics_digest;",
+          "ALTER TABLE work_dag_facts DROP COLUMN relevant_policy_digest;",
+          "ALTER TABLE work_dag_evidence DROP COLUMN resource_identity;",
+          "ALTER TABLE work_dag_evidence DROP COLUMN requirement_semantics_digest;",
+          "ALTER TABLE work_dag_evidence DROP COLUMN contract_version;",
+          "ALTER TABLE work_dag_evidence DROP COLUMN contract_digest;",
+          "ALTER TABLE work_dag_evidence DROP COLUMN relevant_policy_digest;",
+          "ALTER TABLE work_dag_artifacts DROP COLUMN resource_identity;",
+          "ALTER TABLE work_dag_artifacts DROP COLUMN contract_version;",
+          "ALTER TABLE work_dag_artifacts DROP COLUMN contract_digest;",
+          "ALTER TABLE work_dag_artifacts DROP COLUMN requirement_semantics_digest;",
+          "ALTER TABLE work_dag_artifacts DROP COLUMN relevant_policy_digest;",
+        ].join("\n"),
+      );
+    } finally {
+      legacyDb.close();
+    }
+
+    store = new WorkOrchestrationStore(file);
+    const snapshot = store.getRequirementSnapshot(work.workItemId);
+    assert.equal(store.getWorkInternal(work.workItemId).currentDagRevision, 1);
+    assert.equal(store.getDagRevision(work.workItemId, 1).outputContractSnapshot, null);
+    const inFlight = store.listDagExecutions(work.workItemId);
+    assert.equal(inFlight.length, 1);
+    assert.equal(inFlight[0]?.nodeExecutionId, running.nodeExecutionId);
+    assert.equal(inFlight[0]?.state, "running");
+    assert.throws(() => {
+      const current = store!.getWorkInternal(work.workItemId);
+      store!.claimDagNode(work.workItemId, "alice", "team-a", "agent", "worker-2", current.stateRevision, 1, 5, 1000);
+    }, /DAG_NODE_NOT_PENDING/);
+    assert.equal(snapshot.policyContext, null);
+    assert.ok(snapshot.policyContextDigest);
+
+    const fact = store.listDagFacts(work.workItemId)[0]!;
+    assert.equal(fact.value, true);
+    assert.equal(fact.resourceIdentity, null);
+    assert.equal(fact.contractVersion, "");
+    assert.equal(fact.contractDigest, "");
+    assert.equal(fact.requirementSemanticsDigest, "");
+    assert.equal(fact.relevantPolicyDigest, "");
+
+    const evidence = store.listDagEvidence(work.workItemId)[0]!;
+    assert.equal(evidence.passed, true);
+    assert.equal(evidence.resourceIdentity, null);
+    assert.equal(evidence.contractVersion, "");
+    assert.equal(evidence.contractDigest, "");
+    assert.equal(evidence.requirementSemanticsDigest, "");
+    assert.equal(evidence.relevantPolicyDigest, "");
+
+    const artifact = store.listDagArtifacts(work.workItemId)[0]!;
+    assert.equal(artifact.ref, "artifact://legacy-report");
+    assert.equal(artifact.resourceIdentity, null);
+    assert.equal(artifact.contractVersion, "");
+    assert.equal(artifact.contractDigest, "");
+    assert.equal(artifact.requirementSemanticsDigest, "");
+    assert.equal(artifact.relevantPolicyDigest, "");
+
+    const context = store.getDagContext(work.workItemId);
+    assert.equal(context.factRecords?.find((item) => item.factId === "legacy-fact-1")?.stale, true);
+    assert.equal(context.facts["review.accepted"], undefined);
+    assert.equal(context.evidence.find((item) => item.type === "unit_test")?.stale, true);
+    assert.equal(context.artifacts.find((item) => item.artifactId === "legacy-artifact-1")?.stale, true);
+    assert.ok(store.getDagPlannerInput(work.workItemId).frozen.factsDigest);
+
+    const migratedDb = new DatabaseSync(file);
+    try {
+      const requiredColumns: Record<string, string[]> = {
+        work_requirement_snapshots: ["policy_context_json"],
+        work_dag_revisions: ["output_contract_snapshot_json"],
+        work_dag_executions: ["bound_requirement_revision"],
+        work_dag_facts: [
+          "resource_identity",
+          "contract_version",
+          "contract_digest",
+          "requirement_semantics_digest",
+          "relevant_policy_digest",
+        ],
+        work_dag_evidence: [
+          "resource_identity",
+          "contract_version",
+          "contract_digest",
+          "requirement_semantics_digest",
+          "relevant_policy_digest",
+        ],
+        work_dag_artifacts: [
+          "resource_identity",
+          "contract_version",
+          "contract_digest",
+          "requirement_semantics_digest",
+          "relevant_policy_digest",
+        ],
+      };
+      for (const [table, expected] of Object.entries(requiredColumns)) {
+        const columns = new Set(
+          (migratedDb.prepare("PRAGMA table_info(" + table + ")").all() as Array<{ name: string }>).map(
+            (row) => row.name,
+          ),
+        );
+        for (const column of expected) assert.ok(columns.has(column), table + "." + column + " should be migrated");
+      }
+    } finally {
+      migratedDb.close();
+    }
+  } finally {
+    store?.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -1603,7 +1854,7 @@ test("review and approval reject stale subject revisions", () => {
 });
 
 test("completion gate requires current evidence and accepted review", () => {
-  withStore((store) => {
+  withStore((store, file) => {
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
@@ -1612,6 +1863,7 @@ test("completion gate requires current evidence and accepted review", () => {
       title: "Gate",
       description: "complete only with proof and review",
     });
+    markWorkAsLegacy(file, work.workItemId);
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
       reason: "initial",
       expertId: "ota",
@@ -1723,7 +1975,7 @@ test("completion gate rejects failed and stale required verification evidence", 
 });
 
 test("new authoritative verification binding stales older evidence for the same subject", () => {
-  withStore((store) => {
+  withStore((store, file) => {
     const base = store.getWorkflow("code-fix-default", 1).definition;
     store.putWorkflow("binding-stale", 1, {
       ...structuredClone(base),
@@ -1743,6 +1995,7 @@ test("new authoritative verification binding stales older evidence for the same 
       description: "latest authoritative verification context wins",
       workflowId: "binding-stale",
     });
+    markWorkAsLegacy(file, work.workItemId);
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
       reason: "initial",
       expertId: "ota",
@@ -2193,7 +2446,7 @@ test("legacy humanReview workflow shape normalizes to required review", () => {
   });
 });
 
-function createApprovalGatedWork(store: WorkOrchestrationStore, idempotencyKey: string) {
+function createApprovalGatedWork(store: WorkOrchestrationStore, file: string, idempotencyKey: string) {
   const base = store.getWorkflow("code-fix-default").definition;
   const workflowId = "approval-gated-" + idempotencyKey;
   store.putWorkflow(workflowId, 1, {
@@ -2212,6 +2465,7 @@ function createApprovalGatedWork(store: WorkOrchestrationStore, idempotencyKey: 
     description: "require exact current approval",
     workflowId,
   });
+  markWorkAsLegacy(file, work.workItemId);
   const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
     reason: "initial",
     expertId: "ota",
@@ -2241,8 +2495,8 @@ function createApprovalGatedWork(store: WorkOrchestrationStore, idempotencyKey: 
 }
 
 test("completion gate requires current work_completion approval after accepted review", () => {
-  withStore((store) => {
-    const setup = createApprovalGatedWork(store, "approval-gate-review-first");
+  withStore((store, file) => {
+    const setup = createApprovalGatedWork(store, file, "approval-gate-review-first");
     store.submitReviewDecision(setup.workItemId, "alice", "team-a", {
       expectedRevision: setup.current.stateRevision,
       subjectRevision: setup.subject,
@@ -2285,8 +2539,8 @@ test("completion gate requires current work_completion approval after accepted r
 });
 
 test("approval without review is insufficient and becomes stale after subject revision changes", () => {
-  withStore((store) => {
-    const setup = createApprovalGatedWork(store, "approval-gate-approval-first");
+  withStore((store, file) => {
+    const setup = createApprovalGatedWork(store, file, "approval-gate-approval-first");
     store.recordApproval(setup.workItemId, "alice", "team-a", {
       expectedRevision: setup.current.stateRevision,
       actor: "alice",
@@ -2321,7 +2575,7 @@ test("approval without review is insufficient and becomes stale after subject re
 });
 
 test("new WorkAttempt invalidates prior attempt evidence even when subject revision is unchanged", () => {
-  withStore((store) => {
+  withStore((store, file) => {
     const base = store.getWorkflow("code-fix-default").definition;
     store.putWorkflow("attempt-bound-evidence", 1, {
       ...structuredClone(base),
@@ -2340,6 +2594,7 @@ test("new WorkAttempt invalidates prior attempt evidence even when subject revis
       description: "evidence belongs to latest attempt",
       workflowId: "attempt-bound-evidence",
     });
+    markWorkAsLegacy(file, work.workItemId);
     const first = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
       reason: "initial",
       expertId: "ota",
@@ -2395,8 +2650,8 @@ test("new WorkAttempt invalidates prior attempt evidence even when subject revis
 });
 
 test("work completion approval is bound to the latest succeeded WorkAttempt", () => {
-  withStore((store) => {
-    const setup = createApprovalGatedWork(store, "approval-attempt-binding");
+  withStore((store, file) => {
+    const setup = createApprovalGatedWork(store, file, "approval-attempt-binding");
     store.submitReviewDecision(setup.workItemId, "alice", "team-a", {
       expectedRevision: setup.current.stateRevision,
       subjectRevision: setup.subject,
@@ -2520,6 +2775,7 @@ test("publication-required workflow gates completion on exact pushed artifact ev
       description: "Publish exact branch",
       workflowId: "publication-gate",
     });
+    markWorkAsLegacy(file, work.workItemId);
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
       reason: "initial",
       expertId: "ota",
@@ -2534,6 +2790,7 @@ test("publication-required workflow gates completion on exact pushed artifact ev
     const sourceSubject = "workspace:" + "a".repeat(64);
     work = store.getWork(work.workItemId, "alice", "team-a");
     work = store.setCurrentSubjectRevision(work.workItemId, "alice", "team-a", work.stateRevision, sourceSubject, 100);
+    assert.equal(store.getDagContext(work.workItemId).facts["workspace.changed"], true);
     store.recordEvidence(work.workItemId, "alice", "team-a", {
       workAttemptId: attempt.workAttemptId,
       type: "expert_result",
@@ -2699,6 +2956,7 @@ test("code-change completion waits for change-request evidence after branch publ
       description: "Require branch and MR",
       workflowId: "bug-fix",
     });
+    markWorkAsLegacy(file, work.workItemId);
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
       reason: "initial",
       expertId: "ota",

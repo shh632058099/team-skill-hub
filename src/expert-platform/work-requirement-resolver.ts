@@ -33,8 +33,14 @@ const DELIVERY_DISCUSSION =
   /\b(?:whether|if)\b.{0,40}\b(?:warranted|needed|necessary|appropriate)\b|是否.{0,30}(?:需要|必要|应该|合适)/i;
 const DELIVERY_NEGATION =
   /\b(?:do\s+not|don't|must\s+not|shall\s+not|never|without)\b.{0,40}\b(?:create|open|submit|raise|publish|push)\b|(?:不要|不得|禁止|无需|不需要).{0,30}(?:创建|提交|发起|发布|推送|提)/i;
-const DELIVERY_UNCONDITIONAL =
+const CHANGE_UNCONDITIONAL =
   /\balways\b|\bregardless\s+of\b|\beven\s+if\b.{0,50}\b(?:no|without)\b.{0,20}\b(?:code\s+)?changes?\b|无论.{0,30}(?:是否)?(?:有)?(?:代码)?(?:修改|改动)|即使.{0,30}(?:没有|无)(?:代码)?(?:修改|改动)/i;
+const EVIDENCE_ON_CHANGE =
+  /\b(?:if|when)\b.{0,40}\b(?:(?:code|source)\s+)?(?:changes?|modified|updated)\b|\bafter\b.{0,30}\b(?:code\s+)?changes?\b|(?:若|如果|如|当).{0,24}(?:代码)?(?:修改|改动|变更)|(?:代码)?(?:修改|改动|变更)后/i;
+const REQUIRED_MUTATION =
+  /\b(?:must|shall)\b.{0,80}\b(?:(?:make|apply|perform|produce|create)\b.{0,40}\b(?:code|source|file|files|change|changes)\b|(?:modify|edit|update)\b.{0,40}\b(?:code|source|file|files)\b)|(?:必须|务必).{0,80}(?:(?:实际)?(?:产生|进行|完成|做|作出|实施).{0,40}(?:文件|代码)?(?:修改|改动|变更)|(?:修改|改动|变更|编辑|更新)(?:文件|代码)?)/i;
+const ORCHESTRATION_OWNERSHIP_DIRECTIVE =
+  /(?:Team\s*Skill\s*Hub|TeamSkillHub).{0,40}\bDAG\b.{0,40}(?:execute|run|own|handle|执行|处理|完成)|(?:由|通过|via|through|owned\s+by).{0,30}(?:Team\s*Skill\s*Hub|TeamSkillHub).{0,30}\bDAG\b/i;
 
 function resolveDeliveryIntent(clause: string): DeliveryIntent | null {
   const hasPublicationTerm = PUBLICATION_TERM.test(clause);
@@ -47,7 +53,7 @@ function resolveDeliveryIntent(clause: string): DeliveryIntent | null {
   return {
     publication: hasPublicationTerm || changeRequest,
     changeRequest,
-    condition: DELIVERY_UNCONDITIONAL.test(clause) ? "always" : "on_change",
+    condition: CHANGE_UNCONDITIONAL.test(clause) ? "always" : "on_change",
   };
 }
 
@@ -142,14 +148,30 @@ export function resolveWorkIntentDeterministically(originalRequest: string): Res
       continue;
     }
 
-    if (!HARD_MARKER.test(clause)) continue;
     const evidenceMatches = EVIDENCE_PATTERNS.filter(([, pattern]) => pattern.test(clause)).map(([type]) => type);
+    if (ORCHESTRATION_OWNERSHIP_DIRECTIVE.test(clause) && evidenceMatches.length === 0) continue;
+    if (!HARD_MARKER.test(clause)) continue;
+    const requiresMutation = REQUIRED_MUTATION.test(clause);
+    if (requiresMutation && !seenFacts.has("workspace.changed")) {
+      seenFacts.add("workspace.changed");
+      requirements.push({
+        id: "user:intent:workspace_changed",
+        source: "user",
+        strength: "required",
+        condition: { kind: "always" },
+        satisfaction: { kind: "fact", key: "workspace.changed", equals: true },
+      });
+    }
     const matched = EXECUTION_MARKER.test(clause) ? evidenceMatches : [];
     if (evidenceMatches.some((type) => evidenceIsNegated(clause, type))) {
       addUnresolved(clause, "UNSUPPORTED_NEGATED_REQUIREMENT");
       continue;
     }
     if (matched.length) {
+      const evidenceCondition =
+        EVIDENCE_ON_CHANGE.test(clause) && !CHANGE_UNCONDITIONAL.test(clause)
+          ? ({ kind: "fact", key: "workspace.changed", equals: true } as const)
+          : ({ kind: "always" } as const);
       for (const evidenceType of matched) {
         if (seenEvidence.has(evidenceType)) continue;
         seenEvidence.add(evidenceType);
@@ -157,18 +179,18 @@ export function resolveWorkIntentDeterministically(originalRequest: string): Res
           id: "user:intent:" + evidenceType,
           source: "user",
           strength: "required",
-          condition: { kind: "always" },
+          condition: evidenceCondition,
           satisfaction: { kind: "evidence", type: evidenceType },
         });
       }
       continue;
     }
-    addUnresolved(clause, "UNSUPPORTED_TYPED_REQUIREMENT");
+    if (!requiresMutation) addUnresolved(clause, "UNSUPPORTED_TYPED_REQUIREMENT");
   }
 
   return {
     resolverIdentity: "builtin-intent-resolver",
-    resolverVersion: "typed-v8",
+    resolverVersion: "typed-v11",
     originalRequest: request,
     originalRequestDigest: stableDigest(request),
     requirements,

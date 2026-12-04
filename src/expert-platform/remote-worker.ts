@@ -1,5 +1,5 @@
 import type { Claim } from "./task-store.js";
-import type { VerificationEvidenceResult } from "./verification-policy.js";
+import type { ExecutionEnvironmentBinding, VerificationEvidenceResult } from "./verification-policy.js";
 import type { WorkspaceChangeSummary } from "./workspace-change-summary.js";
 import { agentFailureReason, type AgentExecutionOutcome } from "./agent-execution-outcome.js";
 import { safeExecutorFailureCode } from "./executor-failure.js";
@@ -17,6 +17,7 @@ export type WorkerExecutionResult = {
   verificationResults?: VerificationEvidenceResult[];
   workspaceChangeSummary?: WorkspaceChangeSummary;
   runtimeSessionId?: string;
+  executionEnvironment?: ExecutionEnvironmentBinding;
   executionOutcome?: AgentExecutionOutcome;
 };
 
@@ -50,6 +51,7 @@ export interface RemoteWorkerClient {
     verificationResults?: VerificationEvidenceResult[],
     workspaceChangeSummary?: WorkspaceChangeSummary,
     runtimeSessionId?: string,
+    executionEnvironment?: ExecutionEnvironmentBinding,
   ): Promise<unknown>;
   failTask(claim: Claim, reason: string, diagnostic?: ExecutorFailureDiagnostic): Promise<unknown>;
   reportTaskStage?(claim: Claim, stage: string, details?: string): Promise<unknown>;
@@ -210,12 +212,21 @@ export async function runRemoteWorkerOnce(
     const verificationResults = typeof execution === "string" ? undefined : execution.verificationResults;
     const workspaceChangeSummary = typeof execution === "string" ? undefined : execution.workspaceChangeSummary;
     const runtimeSessionId = typeof execution === "string" ? undefined : execution.runtimeSessionId;
+    const executionEnvironment = typeof execution === "string" ? undefined : execution.executionEnvironment;
     const executionOutcome = typeof execution === "string" ? undefined : execution.executionOutcome;
     if (executionOutcome && executionOutcome.status !== "succeeded") {
       await client.failTask(claim, agentFailureReason(result, executionOutcome));
       return true;
     }
-    await client.completeTask(claim, result, source, verificationResults, workspaceChangeSummary, runtimeSessionId);
+    await client.completeTask(
+      claim,
+      result,
+      source,
+      verificationResults,
+      workspaceChangeSummary,
+      runtimeSessionId,
+      executionEnvironment,
+    );
     return true;
   } finally {
     clearInterval(heartbeat);

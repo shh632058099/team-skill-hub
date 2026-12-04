@@ -1,5 +1,6 @@
 import type { WorkflowDefinition } from "./work-orchestration-store.js";
-import { stableDigest, type DagObligation, type DagPredicate } from "./work-dag.js";
+import { canonicalResourceIdentity, stableDigest, type DagObligation, type DagPredicate } from "./work-dag.js";
+import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
 
 export type WorkRequirementSource = "user" | "source";
 export type WorkRequirementStrength = "required" | "preferred";
@@ -10,6 +11,8 @@ export interface WorkRequirement {
   strength: WorkRequirementStrength;
   condition: DagPredicate;
   satisfaction: DagPredicate;
+  /** Canonical resource scope; null is explicit Work scope, undefined is legacy-unpinned. */
+  resource?: string | null;
 }
 
 export interface UnresolvedWorkRequirement {
@@ -32,6 +35,7 @@ export interface RequirementSnapshot {
   policyObligations: DagObligation[];
   policyContextRef: string;
   policyContextDigest: string;
+  policyContext?: WorkDagPolicyContext | null;
   policyRef: string;
   policyDigest: string;
   effectiveDigest: string;
@@ -131,7 +135,9 @@ export function requirementCurrentSemantics(snapshot: RequirementSnapshot): stri
       ": when " +
       requirementPredicateSummary(requirement.condition) +
       " satisfy " +
-      requirementPredicateSummary(requirement.satisfaction),
+      requirementPredicateSummary(requirement.satisfaction) +
+      " scope " +
+      (requirement.resource === undefined ? "default-resource-scope" : (requirement.resource ?? "work")),
   );
   const unresolvedLines = snapshot.unresolved.map(
     (requirement) =>
@@ -178,6 +184,111 @@ export function requirementPromptContext(snapshot: RequirementSnapshot): string 
   ].join("\n");
 }
 
+function requirementResourceScope(
+  requirement: WorkRequirement,
+  policyContext: WorkDagPolicyContext,
+): "resource" | "work" | "non-resource" | "unknown" {
+  const satisfaction = requirement.satisfaction;
+  if (satisfaction.kind === "evidence") {
+    if (satisfaction.type === "expert_result") return "non-resource";
+    const knownResourceEvidence = new Set([
+      "build",
+      "unit_test",
+      "ctest",
+      "integration_test",
+      "lint",
+      "static_analysis",
+      "security_scan",
+      "package_test",
+      "publication",
+    ]);
+    const authorizedEvidence = [
+      ...(policyContext.repository?.requiredEvidence ?? []),
+      ...(policyContext.repository?.verificationCapabilities ?? []),
+      ...Object.values(policyContext.resourcePolicies ?? {}).flatMap((item) => [
+        ...(item.repository.requiredEvidence ?? []),
+        ...(item.repository.verificationCapabilities ?? []),
+      ]),
+    ];
+    return knownResourceEvidence.has(satisfaction.type) || authorizedEvidence.includes(satisfaction.type)
+      ? "resource"
+      : "unknown";
+  }
+  if (satisfaction.kind === "artifact") {
+    if (satisfaction.type === "report") return "non-resource";
+    const authorizedArtifacts = Object.values(policyContext.externalActionPolicies ?? {}).flatMap((policy) =>
+      Object.keys(policy.outputs?.artifacts ?? {}),
+    );
+    return ["git_commit", "change_request"].includes(satisfaction.type) ||
+      authorizedArtifacts.includes(satisfaction.type)
+      ? "resource"
+      : "unknown";
+  }
+  if (satisfaction.kind !== "fact") return "non-resource";
+  if (
+    satisfaction.key === "workspace.changed" ||
+    satisfaction.key === "verification.stale" ||
+    satisfaction.key === "review.accepted" ||
+    satisfaction.key === "review.rework" ||
+    satisfaction.key === "review.rejected" ||
+    satisfaction.key === "review.agent_failed" ||
+    satisfaction.key === "review.stale" ||
+    satisfaction.key === "review.agent_invalid" ||
+    satisfaction.key === "publication.prepared" ||
+    satisfaction.key === "publication.succeeded" ||
+    satisfaction.key === "change_request.created" ||
+    Object.values(policyContext.externalActionPolicies ?? {}).some((policy) =>
+      Object.hasOwn(policy.outputs?.facts ?? {}, satisfaction.key),
+    )
+  )
+    return "resource";
+  if (
+    satisfaction.key === "attempt.latest_succeeded" ||
+    satisfaction.key.startsWith("wait.") ||
+    satisfaction.key === "agent.completed" ||
+    satisfaction.key === "verification.completed"
+  )
+    return "non-resource";
+  if (
+    satisfaction.key.startsWith("approval.") ||
+    satisfaction.key === "planner.failure" ||
+    satisfaction.key === "blocker.resolved" ||
+    satisfaction.key.startsWith("requirement.resolved.")
+  )
+    return "work";
+  return "unknown";
+}
+
+export function pinLegacyRequirementResourceScopes(
+  requirements: readonly WorkRequirement[],
+  policyContext: WorkDagPolicyContext | null | undefined,
+): WorkRequirement[] {
+  if (!policyContext) return normalizeWorkRequirements(requirements);
+  const primaryResource = policyContext.repository ? "repo:" + policyContext.repository.repositoryId : null;
+  const authorized = new Set(Object.keys(policyContext.resourcePolicies ?? {}));
+  if (primaryResource) authorized.add(primaryResource);
+  return normalizeWorkRequirements(
+    requirements.map((requirement) => {
+      if (requirement.resource !== undefined) {
+        if (requirement.resource === null) return requirement;
+        const canonical = canonicalResourceIdentity(requirement.resource, primaryResource);
+        if (canonical === null && requirement.resource === "workspace" && !primaryResource) {
+          return { ...requirement, resource: null };
+        }
+        if (!canonical || !authorized.has(canonical)) throw new Error("WORK_REQUIREMENT_RESOURCE_NOT_AUTHORIZED");
+        return { ...requirement, resource: canonical };
+      }
+      const scope = requirementResourceScope(requirement, policyContext);
+      if (scope === "resource") {
+        if (primaryResource && authorized.has(primaryResource)) return { ...requirement, resource: primaryResource };
+        return requirement;
+      }
+      if (scope === "work" || scope === "non-resource") return { ...requirement, resource: null };
+      return requirement;
+    }),
+  );
+}
+
 export function normalizeWorkRequirements(value: readonly WorkRequirement[]): WorkRequirement[] {
   if (!Array.isArray(value) || value.length > 200) throw new Error("INVALID_WORK_REQUIREMENT");
   const ids = new Set<string>();
@@ -192,6 +303,13 @@ export function normalizeWorkRequirements(value: readonly WorkRequirement[]): Wo
       throw new Error("INVALID_WORK_REQUIREMENT");
     }
     if (ids.has(raw.id)) throw new Error("DUPLICATE_WORK_REQUIREMENT");
+    if (
+      raw.resource !== undefined &&
+      raw.resource !== null &&
+      (typeof raw.resource !== "string" || !raw.resource.trim() || raw.resource.length > 200)
+    ) {
+      throw new Error("INVALID_WORK_REQUIREMENT");
+    }
     ids.add(raw.id);
     validateRequirementPredicate(raw.condition);
     validateRequirementPredicate(raw.satisfaction);
@@ -253,6 +371,8 @@ export function normalizePinnedPolicyObligations(value: readonly DagObligation[]
 export function policyObligations(workflow: WorkflowDefinition): DagObligation[] {
   const obligations: DagObligation[] = [];
   const conditionalChange = workflow.change?.mode === "conditional_code_change";
+  const changedDelivery =
+    workflow.change?.mode === "code_change" || workflow.change?.mode === "conditional_code_change";
   const changedCondition: DagPredicate = { kind: "fact", key: "workspace.changed", equals: true };
   const add = (id: string, satisfaction: DagPredicate, condition: DagPredicate = { kind: "always" }) => {
     if (!obligations.some((item) => item.id === id)) {
@@ -314,14 +434,14 @@ export function policyObligations(workflow: WorkflowDefinition): DagObligation[]
         add(
           "policy:publication_succeeded",
           { kind: "fact", key: "publication.succeeded", equals: true },
-          conditionalChange ? changedCondition : { kind: "always" },
+          changedDelivery ? changedCondition : { kind: "always" },
         );
         break;
       case "change_request_created":
         add(
           "policy:change_request_created",
           { kind: "fact", key: "change_request.created", equals: true },
-          conditionalChange ? changedCondition : { kind: "always" },
+          changedDelivery ? changedCondition : { kind: "always" },
         );
         break;
     }
@@ -349,6 +469,7 @@ export function effectiveObligations(
       id: requirement.id,
       condition: structuredClone(requirement.condition),
       satisfaction: structuredClone(requirement.satisfaction),
+      ...(requirement.resource !== undefined ? { resource: requirement.resource } : {}),
     });
   }
   for (const requirement of unresolved) {
@@ -444,7 +565,44 @@ export function policyIdentity(
   };
 }
 
-export function evidenceRequirementSemanticsDigest(
+export function outputRequirementSemanticsDigest(
+  obligations: readonly DagObligation[],
+  outputKind: "fact" | "evidence" | "artifact",
+  keyOrType: string,
+  canonicalResource: string | null,
+  relevantPolicyDigest: string,
+  contractDigest: string,
+): string {
+  const scoped = obligations
+    .filter((obligation) => {
+      const satisfaction = obligation.satisfaction;
+      const matches =
+        (outputKind === "fact" && satisfaction.kind === "fact" && satisfaction.key === keyOrType) ||
+        (outputKind === "evidence" && satisfaction.kind === "evidence" && satisfaction.type === keyOrType) ||
+        (outputKind === "artifact" && satisfaction.kind === "artifact" && satisfaction.type === keyOrType);
+      if (!matches) return false;
+      return canonicalResourceIdentity(obligation.resource, canonicalResource) === canonicalResource;
+    })
+    .map((obligation) => ({
+      id: obligation.id,
+      condition: obligation.condition,
+      satisfaction: obligation.satisfaction,
+      resource: canonicalResourceIdentity(obligation.resource, canonicalResource),
+    }))
+    .sort((left, right) => left.id.localeCompare(right.id));
+  return stableDigest({
+    version: "output-requirement-semantics@1",
+    outputKind,
+    keyOrType,
+    resource: canonicalResource,
+    relevantPolicyDigest,
+    contractDigest,
+    obligations: scoped,
+  });
+}
+
+/** Read-only compatibility digest for pre-output-contract rows in the legacy single-node engine. */
+export function legacyEvidenceRequirementSemanticsDigest(
   workflow: WorkflowDefinition,
   requirements: readonly WorkRequirement[],
   evidenceType: string,
@@ -457,6 +615,24 @@ export function evidenceRequirementSemanticsDigest(
       .filter((item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === evidenceType)
       .sort((a, b) => a.id.localeCompare(b.id)),
   });
+}
+
+/** Compatibility wrapper for callers that still evaluate Work-wide Evidence semantics. */
+export function evidenceRequirementSemanticsDigest(
+  workflow: WorkflowDefinition,
+  requirements: readonly WorkRequirement[],
+  evidenceType: string,
+  pinnedPolicyObligations: readonly DagObligation[] = [],
+  policyContextDigest = "",
+): string {
+  return outputRequirementSemanticsDigest(
+    effectiveObligations(workflow, requirements, [], pinnedPolicyObligations),
+    "evidence",
+    evidenceType,
+    null,
+    policyContextDigest,
+    "legacy-evidence-contract:" + evidenceType,
+  );
 }
 export function effectiveRequirementDigest(
   workflowId: string,

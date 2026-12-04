@@ -1,6 +1,7 @@
 import type { WorkOrchestrationStore } from "./work-orchestration-store.js";
 import type { WorkPublicationRecord, WorkPublicationStore } from "./work-publication-store.js";
 import type { WorkChangeRequestRecord, WorkChangeRequestStore } from "./work-change-request-store.js";
+import { assertChangeRequestResultMatchesRepository } from "./git-change-request-provider.js";
 import type { DagDeferredExecution, WorkDagExecutionContext, WorkDagExecutorAdapter } from "./work-dag-engine.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
 
@@ -156,6 +157,21 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
       if (!["prepared", "approved", "pushing", "pushed"].includes(publication.state)) return null;
       const artifact = this.publications.getPublicationArtifact(publication.publicationId);
       if (!artifact) return null;
+      if (
+        publication.repositoryId !== target.repositoryId ||
+        publication.sourceSubjectRevision !== target.subjectRevision ||
+        artifact.publicationId !== publication.publicationId ||
+        artifact.workItemId !== publication.workItemId ||
+        artifact.workAttemptId !== publication.workAttemptId ||
+        artifact.repositoryId !== publication.repositoryId ||
+        artifact.sourceSubjectRevision !== publication.sourceSubjectRevision ||
+        artifact.commitSha !== publication.commitSha ||
+        artifact.treeSha !== publication.treeSha ||
+        artifact.kind !== "git_commit" ||
+        artifact.artifactId !== publication.artifactRef
+      ) {
+        return { status: "failed", summary: "PUBLICATION_ARTIFACT_IDENTITY_MISMATCH" };
+      }
       this.gateway.recordPreparedPublicationArtifact(
         context.work.workItemId,
         context.work.principalId,
@@ -249,7 +265,44 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
     if (request.state === "blocked") {
       return { status: "failed", summary: request.lastErrorCode ?? "CHANGE_REQUEST_CREATE_FAILED" };
     }
-    if (request.state !== "created" || !request.provider || !request.externalId || !request.url) return null;
+    if (request.state !== "created") return null;
+    const snapshot = publication.executionSnapshot;
+    const expectedRepositoryIdentity =
+      publication.repositoryId +
+      "@" +
+      (publication.repositoryIdentityRevision ?? publication.publicationPolicyRevision);
+    if (
+      !publication.commitSha ||
+      !snapshot ||
+      !request.provider ||
+      !request.externalId ||
+      !request.url ||
+      request.workItemId !== publication.workItemId ||
+      request.workAttemptId !== publication.workAttemptId ||
+      request.publicationId !== publication.publicationId ||
+      request.ownerWorkerId !== publication.ownerWorkerId ||
+      request.repositoryIdentity !== expectedRepositoryIdentity ||
+      request.repositoryUrl !== snapshot.repositoryUrl ||
+      request.headBranch !== publication.branchName ||
+      request.headCommit.toLowerCase() !== publication.commitSha.toLowerCase() ||
+      request.baseBranch !== snapshot.defaultBranch ||
+      request.idempotencyKey !== "publication:" + publication.publicationId ||
+      request.credentialGrantRef !== snapshot.credentialRef
+    ) {
+      return { status: "failed", summary: "CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH" };
+    }
+    try {
+      assertChangeRequestResultMatchesRepository(request.repositoryUrl, {
+        provider: request.provider,
+        externalId: request.externalId,
+        url: request.url,
+      });
+    } catch (error) {
+      return {
+        status: "failed",
+        summary: error instanceof Error ? error.message : "CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH",
+      };
+    }
     return {
       status: "succeeded",
       summary: request.url,

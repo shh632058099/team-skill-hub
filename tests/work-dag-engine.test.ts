@@ -145,7 +145,7 @@ test("scheduler persists running claim before adapter side effect and does not d
           .listDagExecutions(workId)
           .find((item) => item.nodeExecutionId === ctx.execution.nodeExecutionId);
         assert.equal(durable?.state, "running");
-        return { status: "succeeded", facts: [{ key: "analysis.done", value: true }] };
+        return { status: "succeeded", facts: [{ key: "agent.completed", value: true }] };
       },
     };
     const scheduler = new WorkDagScheduler(store, [adapter]);
@@ -192,7 +192,7 @@ test("deferred adapter persists external correlation and reconciles after restar
       async reconcile(ctx) {
         polls++;
         assert.equal(ctx.execution.externalRef, "expert-task:t1");
-        return polls === 1 ? null : { status: "succeeded", facts: [{ key: "agent.done", value: true }] };
+        return polls === 1 ? null : { status: "succeeded", facts: [{ key: "agent.completed", value: true }] };
       },
     };
     let scheduler = new WorkDagScheduler(store, [adapter]);

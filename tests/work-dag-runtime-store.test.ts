@@ -3,18 +3,26 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import { evaluatePredicate, type DagGraph } from "../src/expert-platform/work-dag.js";
 import { WORK_DAG_POLICY_VALIDATOR_VERSION } from "../src/expert-platform/work-dag-policy.js";
 
-function setup() {
+function setup(withWorkCompletionApproval = false) {
   const dir = mkdtempSync(join(tmpdir(), "work-dag-runtime-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   const base = store.getWorkflow("investigation").definition;
   store.putWorkflow("dynamic-test", 1, {
     ...structuredClone(base),
     validation: { requiredEvidence: [], required: [] },
-    completion: { require: ["no_unresolved_blocker"] },
+    completion: {
+      require: withWorkCompletionApproval
+        ? ["required_approvals_approved", "no_unresolved_blocker"]
+        : ["no_unresolved_blocker"],
+      ...(withWorkCompletionApproval
+        ? { requiredApprovals: [{ scope: "work_completion" as const, subjectType: "workspace_revision" as const }] }
+        : {}),
+    },
     graph: { mode: "dynamic-dag" },
   });
   const work = store.createOrReuseWork({
@@ -29,6 +37,8 @@ function setup() {
   store.ensureRequirementSnapshot(work.workItemId);
   return { dir, store, workId: work.workItemId };
 }
+const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
+
 const graph = (ids: string[]): DagGraph => ({
   nodes: ids.map((id) => ({
     id,
@@ -66,6 +76,12 @@ test("accepted proposal installs immutable revision and creates executions once"
     assert.equal(first.acceptedRevision, 1);
     assert.equal(first.validatorVersion, WORK_DAG_POLICY_VALIDATOR_VERSION);
     assert.equal(store.getDagRevision(workId, 1).validatorVersion, WORK_DAG_POLICY_VALIDATOR_VERSION);
+    const pinnedOutputContracts = store.getDagRevision(workId, 1).outputContractSnapshot;
+    assert.ok(pinnedOutputContracts);
+    assert.equal(pinnedOutputContracts.digest.length, 64);
+    const reopened = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    assert.equal(reopened.getDagRevision(workId, 1).outputContractSnapshot?.digest, pinnedOutputContracts.digest);
+    reopened.close();
     assert.equal(store.listDagRevisions(workId).length, 1);
     assert.deepEqual(
       store.listDagExecutions(workId).map((e) => [e.nodeId, e.generation, e.state]),
@@ -323,7 +339,8 @@ test("claim rejects a RequirementSnapshot revision that the accepted DAG has not
 });
 
 test("claim is fenced and result reconciliation is exactly-once with durable outputs", () => {
-  const { dir, store, workId } = setup();
+  const { dir, store: initialStore, workId } = setup();
+  let store = initialStore;
   try {
     let input = store.getDagPlannerInput(workId);
     store.submitDagProposal({
@@ -351,16 +368,24 @@ test("claim is fenced and result reconciliation is exactly-once with durable out
     assert.equal(running.state, "running");
     const result = {
       status: "succeeded" as const,
-      facts: [{ key: "analysis.done", value: true }],
+      facts: [{ key: "agent.completed", value: true }],
       artifacts: [{ artifactId: "report-1", type: "report", ref: "artifact://report", subjectRevision: null }],
     };
     const completed = store.reconcileDagNodeResult(claim.nodeExecutionId, "worker", running.fence, result, 120);
     assert.equal(completed.state, "succeeded");
+    const facts = store.listDagFacts(workId);
     assert.deepEqual(
-      store.listDagFacts(workId).map((f) => [f.key, f.value]),
-      [["analysis.done", true]],
+      facts.map((f) => [f.key, f.value]),
+      [["agent.completed", true]],
     );
-    assert.equal(store.listDagArtifacts(workId)[0]?.artifactId, "report-1");
+    assert.ok(facts[0]?.contractVersion);
+    assert.ok(facts[0]?.contractDigest);
+    assert.equal(facts[0]?.sourceExecutionId, claim.nodeExecutionId);
+    const artifacts = store.listDagArtifacts(workId);
+    assert.equal(artifacts[0]?.artifactId, "report-1");
+    assert.ok(artifacts[0]?.contractVersion);
+    assert.ok(artifacts[0]?.contractDigest);
+    assert.equal(artifacts[0]?.sourceExecutionId, claim.nodeExecutionId);
     assert.deepEqual(
       store.reconcileDagNodeResult(claim.nodeExecutionId, "worker", running.fence, result, 130),
       completed,
@@ -372,6 +397,268 @@ test("claim is fenced and result reconciliation is exactly-once with durable out
     work = store.getWorkInternal(workId);
     const b = store.claimDagNode(workId, "a", "s", "b", "worker", work.stateRevision, 1, 140, 1000);
     assert.equal(b.state, "claimed");
+    store.close();
+    store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    assert.deepEqual(store.listDagFacts(workId), facts);
+    assert.deepEqual(store.listDagArtifacts(workId), artifacts);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resource output provenance and requirement bindings survive store restart", () => {
+  const { dir, store: initialStore, workId } = setup();
+  let store = initialStore;
+  try {
+    const current = store.getWorkInternal(workId);
+    const updated = store.updateRequirementSnapshot(
+      workId,
+      "a",
+      "s",
+      current.stateRevision,
+      current.currentRequirementRevision,
+      [
+        {
+          id: "user:unit-test",
+          source: "user",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "evidence", type: "unit_test" },
+        },
+      ],
+      "typed-v1",
+      10,
+    );
+    store.setCurrentSubjectRevision(workId, "a", "s", updated.work.stateRevision, "workspace:base", 11);
+    const input = store.getDagPlannerInput(workId);
+    store.submitDagProposal({
+      workItemId: workId,
+      principalId: "a",
+      scope: "s",
+      expectedWorkRevision: input.frozen.workRevision,
+      expectedDagRevision: 0,
+      expectedRequirementRevision: input.frozen.requirementRevision,
+      plannerIdentity: "p",
+      plannerVersion: "1",
+      plannerInputDigest: input.digest,
+      reasonCode: "initial",
+      graph: {
+        nodes: [
+          {
+            id: "verify",
+            kind: "verification",
+            capability: "unit_test",
+            subject: "workspace:base",
+            resource: "workspace",
+            mutates: false,
+            requirements: [],
+          },
+        ],
+        edges: [],
+      },
+    });
+    const currentWork = store.getWorkInternal(workId);
+    const attempt = store.createWorkAttempt(
+      workId,
+      "a",
+      "s",
+      currentWork.stateRevision,
+      {
+        reason: "initial",
+        expertId: "test-expert",
+        deploymentId: "test-deployment",
+        deploymentConfigVersion: 1,
+        createdBy: "a",
+      },
+      12,
+    );
+    const workspace = store.ensureWorkspace(workId, attempt.workAttemptId, { resourceKey: "workspace" });
+    store.assignWorkspaceOwner(workspace.workspaceId, "worker", "/srv/work/" + workspace.workspaceKey, 13);
+    const environment = store.bindWorkspaceExecutionEnvironmentBase(
+      workspace.workspaceId,
+      "worker",
+      "team-skill-hub-test:1",
+      "sha256:" + "1".repeat(64),
+      14,
+    );
+    const imageRef = environment.imageRef ?? environment.baseImageRef;
+    const imageDigest = environment.imageDigest ?? environment.baseImageDigest;
+    assert.ok(imageRef && imageDigest);
+    const environmentBinding = {
+      revision: environment.revision,
+      imageRef,
+      imageDigest,
+      identity: environment.identity ?? `workspace:${workspace.workspaceKey}|rev:0|image:${imageDigest}`,
+      workerId: "worker",
+    };
+    const work = store.getWorkInternal(workId);
+    const claim = store.claimDagNode(workId, "a", "s", "verify", "worker", work.stateRevision, 1, 20, 1000);
+    const running = store.startDagNodeExecution(claim.nodeExecutionId, "worker", claim.fence, 21);
+    store.reconcileDagNodeResult(
+      running.nodeExecutionId,
+      "worker",
+      running.fence,
+      {
+        status: "succeeded",
+        executionEnvironment: environmentBinding,
+        evidence: [
+          {
+            type: "unit_test",
+            passed: true,
+            subjectRevision: "workspace:base",
+            verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            environmentRevision: environmentBinding.revision,
+            environmentImageRef: environmentBinding.imageRef,
+            environmentImageDigest: environmentBinding.imageDigest,
+            environmentIdentity: environmentBinding.identity,
+          },
+        ],
+      },
+      22,
+    );
+    const before = store.listDagEvidence(workId)[0]!;
+    assert.ok(before.contractVersion);
+    assert.ok(before.contractDigest);
+    assert.ok(before.requirementSemanticsDigest);
+    assert.ok(before.relevantPolicyDigest);
+    assert.equal(before.sourceExecutionId, running.nodeExecutionId);
+    assert.equal(store.getDagContext(workId).evidence.find((item) => item.type === "unit_test")?.stale, false);
+
+    store.close();
+    store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+    const after = store.listDagEvidence(workId)[0]!;
+    assert.deepEqual(after, before);
+    assert.equal(store.getDagContext(workId).evidence.find((item) => item.type === "unit_test")?.stale, false);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("node output contracts reject untrusted, unknown, mistyped and wrong-producer outputs atomically", () => {
+  const { dir, store, workId } = setup();
+  try {
+    const input = store.getDagPlannerInput(workId);
+    store.submitDagProposal({
+      workItemId: workId,
+      principalId: "a",
+      scope: "s",
+      expectedWorkRevision: input.frozen.workRevision,
+      expectedDagRevision: 0,
+      expectedRequirementRevision: input.frozen.requirementRevision,
+      plannerIdentity: "p",
+      plannerVersion: "1",
+      plannerInputDigest: input.digest,
+      reasonCode: "initial",
+      graph: graph(["agent"]),
+    });
+    let work = store.getWorkInternal(workId);
+    const claim = store.claimDagNode(workId, "a", "s", "agent", "worker", work.stateRevision, 1, 100, 1000);
+    const running = store.startDagNodeExecution(claim.nodeExecutionId, "worker", claim.fence, 101);
+
+    assert.throws(
+      () =>
+        store.reconcileDagNodeResult(
+          running.nodeExecutionId,
+          "worker",
+          running.fence,
+          {
+            status: "succeeded",
+            facts: [
+              { key: "agent.completed", value: true },
+              { key: "review.accepted", value: true },
+            ],
+          },
+          102,
+        ),
+      /DAG_OUTPUT_FACT_PRODUCER_FORBIDDEN/,
+    );
+    assert.equal(store.listDagFacts(workId).length, 0);
+    assert.equal(store.listDagEvidence(workId).length, 0);
+    assert.equal(store.listDagArtifacts(workId).length, 0);
+    assert.equal(store.listDagExecutions(workId)[0]?.state, "running");
+
+    assert.throws(
+      () =>
+        store.reconcileDagNodeResult(
+          running.nodeExecutionId,
+          "worker",
+          running.fence,
+          { status: "succeeded", facts: [{ key: "unknown.agent.fact", value: true }] },
+          103,
+        ),
+      /DAG_OUTPUT_FACT_CONTRACT_UNKNOWN/,
+    );
+    assert.throws(
+      () =>
+        store.reconcileDagNodeResult(
+          running.nodeExecutionId,
+          "worker",
+          running.fence,
+          { status: "succeeded", facts: [{ key: "agent.completed", value: "true" as any }] },
+          104,
+        ),
+      /DAG_OUTPUT_FACT_VALUE_INVALID/,
+    );
+    assert.throws(
+      () =>
+        store.reconcileDagNodeResult(
+          running.nodeExecutionId,
+          "worker",
+          running.fence,
+          { status: "succeeded", facts: [{ key: "verification.completed", value: true }] },
+          105,
+        ),
+      /DAG_OUTPUT_FACT_PRODUCER_FORBIDDEN/,
+    );
+    assert.throws(
+      () =>
+        store.reconcileDagNodeResult(
+          running.nodeExecutionId,
+          "worker",
+          running.fence,
+          {
+            status: "succeeded",
+            facts: [{ key: "agent.completed", value: true }],
+            artifacts: [
+              { artifactId: "report-1", type: "unregistered_report", ref: "artifact://report", subjectRevision: null },
+            ],
+          },
+          106,
+        ),
+      /DAG_OUTPUT_ARTIFACT_CONTRACT_UNKNOWN/,
+    );
+    assert.equal(store.listDagFacts(workId).length, 0);
+    assert.equal(store.listDagArtifacts(workId).length, 0);
+    assert.equal(store.listDagExecutions(workId)[0]?.state, "running");
+
+    const completed = store.reconcileDagNodeResult(
+      running.nodeExecutionId,
+      "worker",
+      running.fence,
+      {
+        status: "succeeded",
+        facts: [{ key: "agent.completed", value: true }],
+        evidence: [
+          {
+            type: "expert_result",
+            passed: true,
+            subjectRevision: null,
+            verifierIdentity: "team-skill-hub",
+          },
+        ],
+      },
+      107,
+    );
+    assert.equal(completed.state, "succeeded");
+    assert.deepEqual(
+      store.listDagFacts(workId).map((fact) => [fact.key, fact.value]),
+      [["agent.completed", true]],
+    );
+    assert.deepEqual(
+      store.listDagEvidence(workId).map((item) => [item.type, item.verifierIdentity]),
+      [["expert_result", "team-skill-hub"]],
+    );
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -420,17 +707,17 @@ test("subject-bound DAG facts become stale after subject changes while control f
       running.nodeExecutionId,
       "worker",
       running.fence,
-      { status: "succeeded", facts: [{ key: "custom.ready", value: true }] },
+      { status: "succeeded", facts: [{ key: "verification.stale", value: true }] },
       112,
     );
     let context = store.getDagContext(workId);
-    assert.equal(evaluatePredicate({ kind: "fact", key: "custom.ready", equals: true }, context), true);
+    assert.equal(evaluatePredicate({ kind: "fact", key: "verification.stale", equals: true }, context), true);
 
     work = store.getWorkInternal(workId);
     store.setCurrentSubjectRevision(workId, "a", "s", work.stateRevision, "subject-v2", 120);
     context = store.getDagContext(workId);
-    assert.equal(evaluatePredicate({ kind: "fact", key: "custom.ready", equals: true }, context), "unknown");
-    assert.equal(Object.hasOwn(context.facts, "custom.ready"), false);
+    assert.equal(evaluatePredicate({ kind: "fact", key: "verification.stale", equals: true }, context), "unknown");
+    assert.equal(Object.hasOwn(context.facts, "verification.stale"), false);
 
     store.recordDagPlannerFailure(workId, "planner", "1", "manual", "digest", "PLANNER_FAILED", 121);
     work = store.getWorkInternal(workId);
@@ -439,6 +726,525 @@ test("subject-bound DAG facts become stale after subject changes while control f
     assert.equal(Object.hasOwn(context.facts, "planner.failure"), true);
     store.close();
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a stale work-completion approval cannot keep its old DAG Fact current after a new Attempt", () => {
+  const { dir, store, workId } = setup(true);
+  try {
+    let work = store.getWorkInternal(workId);
+    work = store.setCurrentSubjectRevision(workId, "a", "s", work.stateRevision, "subject-v1", 10);
+    const firstAttempt = store.createWorkAttempt(
+      workId,
+      "a",
+      "s",
+      work.stateRevision,
+      {
+        reason: "initial",
+        expertId: "test",
+        deploymentId: "test-deployment",
+        deploymentConfigVersion: 1,
+      },
+      11,
+    );
+    work = store.getWorkInternal(workId);
+    work = store.finishWorkAttempt(
+      workId,
+      firstAttempt.workAttemptId,
+      "a",
+      "s",
+      work.stateRevision,
+      "succeeded",
+      "waiting_review",
+      12,
+    );
+    store.recordApproval(
+      workId,
+      "a",
+      "s",
+      {
+        expectedRevision: work.stateRevision,
+        actor: "owner",
+        role: "maintainer",
+        approvalScope: "work_completion",
+        subjectType: "workspace_revision",
+        subjectRevision: "subject-v1",
+        decision: "approved",
+      },
+      13,
+    );
+
+    const input = store.getDagPlannerInput(workId);
+    const proposal = store.submitDagProposal(
+      {
+        workItemId: workId,
+        principalId: "a",
+        scope: "s",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: input.frozen.dagRevision,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "planner",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "approval",
+        graph: {
+          nodes: [
+            {
+              id: "approval",
+              kind: "approval",
+              capability: "work_completion",
+              subject: "subject-v1",
+              resource: null,
+              mutates: false,
+              requirements: [],
+            },
+          ],
+          edges: [],
+        },
+      },
+      14,
+    );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+
+    work = store.getWorkInternal(workId);
+    const claimed = store.claimDagNode(
+      workId,
+      "a",
+      "s",
+      "approval",
+      "worker",
+      work.stateRevision,
+      work.currentDagRevision,
+      15,
+      1000,
+    );
+    const running = store.startDagNodeExecution(claimed.nodeExecutionId, "worker", claimed.fence, 16);
+    store.reconcileDagNodeResult(
+      running.nodeExecutionId,
+      "worker",
+      running.fence,
+      { status: "succeeded", facts: [{ key: "approval.work_completion", value: true }] },
+      17,
+    );
+    const approvedContext = store.getDagContext(workId);
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "approval.work_completion", equals: true }, approvedContext),
+      true,
+    );
+    assert.equal(
+      evaluatePredicate(
+        { kind: "fact", key: "approval.work_completion", equals: true },
+        approvedContext,
+        [],
+        undefined,
+        "requirement_satisfaction",
+      ),
+      "unknown",
+    );
+    const scopedApprovalKey = "approval.work_completion.workspace_revision.approved";
+    assert.equal(
+      evaluatePredicate(
+        { kind: "fact", key: scopedApprovalKey, equals: true },
+        approvedContext,
+        [],
+        undefined,
+        "requirement_satisfaction",
+      ),
+      true,
+    );
+    const scopedApprovalFact = approvedContext.factRecords?.find((item) => item.key === scopedApprovalKey);
+    assert.ok(scopedApprovalFact?.requirementSemanticsDigest);
+    assert.ok(scopedApprovalFact?.relevantPolicyDigest);
+    const approvalFact = store.listDagFacts(workId).find((item) => item.key === "approval.work_completion")!;
+    const originalResourceIdentity = approvalFact.resourceIdentity;
+    const tamperedResourceIdentity = originalResourceIdentity === "repo:repo-a" ? "repo:repo-b" : "repo:tampered";
+    const rawDb = new DatabaseSync(join(dir, "runtime.db"));
+    try {
+      rawDb
+        .prepare("UPDATE work_dag_facts SET resource_identity=? WHERE fact_id=?")
+        .run(tamperedResourceIdentity, approvalFact.factId);
+      const tampered = store.getDagContext(workId);
+      assert.equal(tampered.factRecords?.find((item) => item.factId === approvalFact.factId)?.stale, true);
+    } finally {
+      rawDb
+        .prepare("UPDATE work_dag_facts SET resource_identity=? WHERE fact_id=?")
+        .run(originalResourceIdentity, approvalFact.factId);
+      rawDb.close();
+    }
+
+    work = store.getWorkInternal(workId);
+    store.recordApproval(
+      workId,
+      "a",
+      "s",
+      {
+        expectedRevision: work.stateRevision,
+        actor: "owner",
+        role: "maintainer",
+        approvalScope: "work_completion",
+        subjectType: "workspace_revision",
+        subjectRevision: "subject-v1",
+        decision: "rejected",
+      },
+      18,
+    );
+    assert.equal(store.listApprovals(workId).at(-1)?.decision, "rejected");
+    assert.equal(store.listApprovals(workId).at(-1)?.stale, false);
+    const rejectedContext = store.getDagContext(workId);
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "approval.work_completion", equals: true }, rejectedContext),
+      "unknown",
+    );
+    assert.equal(
+      evaluatePredicate(
+        { kind: "fact", key: "approval.work_completion.workspace_revision.approved", equals: true },
+        rejectedContext,
+        [],
+        undefined,
+        "requirement_satisfaction",
+      ),
+      "unknown",
+    );
+
+    work = store.getWorkInternal(workId);
+    store.createWorkAttempt(
+      workId,
+      "a",
+      "s",
+      work.stateRevision,
+      {
+        reason: "initial",
+        expertId: "test",
+        deploymentId: "test-deployment",
+        deploymentConfigVersion: 1,
+      },
+      19,
+    );
+    assert.equal(store.listApprovals(workId).at(-1)?.stale, true);
+    assert.equal(
+      evaluatePredicate({ kind: "fact", key: "approval.work_completion", equals: true }, store.getDagContext(workId)),
+      "unknown",
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("persisted DAG outputs must match their immutable source execution result", () => {
+  const { dir, store, workId } = setup();
+  try {
+    const input = store.getDagPlannerInput(workId);
+    const proposal = store.submitDagProposal(
+      {
+        workItemId: workId,
+        principalId: "a",
+        scope: "s",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: input.frozen.dagRevision,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "planner",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "source-output-binding",
+        graph: graph(["agent"]),
+      },
+      10,
+    );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+
+    const current = store.getWorkInternal(workId);
+    const claimed = store.claimDagNode(
+      workId,
+      "a",
+      "s",
+      "agent",
+      "worker",
+      current.stateRevision,
+      current.currentDagRevision,
+      11,
+    );
+    const running = store.startDagNodeExecution(claimed.nodeExecutionId, "worker", claimed.fence, 12);
+    store.reconcileDagNodeResult(
+      running.nodeExecutionId,
+      "worker",
+      running.fence,
+      {
+        status: "succeeded",
+        facts: [{ key: "agent.completed", value: true }],
+        evidence: [
+          {
+            type: "expert_result",
+            passed: true,
+            subjectRevision: null,
+            resourceIdentity: null,
+            verifierIdentity: "team-skill-hub",
+          },
+        ],
+        artifacts: [
+          {
+            artifactId: "report-1",
+            type: "report",
+            ref: "artifact://report",
+            subjectRevision: null,
+            resourceIdentity: null,
+          },
+        ],
+      },
+      13,
+    );
+
+    const fact = store.listDagFacts(workId).find((item) => item.key === "agent.completed")!;
+    const evidence = store.listDagEvidence(workId).find((item) => item.type === "expert_result")!;
+    const artifact = store.listDagArtifacts(workId).find((item) => item.artifactId === "report-1")!;
+    const assertOutputsCurrent = () => {
+      const context = store.getDagContext(workId);
+      assert.equal(context.factRecords?.find((item) => item.factId === fact.factId)?.stale, false);
+      assert.equal(context.evidence.find((item) => item.type === "expert_result")?.stale, false);
+      assert.equal(context.artifacts.find((item) => item.artifactId === artifact.artifactId)?.stale, false);
+    };
+    assertOutputsCurrent();
+
+    const rawDb = new DatabaseSync(join(dir, "runtime.db"));
+    try {
+      rawDb.prepare("UPDATE work_dag_facts SET value_json=? WHERE fact_id=?").run("false", fact.factId);
+      assert.equal(store.getDagContext(workId).factRecords?.find((item) => item.factId === fact.factId)?.stale, true);
+      rawDb.prepare("UPDATE work_dag_facts SET value_json=? WHERE fact_id=?").run("true", fact.factId);
+
+      rawDb.prepare("UPDATE work_dag_evidence SET passed=0 WHERE evidence_id=?").run(evidence.evidenceId);
+      assert.equal(store.getDagContext(workId).evidence.find((item) => item.type === "expert_result")?.stale, true);
+      rawDb.prepare("UPDATE work_dag_evidence SET passed=1 WHERE evidence_id=?").run(evidence.evidenceId);
+
+      rawDb
+        .prepare("UPDATE work_dag_artifacts SET artifact_ref=? WHERE artifact_id=?")
+        .run("artifact://tampered", artifact.artifactId);
+      assert.equal(
+        store.getDagContext(workId).artifacts.find((item) => item.artifactId === artifact.artifactId)?.stale,
+        true,
+      );
+    } finally {
+      rawDb.prepare("UPDATE work_dag_facts SET value_json=? WHERE fact_id=?").run("true", fact.factId);
+      rawDb.prepare("UPDATE work_dag_evidence SET passed=1 WHERE evidence_id=?").run(evidence.evidenceId);
+      rawDb
+        .prepare("UPDATE work_dag_artifacts SET artifact_ref=? WHERE artifact_id=?")
+        .run("artifact://report", artifact.artifactId);
+      rawDb.close();
+    }
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("legacy review, approval and publication rows do not become Dynamic DAG Facts without output bindings", () => {
+  const { dir, store, workId } = setup();
+  try {
+    let work = store.getWorkInternal(workId);
+    work = store.setCurrentSubjectRevision(workId, "a", "s", work.stateRevision, "subject-v1", 10);
+    const attempt = store.createWorkAttempt(
+      workId,
+      "a",
+      "s",
+      work.stateRevision,
+      {
+        reason: "initial",
+        expertId: "test",
+        deploymentId: "test-deployment",
+        deploymentConfigVersion: 1,
+      },
+      11,
+    );
+    work = store.getWorkInternal(workId);
+    work = store.finishWorkAttempt(
+      workId,
+      attempt.workAttemptId,
+      "a",
+      "s",
+      work.stateRevision,
+      "succeeded",
+      "waiting_review",
+      12,
+    );
+    work = store.getWorkInternal(workId);
+    store.submitReviewDecision(
+      workId,
+      "a",
+      "s",
+      {
+        expectedRevision: work.stateRevision,
+        subjectRevision: "subject-v1",
+        decision: "accepted",
+        actorPrincipalId: "legacy-reviewer",
+      },
+      13,
+    );
+    work = store.getWorkInternal(workId);
+    store.recordApproval(
+      workId,
+      "a",
+      "s",
+      {
+        expectedRevision: work.stateRevision,
+        actor: "legacy-owner",
+        role: "maintainer",
+        approvalScope: "work_completion",
+        subjectType: "workspace_revision",
+        subjectRevision: "subject-v1",
+        decision: "approved",
+      },
+      14,
+    );
+    store.recordEvidence(
+      workId,
+      "a",
+      "s",
+      {
+        workAttemptId: attempt.workAttemptId,
+        type: "publication",
+        status: "passed",
+        source: "worker_verified",
+        subjectRevision: "subject-v1",
+        artifactRef: "legacy-publication",
+      },
+      15,
+    );
+    store.recordEvidence(
+      workId,
+      "a",
+      "s",
+      {
+        workAttemptId: attempt.workAttemptId,
+        type: "pull_request",
+        status: "passed",
+        source: "worker_verified",
+        subjectRevision: "subject-v1",
+        artifactRef: "legacy-change-request",
+      },
+      16,
+    );
+
+    const context = store.getDagContext(workId);
+    for (const [key, equals] of [
+      ["review.accepted", true],
+      ["approval.work_completion", true],
+      ["publication.succeeded", true],
+      ["change_request.created", true],
+    ] as const) {
+      assert.equal(evaluatePredicate({ kind: "fact", key, equals }, context), "unknown", key);
+      assert.equal(Object.hasOwn(context.facts, key), false, key);
+    }
+    assert.equal(context.evidence.find((item) => item.type === "publication")?.stale, true);
+    assert.equal(context.evidence.find((item) => item.type === "pull_request")?.stale, true);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a newer non-matching resource Fact does not shadow the matching scoped projection", () => {
+  const context = {
+    subject: "work-composite",
+    primaryResource: "repo:repo-a",
+    resourceSubjects: {
+      "repo:repo-a": "subject-a",
+      "repo:repo-b": "subject-b",
+    },
+    facts: {},
+    factRecords: [
+      {
+        key: "review.accepted",
+        value: true,
+        subject: "subject-a",
+        resource: "repo:repo-a",
+        stale: false,
+        createdAt: 10,
+      },
+      {
+        key: "review.accepted",
+        value: false,
+        subject: "subject-b",
+        resource: "repo:repo-b",
+        stale: false,
+        createdAt: 20,
+      },
+    ],
+    evidence: [],
+    artifacts: [],
+    blockers: [],
+    cancelled: false,
+  } as any;
+  assert.equal(
+    evaluatePredicate({ kind: "fact", key: "review.accepted", equals: true }, context, [], "repo:repo-a"),
+    true,
+  );
+  assert.equal(
+    evaluatePredicate({ kind: "fact", key: "review.accepted", equals: true }, context, [], "repo:repo-b"),
+    false,
+  );
+});
+
+test("an old unbound Fact row is retained for audit but cannot shadow a current bound output", () => {
+  const { dir, store, workId } = setup();
+  try {
+    const input = store.getDagPlannerInput(workId);
+    const proposal = store.submitDagProposal(
+      {
+        workItemId: workId,
+        principalId: "a",
+        scope: "s",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: input.frozen.dagRevision,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "planner",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "initial",
+        graph: graph(["agent"]),
+      },
+      100,
+    );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    const work = store.getWorkInternal(workId);
+    const claimed = store.claimDagNode(
+      workId,
+      "a",
+      "s",
+      "agent",
+      "worker",
+      work.stateRevision,
+      work.currentDagRevision,
+      101,
+      1000,
+    );
+    const running = store.startDagNodeExecution(claimed.nodeExecutionId, "worker", claimed.fence, 102);
+    store.reconcileDagNodeResult(
+      running.nodeExecutionId,
+      "worker",
+      running.fence,
+      { status: "succeeded", facts: [{ key: "agent.completed", value: true }] },
+      103,
+    );
+
+    const legacyDb = new DatabaseSync(join(dir, "runtime.db"));
+    legacyDb
+      .prepare(
+        "INSERT INTO work_dag_facts(fact_id,work_item_id,fact_key,value_json,subject_revision,resource_identity,source_execution_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+      )
+      .run("legacy-unbound-fact", workId, "agent.completed", JSON.stringify(false), null, null, "legacy-source", 999);
+    legacyDb.close();
+
+    const context = store.getDagContext(workId);
+    const legacy = context.factRecords?.find((item) => item.factId === "legacy-unbound-fact");
+    assert.ok(legacy);
+    assert.equal(legacy.stale, true);
+    assert.equal(
+      store.listDagFacts(workId).some((item) => item.factId === "legacy-unbound-fact"),
+      true,
+    );
+    assert.equal(evaluatePredicate({ kind: "fact", key: "agent.completed", equals: true }, context), true);
+  } finally {
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

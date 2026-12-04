@@ -4,8 +4,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ExpertModelConfig, RepositoryPublicationPolicy, RepositoryVerificationPolicy } from "./expert-store.js";
 import {
+  normalizeExecutionEnvironmentBinding,
   normalizeVerificationEvidenceResults,
   normalizeVerificationPolicy,
+  type ExecutionEnvironmentBinding,
   type VerificationEvidenceResult,
   type VerificationPolicyStep,
 } from "./verification-policy.js";
@@ -148,6 +150,7 @@ export type TaskRecord = {
   environmentImage: string | null;
   environmentImageDigest: string | null;
   environmentIdentity: string | null;
+  executionEnvironment: (ExecutionEnvironmentBinding & { workerId: string }) | null;
   validationSnapshot: VerificationPolicyStep[];
   verificationResults: VerificationEvidenceResult[];
   workspaceChangeSummary: WorkspaceChangeSummary | null;
@@ -331,6 +334,11 @@ export class ExpertTaskStore {
     this.ensureTaskColumn("environment_image", "TEXT");
     this.ensureTaskColumn("environment_image_digest", "TEXT");
     this.ensureTaskColumn("environment_identity", "TEXT");
+    this.ensureTaskColumn("execution_environment_revision", "INTEGER");
+    this.ensureTaskColumn("execution_environment_image_ref", "TEXT");
+    this.ensureTaskColumn("execution_environment_image_digest", "TEXT");
+    this.ensureTaskColumn("execution_environment_identity", "TEXT");
+    this.ensureTaskColumn("execution_environment_worker_id", "TEXT");
     this.ensureTaskColumn("validation_snapshot_json", "TEXT");
     this.ensureTaskColumn("verification_results_json", "TEXT");
     this.ensureTaskColumn("workspace_change_summary_json", "TEXT");
@@ -728,6 +736,7 @@ export class ExpertTaskStore {
         environmentImage,
         environmentImageDigest,
         environmentIdentity,
+        executionEnvironment: null,
 
         verificationResults: [],
         workspaceChangeSummary: null,
@@ -965,6 +974,7 @@ export class ExpertTaskStore {
     verificationResultsInput?: VerificationEvidenceResult[],
     workspaceChangeSummaryInput?: WorkspaceChangeSummary,
     runtimeSessionIdInput?: string,
+    executionEnvironmentInput?: ExecutionEnvironmentBinding,
   ): void {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -982,10 +992,60 @@ export class ExpertTaskStore {
               })();
       const currentSession = this.db
         .prepare(
-          "SELECT runtime_session_id FROM expert_tasks WHERE task_id=? AND run_id=? AND worker_id=? AND fencing=? AND status='running'",
+          "SELECT runtime_session_id,workspace_key,environment_revision,environment_image,environment_image_digest,environment_identity FROM expert_tasks WHERE task_id=? AND run_id=? AND worker_id=? AND fencing=? AND status='running'",
         )
         .get(claim.taskId, claim.runId, claim.workerId, claim.fencing) as Row | undefined;
       if (!currentSession) throw new Error("STALE_ATTEMPT");
+      const workspaceKey = currentSession.workspace_key == null ? null : String(currentSession.workspace_key);
+      const claimedEnvironmentRevision = workspaceKey ? Number(currentSession.environment_revision ?? 0) : null;
+      const executionEnvironment = normalizeExecutionEnvironmentBinding(
+        executionEnvironmentInput,
+        workspaceKey ?? undefined,
+      );
+      if (executionEnvironment) {
+        if (
+          !workspaceKey ||
+          claimedEnvironmentRevision === null ||
+          executionEnvironment.revision !== claimedEnvironmentRevision
+        ) {
+          throw new Error("EXECUTION_ENVIRONMENT_START_MISMATCH");
+        }
+        if (
+          currentSession.environment_identity != null &&
+          (String(currentSession.environment_identity) !== executionEnvironment.identity ||
+            String(currentSession.environment_image) !== executionEnvironment.imageRef ||
+            String(currentSession.environment_image_digest) !== executionEnvironment.imageDigest)
+        ) {
+          throw new Error("EXECUTION_ENVIRONMENT_START_MISMATCH");
+        }
+      }
+      for (const verification of verificationResults) {
+        if (verification.environmentRevision === undefined) {
+          if (executionEnvironment) throw new Error("VERIFICATION_ENVIRONMENT_BINDING_REQUIRED");
+          continue;
+        }
+        if (!workspaceKey) throw new Error("VERIFICATION_ENVIRONMENT_WORKSPACE_MISMATCH");
+        const binding = normalizeExecutionEnvironmentBinding(
+          {
+            revision: verification.environmentRevision,
+            imageRef: verification.environmentImageRef,
+            imageDigest: verification.environmentImageDigest,
+            identity: verification.environmentIdentity,
+          },
+          workspaceKey,
+        );
+        if (
+          !binding ||
+          !executionEnvironment ||
+          binding.revision < executionEnvironment.revision ||
+          (binding.revision === executionEnvironment.revision &&
+            (binding.imageRef !== executionEnvironment.imageRef ||
+              binding.imageDigest !== executionEnvironment.imageDigest ||
+              binding.identity !== executionEnvironment.identity))
+        ) {
+          throw new Error("VERIFICATION_ENVIRONMENT_REVISION_MISMATCH");
+        }
+      }
       if (
         runtimeSessionId &&
         currentSession.runtime_session_id != null &&
@@ -996,9 +1056,10 @@ export class ExpertTaskStore {
       if (workspaceChangeSummary && (!source?.commitSha || workspaceChangeSummary.baseCommit !== source.commitSha)) {
         throw new Error("WORKSPACE_CHANGE_BASE_MISMATCH");
       }
-      const expectedVerificationSubject = workspaceChangeSummary
-        ? `workspace:${workspaceChangeSummary.contentRevision}`
-        : source?.commitSha;
+      const expectedVerificationSubject =
+        workspaceChangeSummary && workspaceChangeSummary.diffStat.filesChanged > 0
+          ? `workspace:${workspaceChangeSummary.contentRevision}`
+          : source?.commitSha;
       if (
         verificationResults.length > 0 &&
         (!expectedVerificationSubject ||
@@ -1008,7 +1069,7 @@ export class ExpertTaskStore {
       }
       const changed = this.db
         .prepare(
-          "UPDATE expert_tasks SET status='succeeded',result=?,repository_url=COALESCE(?,repository_url),repository_branch=COALESCE(?,repository_branch),commit_sha=COALESCE(?,commit_sha),verification_results_json=?,workspace_change_summary_json=?,runtime_session_id=COALESCE(?,runtime_session_id),lease_until=NULL WHERE task_id=? AND run_id=? AND worker_id=? AND fencing=? AND status='running' AND cancellation_requested=0 AND lease_until>=?",
+          "UPDATE expert_tasks SET status='succeeded',result=?,repository_url=COALESCE(?,repository_url),repository_branch=COALESCE(?,repository_branch),commit_sha=COALESCE(?,commit_sha),verification_results_json=?,workspace_change_summary_json=?,runtime_session_id=COALESCE(?,runtime_session_id),execution_environment_revision=?,execution_environment_image_ref=?,execution_environment_image_digest=?,execution_environment_identity=?,execution_environment_worker_id=?,lease_until=NULL WHERE task_id=? AND run_id=? AND worker_id=? AND fencing=? AND status='running' AND cancellation_requested=0 AND lease_until>=?",
         )
         .run(
           result,
@@ -1018,6 +1079,11 @@ export class ExpertTaskStore {
           JSON.stringify(verificationResults),
           workspaceChangeSummary ? JSON.stringify(workspaceChangeSummary) : null,
           runtimeSessionId,
+          executionEnvironment?.revision ?? null,
+          executionEnvironment?.imageRef ?? null,
+          executionEnvironment?.imageDigest ?? null,
+          executionEnvironment?.identity ?? null,
+          executionEnvironment ? claim.workerId : null,
           claim.taskId,
           claim.runId,
           claim.workerId,
@@ -1973,6 +2039,20 @@ export class ExpertTaskStore {
       environmentImage: row.environment_image == null ? null : String(row.environment_image),
       environmentImageDigest: row.environment_image_digest == null ? null : String(row.environment_image_digest),
       environmentIdentity: row.environment_identity == null ? null : String(row.environment_identity),
+      executionEnvironment:
+        row.execution_environment_revision == null ||
+        row.execution_environment_image_ref == null ||
+        row.execution_environment_image_digest == null ||
+        row.execution_environment_identity == null ||
+        row.execution_environment_worker_id == null
+          ? null
+          : {
+              revision: Number(row.execution_environment_revision),
+              imageRef: String(row.execution_environment_image_ref),
+              imageDigest: String(row.execution_environment_image_digest),
+              identity: String(row.execution_environment_identity),
+              workerId: String(row.execution_environment_worker_id),
+            },
       validationSnapshot: normalizeVerificationPolicy(
         row.validation_snapshot_json ? JSON.parse(String(row.validation_snapshot_json)) : [],
       ),

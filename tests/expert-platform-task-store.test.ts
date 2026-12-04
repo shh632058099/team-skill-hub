@@ -1275,6 +1275,57 @@ test("expert task feedback is owner-scoped, success-only, replaceable, and nulla
   }
 });
 
+test("250a69b1: clean workspace verification accepts the base commit subject", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-clean-workspace-verification-"));
+  try {
+    const store = new ExpertTaskStore(path.join(dir, "runtime.sqlite"));
+    const task = store.submit({
+      principalId: "alice",
+      scope: "tenant-a",
+      idempotencyKey: "clean-workspace-verification",
+      problem: "verify clean workspace",
+      workItemId: "work-clean",
+      workAttemptId: "attempt-clean",
+      workflowId: "review-fix-verify",
+      workflowVersion: 1,
+    });
+    const baseCommit = "a".repeat(40);
+    const summary = {
+      baseCommit,
+      changedFiles: [],
+      addedFiles: [],
+      deletedFiles: [],
+      diffStat: { filesChanged: 0, insertions: 0, deletions: 0 },
+      contentRevision: "c".repeat(64),
+    };
+    const verification = [
+      {
+        stepId: "unit",
+        type: "command",
+        evidenceType: "unit_test",
+        status: "passed" as const,
+        exitCode: 0,
+        durationMs: 20,
+        errorCode: null,
+        subjectRevision: baseCommit,
+        environmentIdentity: "worker:worker-a",
+        verifierIdentity: "team-skill-hub-worker",
+      },
+    ];
+
+    const claim = store.claim("worker-a", 1_000, 30_000)!;
+    store.complete(claim, "done", 2_000, { commitSha: baseCommit }, verification, summary);
+
+    const completed = store.get(task.taskId, "alice", "tenant-a");
+    assert.equal(completed.status, "succeeded");
+    assert.deepEqual(completed.workspaceChangeSummary, summary);
+    assert.deepEqual(completed.verificationResults, verification);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("task completion persists workspace change summary and validates verification against workspace revision", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "expert-workspace-summary-persist-"));
   const db = path.join(dir, "runtime.sqlite");

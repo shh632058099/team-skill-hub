@@ -84,6 +84,7 @@ message CompleteTaskRequest {
   string verification_results_json = 6;
   string workspace_change_summary_json = 7;
   string runtime_session_id = 8;
+  string execution_environment_json = 9;
 }
 
 message FailTaskRequest {
@@ -161,6 +162,8 @@ message PublicationOperationCompleteRequest {
   string push_refspec = 9;
   string error_code = 10;
   string error_context = 11;
+  string remote_commit_sha = 12;
+  string remote_ref = 13;
 }
 
 message ChangeRequestOperationClaimRequest {

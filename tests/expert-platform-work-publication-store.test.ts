@@ -49,6 +49,10 @@ test("publication state persists and idempotent create reuses the same identity"
     assert.equal(persisted.commitSha, "c".repeat(40));
     assert.equal(persisted.treeSha, "d".repeat(40));
     assert.equal(persisted.branchName, "skillhub/work/work1-a1");
+    const artifact = reopened.getPublicationArtifact(first.publicationId);
+    assert.equal(artifact?.artifactId, "publication:" + first.publicationId);
+    assert.equal(artifact?.commitSha, persisted.commitSha);
+    assert.equal(artifact?.treeSha, persisted.treeSha);
     assert.equal(reopened.listPublications("work-1").length, 1);
     reopened.close();
   } finally {
@@ -77,6 +81,37 @@ test("publication may persist before commit exists and pins refspec when prepare
         }),
       /PUBLICATION_IDENTITY_IMMUTABLE/,
     );
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("prepared publication keeps commit, tree and artifact identity immutable", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-publication-immutable-artifact-"));
+  try {
+    const store = new WorkPublicationStore(path.join(dir, "runtime.sqlite"));
+    const publication = store.createOrReusePublication(fixture());
+    const prepared = store.transitionPublication(publication.publicationId, "prepared", {
+      commitSha: "c".repeat(40),
+      treeSha: "d".repeat(40),
+      artifactRef: "publication:" + publication.publicationId,
+    });
+
+    for (const patch of [
+      { commitSha: "e".repeat(40) },
+      { treeSha: "f".repeat(40) },
+      { artifactRef: "publication:substituted" },
+    ]) {
+      assert.throws(
+        () => store.transitionPublication(prepared.publicationId, "approved", patch),
+        /PUBLICATION_IDENTITY_IMMUTABLE/,
+      );
+      const current = store.getPublication(prepared.publicationId);
+      assert.equal(current.commitSha, "c".repeat(40));
+      assert.equal(current.treeSha, "d".repeat(40));
+      assert.equal(current.artifactRef, "publication:" + prepared.publicationId);
+    }
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -165,7 +200,41 @@ test("publication operation claim is owner-affine and carries immutable executio
     const push = store.claimPublicationOperation("worker-1", 1200, 30_000)!;
     assert.equal(push.operation, "push");
     assert.equal(push.fencing, 2);
-    store.completePublicationOperation(push, { success: true }, 1300);
+    assert.throws(
+      () =>
+        store.completePublicationOperation(
+          push,
+          {
+            success: true,
+            remoteCommitSha: "f".repeat(40),
+            remoteRef: "refs/heads/" + publication.branchName,
+          },
+          1300,
+        ),
+      /PUBLICATION_REMOTE_COMMIT_MISMATCH/,
+    );
+    assert.throws(
+      () =>
+        store.completePublicationOperation(
+          push,
+          {
+            success: true,
+            remoteCommitSha: "c".repeat(40),
+            remoteRef: "refs/heads/wrong-target",
+          },
+          1300,
+        ),
+      /PUBLICATION_REMOTE_REF_MISMATCH/,
+    );
+    store.completePublicationOperation(
+      push,
+      {
+        success: true,
+        remoteCommitSha: "c".repeat(40),
+        remoteRef: "refs/heads/" + publication.branchName,
+      },
+      1301,
+    );
     assert.equal(store.getPublication(publication.publicationId).state, "pushed");
     store.close();
   } finally {
@@ -246,7 +315,7 @@ test("publication cancellation fences active operations and reports unknown push
     const pushClaim = store.claimPublicationOperation("worker-1", 1700, 1000)!;
     const cancelledPush = store.cancelForWork("work-1", 1800);
     assert.ok(cancelledPush.outcomeUnknownPublicationIds.includes(pushing.publicationId));
-    assert.equal(store.getPublication(pushing.publicationId).state, "failed");
+    assert.equal(store.getPublication(pushing.publicationId).state, "blocked");
     assert.equal(store.getPublication(pushing.publicationId).lastErrorCode, "WORK_CANCELLED_OUTCOME_UNKNOWN");
     assert.throws(
       () => store.completePublicationOperation(pushClaim, { success: true }, 1900),
@@ -258,7 +327,7 @@ test("publication cancellation fences active operations and reports unknown push
   }
 });
 
-test("expired pushing lease is reclaimed by the same owner with new fencing", () => {
+test("expired pushing lease becomes outcome-unknown and requires explicit reconciliation", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "work-publication-push-recovery-"));
   try {
     const store = new WorkPublicationStore(path.join(dir, "runtime.sqlite"));
@@ -293,14 +362,90 @@ test("expired pushing lease is reclaimed by the same owner with new fencing", ()
     assert.equal(first.fencing, 1);
     assert.equal(store.claimPublicationOperation("worker-1", 2099, 100), null);
 
-    const recovered = store.claimPublicationOperation("worker-1", 2101, 100)!;
-    assert.equal(recovered.operation, "push");
-    assert.equal(recovered.fencing, 2);
+    assert.equal(store.claimPublicationOperation("worker-1", 2101, 100), null);
+    const blocked = store.getPublication(publication.publicationId);
+    assert.equal(blocked.state, "blocked");
+    assert.equal(blocked.lastErrorCode, "PUBLICATION_PUSH_OUTCOME_UNKNOWN");
     assert.throws(
       () => store.completePublicationOperation(first, { success: true }, 2102),
       /STALE_PUBLICATION_OPERATION/,
     );
-    store.completePublicationOperation(recovered, { success: true }, 2102);
+    const reconciled = (store as any).reconcilePushOutcome(
+      publication.publicationId,
+      {
+        outcome: "pushed",
+        remoteRef: "refs/heads/" + publication.branchName,
+        remoteCommitSha: "c".repeat(40),
+      },
+      2200,
+    );
+    assert.equal(reconciled.state, "pushed");
+    assert.equal(reconciled.lastErrorCode, null);
+    assert.equal(
+      store.getPublicationArtifact(publication.publicationId)?.artifactId,
+      "publication:" + publication.publicationId,
+    );
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reconciliation confirming no remote push safely re-enables the same immutable publication", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-publication-push-reconcile-not-applied-"));
+  try {
+    const store = new WorkPublicationStore(path.join(dir, "runtime.sqlite"));
+    const publication = store.createOrReusePublication({
+      ...fixture(),
+      executionSnapshot: {
+        workspacePath: "/srv/workspaces/work1",
+        repositoryUrl: "/srv/remotes/ota.git",
+        defaultBranch: "main",
+        branchPrefix: "skillhub/work/",
+        protectedBranches: ["main"],
+        allowedPushRemote: "origin",
+        expectedContentRevision: "a".repeat(64),
+        approvedChangeSummary: {
+          baseCommit: "b".repeat(40),
+          changedFiles: ["README.md"],
+          addedFiles: [],
+          deletedFiles: [],
+          diffStat: { filesChanged: 1, insertions: 1, deletions: 0 },
+          contentRevision: "a".repeat(64),
+        },
+      },
+    } as any);
+    store.transitionPublication(publication.publicationId, "prepared", {
+      commitSha: "c".repeat(40),
+      treeSha: "d".repeat(40),
+      artifactRef: "publication:" + publication.publicationId,
+      pushRefspec: "c".repeat(40) + ":refs/heads/" + publication.branchName,
+    });
+    store.transitionPublication(publication.publicationId, "approved", {}, 1000);
+    const first = store.claimPublicationOperation("worker-1", 2000, 100)!;
+    assert.equal(store.claimPublicationOperation("worker-1", 2101, 100), null);
+    const reconciled = (store as any).reconcilePushOutcome(
+      publication.publicationId,
+      {
+        outcome: "not_pushed",
+        remoteRef: "refs/heads/" + publication.branchName,
+        remoteCommitSha: null,
+      },
+      2200,
+    );
+    assert.equal(reconciled.state, "approved");
+    assert.equal(reconciled.commitSha, "c".repeat(40));
+    assert.throws(
+      () => store.completePublicationOperation(first, { success: true }, 2201),
+      /STALE_PUBLICATION_OPERATION/,
+    );
+    const retry = store.claimPublicationOperation("worker-1", 2201, 100)!;
+    assert.equal(retry.fencing, 3);
+    store.completePublicationOperation(
+      retry,
+      { success: true, remoteCommitSha: "c".repeat(40), remoteRef: "refs/heads/" + publication.branchName },
+      2202,
+    );
     assert.equal(store.getPublication(publication.publicationId).state, "pushed");
     store.close();
   } finally {

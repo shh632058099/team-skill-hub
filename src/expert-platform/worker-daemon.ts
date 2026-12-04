@@ -235,7 +235,7 @@ export function createExpertWorkerRuntime(
         return true;
       }
       if (!claim.commitSha || !claim.pushRefspec) throw new Error("PUBLICATION_ARTIFACT_NOT_PREPARED");
-      await pushPublication({
+      const pushed = await pushPublication({
         workspacePath: snapshot.workspacePath,
         repositoryUrl: snapshot.repositoryUrl,
         branchName: claim.branchName,
@@ -247,7 +247,11 @@ export function createExpertWorkerRuntime(
         ...(snapshot.credentialRef ? { credentialRef: snapshot.credentialRef } : {}),
         credentials: config.gitCredentialConfigs,
       });
-      await client.completePublicationOperation(claim, { success: true });
+      await client.completePublicationOperation(claim, {
+        success: true,
+        remoteCommitSha: pushed.remoteCommitSha,
+        remoteRef: pushed.remoteRef,
+      });
       return true;
     } catch (error) {
       const raw = error instanceof Error ? error.message : "PUBLICATION_OPERATION_FAILED";

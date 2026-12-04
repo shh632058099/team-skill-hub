@@ -71,6 +71,57 @@ function parseRepositoryTarget(repositoryUrl: string): RepositoryTarget {
   return { origin, host: host.toLowerCase(), projectPath };
 }
 
+function providerForTarget(target: RepositoryTarget): "github" | "gitlab" {
+  if (target.host === "github.com" || target.host.includes("github")) return "github";
+  if (target.host === "gitlab.com" || target.host.includes("gitlab")) return "gitlab";
+  throw new Error("CHANGE_REQUEST_PROVIDER_UNSUPPORTED");
+}
+
+function assertChangeRequestResultMatchesTarget(
+  target: RepositoryTarget,
+  result: Pick<ChangeRequestResult, "provider" | "externalId" | "url">,
+): void {
+  const expectedProvider = providerForTarget(target);
+  if (result.provider !== expectedProvider) throw new Error("CHANGE_REQUEST_PROVIDER_MISMATCH");
+  const externalId = required(result.externalId, "CHANGE_REQUEST_EXTERNAL_ID_INVALID");
+  if (!/^\d+$/.test(externalId)) throw new Error("CHANGE_REQUEST_EXTERNAL_ID_INVALID");
+  let url: URL;
+  try {
+    url = new URL(required(result.url, "CHANGE_REQUEST_TARGET_MISMATCH"));
+  } catch {
+    throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+  }
+  if (url.hostname.toLowerCase() !== target.host) throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+  const actualPath = decodeURIComponent(url.pathname).replace(/\/+$/, "");
+  const expectedPath =
+    expectedProvider === "github"
+      ? `/${target.projectPath}/pull/${externalId}`
+      : `/${target.projectPath}/-/merge_requests/${externalId}`;
+  if (actualPath !== expectedPath) throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+}
+
+export function changeRequestProviderIdForRepositoryUrl(repositoryUrl: string): "github" | "gitlab" {
+  return providerForTarget(parseRepositoryTarget(repositoryUrl));
+}
+
+export function assertChangeRequestResultMatchesRepository(
+  repositoryUrl: string,
+  result: Pick<ChangeRequestResult, "provider" | "externalId" | "url">,
+): void {
+  assertChangeRequestResultMatchesTarget(parseRepositoryTarget(repositoryUrl), result);
+}
+
+async function requestWithUnknownOutcome(request: () => Promise<Response>): Promise<Response> {
+  let response: Response;
+  try {
+    response = await request();
+  } catch {
+    throw new Error("CHANGE_REQUEST_OUTCOME_UNKNOWN");
+  }
+  if (response.status >= 500) throw new Error("CHANGE_REQUEST_OUTCOME_UNKNOWN");
+  return response;
+}
+
 function resolveToken(credentials: CredentialMap, credentialGrantRef: string): string {
   const ref = required(credentialGrantRef, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
   const credential = credentials[ref];
@@ -127,21 +178,25 @@ export class GitHubChangeRequestProvider implements ChangeRequestProvider {
       baseBranch: pr.base.ref,
     };
     assertIdentity(input, result);
+    assertChangeRequestResultMatchesTarget(this.target, result);
     return result;
   }
 
   async create(input: CreateChangeRequestInput): Promise<ChangeRequestResult> {
     const token = resolveToken(this.credentials, input.credentialGrantRef);
     const pullsUrl = `${this.apiBase()}/repos/${this.target.projectPath}/pulls`;
-    let response = await this.request(pullsUrl, token, {
-      method: "POST",
-      body: JSON.stringify({
-        title: input.title,
-        head: input.headBranch,
-        base: input.baseBranch,
-        body: input.body,
+    let response = await requestWithUnknownOutcome(() =>
+      this.request(pullsUrl, token, {
+        method: "POST",
+        body: JSON.stringify({
+          title: input.title,
+          head: input.headBranch,
+          base: input.baseBranch,
+          body: input.body,
+        }),
       }),
-    });
+    );
+    const postAccepted = response.ok;
     let pr: GitHubPullRequest | undefined;
     if (response.ok) pr = (await response.json().catch(() => undefined)) as GitHubPullRequest | undefined;
 
@@ -152,23 +207,33 @@ export class GitHubChangeRequestProvider implements ChangeRequestProvider {
         head: `${owner}:${input.headBranch}`,
         base: input.baseBranch,
       });
-      response = await this.request(`${pullsUrl}?${query.toString()}`, token, { method: "GET" });
+      response = await requestWithUnknownOutcome(() =>
+        this.request(`${pullsUrl}?${query.toString()}`, token, { method: "GET" }),
+      );
       if (!response.ok) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
       const rows = (await response.json().catch(() => [])) as GitHubPullRequest[];
       pr = rows[0];
-      if (pr?.state === "closed" && !pr.merged_at && pr.number) {
-        const reopened = await this.request(`${pullsUrl}/${pr.number}`, token, {
-          method: "PATCH",
-          body: JSON.stringify({ state: "open" }),
-        });
+      if (pr && pr.state === "closed" && !pr.merged_at && pr.number) {
+        const pullRequestNumber = pr.number;
+        const reopened = await requestWithUnknownOutcome(() =>
+          this.request(`${pullsUrl}/${pullRequestNumber}`, token, {
+            method: "PATCH",
+            body: JSON.stringify({ state: "open" }),
+          }),
+        );
         if (!reopened.ok) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
         pr = (await reopened.json().catch(() => undefined)) as GitHubPullRequest | undefined;
       }
     }
 
-    if (!pr?.number || !pr.html_url) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
+    if (!pr || !pr.number || !pr.html_url) {
+      throw new Error(postAccepted ? "CHANGE_REQUEST_OUTCOME_UNKNOWN" : "CHANGE_REQUEST_CREATE_FAILED");
+    }
     if (!pr.head?.sha || !pr.base?.ref) {
-      const detail = await this.request(`${pullsUrl}/${pr.number}`, token, { method: "GET" });
+      const pullRequestNumber = pr.number;
+      const detail = await requestWithUnknownOutcome(() =>
+        this.request(`${pullsUrl}/${pullRequestNumber}`, token, { method: "GET" }),
+      );
       if (!detail.ok) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
       pr = (await detail.json().catch(() => undefined)) as GitHubPullRequest | undefined;
     }
@@ -210,6 +275,7 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
     };
     assertIdentity(input, result);
     if (mr.source_branch && mr.source_branch !== input.headBranch) throw new Error("CHANGE_REQUEST_HEAD_MISMATCH");
+    assertChangeRequestResultMatchesTarget(this.target, result);
     return result;
   }
 
@@ -217,15 +283,18 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
     const token = resolveToken(this.credentials, input.credentialGrantRef);
     const project = encodeURIComponent(this.target.projectPath);
     const mrUrl = `${this.target.origin}/api/v4/projects/${project}/merge_requests`;
-    let response = await this.request(mrUrl, token, {
-      method: "POST",
-      body: JSON.stringify({
-        source_branch: input.headBranch,
-        target_branch: input.baseBranch,
-        title: input.title,
-        description: input.body,
+    let response = await requestWithUnknownOutcome(() =>
+      this.request(mrUrl, token, {
+        method: "POST",
+        body: JSON.stringify({
+          source_branch: input.headBranch,
+          target_branch: input.baseBranch,
+          title: input.title,
+          description: input.body,
+        }),
       }),
-    });
+    );
+    const postAccepted = response.ok;
     let mr: GitLabMergeRequest | undefined;
     if (response.ok) mr = (await response.json().catch(() => undefined)) as GitLabMergeRequest | undefined;
 
@@ -235,23 +304,33 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
         source_branch: input.headBranch,
         target_branch: input.baseBranch,
       });
-      response = await this.request(`${mrUrl}?${query.toString()}`, token, { method: "GET" });
+      response = await requestWithUnknownOutcome(() =>
+        this.request(`${mrUrl}?${query.toString()}`, token, { method: "GET" }),
+      );
       if (!response.ok) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
       const rows = (await response.json().catch(() => [])) as GitLabMergeRequest[];
       mr = rows[0];
-      if (mr?.state === "closed" && !mr.merged_at && mr.iid) {
-        const reopened = await this.request(`${mrUrl}/${mr.iid}`, token, {
-          method: "PUT",
-          body: JSON.stringify({ state_event: "reopen" }),
-        });
+      if (mr && mr.state === "closed" && !mr.merged_at && mr.iid) {
+        const mergeRequestIid = mr.iid;
+        const reopened = await requestWithUnknownOutcome(() =>
+          this.request(`${mrUrl}/${mergeRequestIid}`, token, {
+            method: "PUT",
+            body: JSON.stringify({ state_event: "reopen" }),
+          }),
+        );
         if (!reopened.ok) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
         mr = (await reopened.json().catch(() => undefined)) as GitLabMergeRequest | undefined;
       }
     }
 
-    if (!mr?.iid || !mr.web_url) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
+    if (!mr || !mr.iid || !mr.web_url) {
+      throw new Error(postAccepted ? "CHANGE_REQUEST_OUTCOME_UNKNOWN" : "CHANGE_REQUEST_CREATE_FAILED");
+    }
     if (!mr.sha || !mr.target_branch) {
-      const detail = await this.request(`${mrUrl}/${mr.iid}`, token, { method: "GET" });
+      const mergeRequestIid = mr.iid;
+      const detail = await requestWithUnknownOutcome(() =>
+        this.request(`${mrUrl}/${mergeRequestIid}`, token, { method: "GET" }),
+      );
       if (!detail.ok) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
       mr = (await detail.json().catch(() => undefined)) as GitLabMergeRequest | undefined;
     }
@@ -265,12 +344,8 @@ export function createGitChangeRequestProvider(
   credentials: CredentialMap,
   fetchImpl: FetchLike = fetch,
 ): ChangeRequestProvider {
-  const target = parseRepositoryTarget(repositoryUrl);
-  if (target.host === "github.com" || target.host.includes("github")) {
-    return new GitHubChangeRequestProvider(repositoryUrl, credentials, fetchImpl);
-  }
-  if (target.host === "gitlab.com" || target.host.includes("gitlab")) {
-    return new GitLabChangeRequestProvider(repositoryUrl, credentials, fetchImpl);
-  }
-  throw new Error("CHANGE_REQUEST_PROVIDER_UNSUPPORTED");
+  const provider = changeRequestProviderIdForRepositoryUrl(repositoryUrl);
+  return provider === "github"
+    ? new GitHubChangeRequestProvider(repositoryUrl, credentials, fetchImpl)
+    : new GitLabChangeRequestProvider(repositoryUrl, credentials, fetchImpl);
 }

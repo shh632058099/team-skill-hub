@@ -1,4 +1,9 @@
 import { createHash } from "node:crypto";
+import type {
+  WorkDagOutputContract,
+  WorkDagOutputConsumer as WorkDagOutputContractConsumer,
+  WorkDagOutputContractSnapshot,
+} from "./work-dag-output-contracts.js";
 
 export type DagScalar = string | number | boolean | null;
 export type DagPredicate =
@@ -45,6 +50,20 @@ export interface DagContext {
   subject: string | null;
   primaryResource?: string | null;
   resourceSubjects?: Readonly<Record<string, string>>;
+  outputContracts?: WorkDagOutputContractSnapshot;
+  authorizedResources?: readonly string[];
+  resourceEnvironments?: Readonly<
+    Record<
+      string,
+      {
+        revision: number;
+        imageRef: string | null;
+        imageDigest: string | null;
+        identity: string | null;
+        mutationFailure?: { revision: number; errorCode: string; at: number } | null;
+      }
+    >
+  >;
   facts: Readonly<Record<string, DagScalar>>;
   factRecords?: ReadonlyArray<{
     key: string;
@@ -52,6 +71,14 @@ export interface DagContext {
     subject: string | null;
     resource?: string | null;
     createdAt?: number;
+    factId?: string;
+    sourceExecutionId?: string;
+    contractVersion?: string;
+    contractDigest?: string;
+    requirementSemanticsDigest?: string;
+    relevantPolicyDigest?: string;
+    sourceKind?: "dag_execution" | "platform_compatibility" | "legacy_compatibility";
+    stale?: boolean;
   }>;
   evidence: ReadonlyArray<{
     type: string;
@@ -60,8 +87,32 @@ export interface DagContext {
     passed: boolean;
     stale: boolean;
     createdAt?: number;
+    sourceExecutionId?: string;
+    contractVersion?: string;
+    contractDigest?: string;
+    requirementSemanticsDigest?: string;
+    relevantPolicyDigest?: string;
+    environmentRevision?: number | null;
+    environmentImageRef?: string | null;
+    environmentImageDigest?: string | null;
+    environmentIdentity?: string | null;
   }>;
-  artifacts: ReadonlyArray<{ type: string; subject: string | null; resource?: string | null }>;
+  sourceExecutionId?: string;
+  contractVersion?: string;
+  contractDigest?: string;
+  artifacts: ReadonlyArray<{
+    type: string;
+    subject: string | null;
+    resource?: string | null;
+    stale?: boolean;
+    createdAt?: number;
+    artifactId?: string;
+    sourceExecutionId?: string;
+    contractVersion?: string;
+    contractDigest?: string;
+    requirementSemanticsDigest?: string;
+    relevantPolicyDigest?: string;
+  }>;
   blockers: readonly string[];
   cancelled: boolean;
 }
@@ -210,7 +261,7 @@ function latestExecutions(executions: readonly DagExecution[]): Map<string, DagE
 }
 
 export function canonicalResourceIdentity(resource?: string | null, primaryResource?: string | null): string | null {
-  if (resource === "workspace" && primaryResource?.startsWith("repo:")) return primaryResource;
+  if (resource === "workspace") return primaryResource ?? null;
   return resource ?? null;
 }
 
@@ -220,9 +271,125 @@ export function subjectForResource(context: DagContext, resource?: string | null
     return context.resourceSubjects[canonical] ?? null;
   }
   if (canonical?.startsWith("repo:")) {
-    return canonical === context.primaryResource ? context.subject : null;
+    if (canonical !== context.primaryResource) return null;
+    // Once resource-specific subjects exist, the Work subject may be a composite
+    // digest. Never reuse that aggregate digest as the primary repository subject.
+    if (Object.keys(context.resourceSubjects ?? {}).length > 0) return null;
+    return context.subject;
   }
   return context.subject;
+}
+
+function contractForPredicate(
+  predicate: DagPredicate,
+  contracts: WorkDagOutputContractSnapshot,
+): WorkDagOutputContract | null {
+  switch (predicate.kind) {
+    case "fact":
+      return contracts.facts[predicate.key] ?? null;
+    case "evidence":
+      return contracts.evidence[predicate.type] ?? null;
+    case "artifact":
+      return contracts.artifacts[predicate.type] ?? null;
+    default:
+      return null;
+  }
+}
+
+function contractAllowsConsumer(contract: WorkDagOutputContract, consumer: WorkDagOutputContractConsumer): boolean {
+  return (
+    contract.consumers.includes(consumer) && (consumer !== "requirement_satisfaction" || contract.maySatisfyRequirement)
+  );
+}
+
+function contractValueMatches(contract: WorkDagOutputContract, value: DagScalar): boolean {
+  switch (contract.valueType) {
+    case "string":
+      return typeof value === "string";
+    case "number":
+      return typeof value === "number" && Number.isFinite(value);
+    case "boolean":
+      return typeof value === "boolean";
+    case "null":
+      return value === null;
+    default:
+      return false;
+  }
+}
+
+function outputRecordScopeMatches(
+  contract: WorkDagOutputContract,
+  record: {
+    subject: string | null;
+    resource?: string | null;
+    sourceExecutionId?: string;
+    contractVersion?: string;
+    contractDigest?: string;
+  },
+  context: DagContext,
+  resource?: string | null,
+): boolean {
+  if (
+    !record.sourceExecutionId ||
+    !context.outputContracts ||
+    record.contractVersion !== context.outputContracts.version
+  ) {
+    return false;
+  }
+  // The store validates the immutable source snapshot digest and compares the
+  // compatibility digest before projecting stale=false. Exact digests also
+  // encode producer/consumer sets, which may legitimately change after replan.
+  const targetResource = canonicalResourceIdentity(resource, context.primaryResource);
+  const recordResource = canonicalResourceIdentity(record.resource, context.primaryResource);
+  const targetSubject = subjectForResource(context, resource);
+  const workspaceOnly =
+    resource === "workspace" &&
+    context.primaryResource === null &&
+    !(context.authorizedResources ?? Object.keys(context.resourceSubjects ?? {})).some((item) =>
+      item.startsWith("repo:"),
+    ) &&
+    recordResource === null;
+
+  switch (contract.scope) {
+    case "global":
+      if (recordResource !== null) return false;
+      break;
+    case "work":
+    case "attempt":
+      if (targetResource !== null || recordResource !== null) return false;
+      break;
+    case "resource": {
+      if (targetResource === null || recordResource !== targetResource) {
+        if (!workspaceOnly) return false;
+      }
+      break;
+    }
+    case "execution":
+    case "event":
+      if (
+        (contract.requiresResourceBinding === true ||
+          (contract.scope === "event" && contract.requiresResourceBinding !== false)) &&
+        (targetResource === null || recordResource !== targetResource)
+      ) {
+        return false;
+      }
+      if (!record.sourceExecutionId) return false;
+      break;
+  }
+
+  switch (contract.validity.subject) {
+    case "none":
+      // The output does not depend on a subject revision. A producer may still
+      // attach one as audit provenance; it must not make the output stale.
+      return true;
+    case "work_subject":
+      return targetResource === null && context.subject !== null && record.subject === context.subject;
+    case "resource_subject":
+      return (
+        (targetResource !== null && targetSubject !== null && record.subject === targetSubject) ||
+        (workspaceOnly && context.subject !== null && record.subject === context.subject)
+      );
+  }
 }
 
 export function evaluatePredicate(
@@ -230,12 +397,30 @@ export function evaluatePredicate(
   c: DagContext,
   executions: readonly DagExecution[] = [],
   resource?: string | null,
+  consumer: WorkDagOutputContractConsumer = "planner_context",
 ): DagTruth {
+  const contract = c.outputContracts ? contractForPredicate(p, c.outputContracts) : null;
+  const evaluationResource =
+    resource === undefined &&
+    contract &&
+    (contract.scope === "resource" ||
+      contract.requiresResourceBinding === true ||
+      (contract.scope === "event" && contract.requiresResourceBinding !== false))
+      ? (c.primaryResource ?? "workspace")
+      : resource;
+  if (
+    c.outputContracts &&
+    (p.kind === "fact" || p.kind === "evidence" || p.kind === "artifact") &&
+    (!contract || !contractAllowsConsumer(contract, consumer))
+  ) {
+    return "unknown";
+  }
+
   switch (p.kind) {
     case "always":
       return true;
     case "resource_active": {
-      const canonical = canonicalResourceIdentity(resource, c.primaryResource);
+      const canonical = canonicalResourceIdentity(evaluationResource, c.primaryResource);
       if (canonical?.startsWith("repo:")) {
         if (c.resourceSubjects && Object.hasOwn(c.resourceSubjects, canonical)) return true;
         return canonical === c.primaryResource && c.subject !== null;
@@ -247,7 +432,23 @@ export function evaluatePredicate(
       return c.subject !== null;
     }
     case "fact": {
-      const records = c.factRecords?.filter((record) => record.key === p.key) ?? [];
+      const records = c.factRecords?.filter((record) => record.key === p.key && record.stale !== true) ?? [];
+      if (c.outputContracts) {
+        const currentContract = contract!;
+        const matches = records.filter(
+          (record) =>
+            record.sourceKind !== "legacy_compatibility" &&
+            contractValueMatches(currentContract, record.value) &&
+            outputRecordScopeMatches(currentContract, record, c, evaluationResource),
+        );
+        if (!matches.length) return "unknown";
+        let latest = matches[0]!;
+        for (let index = 1; index < matches.length; index++) {
+          const candidate = matches[index]!;
+          if ((candidate.createdAt ?? index) >= (latest.createdAt ?? index - 1)) latest = candidate;
+        }
+        return latest.value === p.equals;
+      }
       if (records.length > 0) {
         const targetResource = canonicalResourceIdentity(resource, c.primaryResource);
         const targetSubject = subjectForResource(c, resource);
@@ -269,14 +470,17 @@ export function evaluatePredicate(
       return Object.hasOwn(c.facts, p.key) ? c.facts[p.key] === p.equals : "unknown";
     }
     case "evidence": {
-      const subject = subjectForResource(c, resource);
-      const targetResource = canonicalResourceIdentity(resource, c.primaryResource);
+      const subject = subjectForResource(c, evaluationResource);
+      const targetResource = canonicalResourceIdentity(evaluationResource, c.primaryResource);
       const matches = c.evidence.filter(
         (e) =>
           e.type === p.type &&
-          e.subject === subject &&
           !e.stale &&
-          (resource == null || canonicalResourceIdentity(e.resource, c.primaryResource) === targetResource),
+          (c.outputContracts
+            ? outputRecordScopeMatches(contract!, e, c, evaluationResource)
+            : e.subject === subject &&
+              (evaluationResource == null ||
+                canonicalResourceIdentity(e.resource, c.primaryResource) === targetResource)),
       );
       if (!matches.length) return "unknown";
       let latest = matches[0]!;
@@ -287,18 +491,24 @@ export function evaluatePredicate(
       return latest.passed;
     }
     case "artifact": {
-      const targetResource = canonicalResourceIdentity(resource, c.primaryResource);
+      const targetResource = canonicalResourceIdentity(evaluationResource, c.primaryResource);
       return c.artifacts.some(
         (a) =>
           a.type === p.type &&
-          a.subject === subjectForResource(c, resource) &&
-          (resource == null || canonicalResourceIdentity(a.resource, c.primaryResource) === targetResource),
+          a.stale !== true &&
+          (c.outputContracts
+            ? outputRecordScopeMatches(contract!, a, c, evaluationResource)
+            : a.subject === subjectForResource(c, evaluationResource) &&
+              (evaluationResource == null ||
+                canonicalResourceIdentity(a.resource, c.primaryResource) === targetResource)),
       )
         ? true
         : "unknown";
     }
     case "subject":
-      return subjectForResource(c, resource) === null ? "unknown" : subjectForResource(c, resource) === p.revision;
+      return subjectForResource(c, evaluationResource) === null
+        ? "unknown"
+        : subjectForResource(c, evaluationResource) === p.revision;
     case "no_blocker":
       return c.blockers.length === 0;
     case "node_result": {
@@ -308,6 +518,33 @@ export function evaluatePredicate(
     default:
       return "unknown";
   }
+}
+
+export type DagObligationState = "inactive" | "satisfied" | "unresolved_condition" | "missing_satisfaction";
+
+export function obligationState(
+  obligation: DagObligation,
+  context: DagContext,
+  executions: readonly DagExecution[] = [],
+): DagObligationState {
+  const condition = evaluatePredicate(
+    obligation.condition,
+    context,
+    executions,
+    obligation.resource,
+    "requirement_condition",
+  );
+  if (condition === false) return "inactive";
+  if (condition === "unknown") return "unresolved_condition";
+  return evaluatePredicate(
+    obligation.satisfaction,
+    context,
+    executions,
+    obligation.resource,
+    "requirement_satisfaction",
+  ) === true
+    ? "satisfied"
+    : "missing_satisfaction";
 }
 
 function hasDependencyPath(graph: DagGraph, sourceNodeId: string, targetNodeId: string): boolean {
@@ -337,6 +574,14 @@ export function readyNodes(graph: DagGraph, executions: readonly DagExecution[],
     const state = latest.get(n.id)?.state;
     if (state && state !== "pending") return false;
     if (n.subject !== null && n.subject !== subjectForResource(context, n.resource)) return false;
+    const environmentResource = canonicalResourceIdentity(n.resource, context.primaryResource) ?? "workspace";
+    if (
+      context.resourceEnvironments?.[environmentResource]?.mutationFailure &&
+      n.kind !== "agent" &&
+      n.kind !== "wait"
+    ) {
+      return false;
+    }
     if (
       unknownCurrent.some((execution) => {
         const unknownNode = nodesById.get(execution.nodeId);
@@ -365,17 +610,21 @@ export function readyNodes(graph: DagGraph, executions: readonly DagExecution[],
     )
       return false;
     return (
-      n.requirements.every((p) => evaluatePredicate(p, context, executions, n.resource) === true) &&
+      n.requirements.every(
+        (predicate) => evaluatePredicate(predicate, context, executions, n.resource, "node_requirement") === true,
+      ) &&
       graph.edges
-        .filter((e) => e.to === n.id)
-        .every((e) => {
-          const sourceState = latest.get(e.from)?.state;
-          if (e.predicate?.kind === "node_result" && e.predicate.nodeId === e.from) {
-            return evaluatePredicate(e.predicate, context, executions, n.resource) === true;
+        .filter((edge) => edge.to === n.id)
+        .every((edge) => {
+          const sourceNode = nodesById.get(edge.from);
+          const sourceState = latest.get(edge.from)?.state;
+          if (edge.predicate?.kind === "node_result" && edge.predicate.nodeId === edge.from) {
+            return evaluatePredicate(edge.predicate, context, executions, sourceNode?.resource) === true;
           }
           return (
             sourceState === "succeeded" &&
-            (!e.predicate || evaluatePredicate(e.predicate, context, executions, n.resource) === true)
+            (!edge.predicate ||
+              evaluatePredicate(edge.predicate, context, executions, sourceNode?.resource, "edge_predicate") === true)
           );
         })
     );
@@ -384,15 +633,10 @@ export function readyNodes(graph: DagGraph, executions: readonly DagExecution[],
 
 export function expandResourceEvidenceObligations(
   obligations: readonly DagObligation[],
-  graph: DagGraph,
+  _graph: DagGraph,
   retainedResources: readonly string[] = [],
 ): DagObligation[] {
-  const resources = [
-    ...new Set([
-      ...retainedResources.filter((resource) => resource.startsWith("repo:")),
-      ...graph.nodes.filter((node) => node.mutates && node.resource?.startsWith("repo:")).map((node) => node.resource!),
-    ]),
-  ].sort();
+  const resources = [...new Set(retainedResources.filter((resource) => resource.startsWith("repo:")))].sort();
   if (resources.length < 2) return obligations.map((item) => structuredClone(item));
   return obligations.flatMap((obligation) => {
     if (obligation.resource !== undefined) return [structuredClone(obligation)];
@@ -434,13 +678,9 @@ export function completion(
     if (e.state !== "succeeded" && e.state !== "superseded")
       missing.push("NODE_" + e.state.toUpperCase() + ":" + e.nodeId);
   }
-  for (const o of obligations) {
-    const condition = evaluatePredicate(o.condition, c, currentExecutions, o.resource);
-    if (
-      condition === "unknown" ||
-      (condition === true && evaluatePredicate(o.satisfaction, c, currentExecutions, o.resource) !== true)
-    )
-      missing.push(o.id);
+  for (const obligation of obligations) {
+    const state = obligationState(obligation, c, currentExecutions);
+    if (state !== "inactive" && state !== "satisfied") missing.push(obligation.id);
   }
   return { ready: missing.length === 0, missing };
 }

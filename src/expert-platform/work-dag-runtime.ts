@@ -1,5 +1,7 @@
 import { stableDigest, type DagGraph, type DagScalar, type DagState } from "./work-dag.js";
 import type { PlannerFrozenInput } from "./work-dag-policy.js";
+import type { WorkDagOutputContractSnapshot } from "./work-dag-output-contracts.js";
+import type { ExecutionEnvironmentBinding } from "./verification-policy.js";
 
 export interface WorkDagRevisionRecord {
   workItemId: string;
@@ -15,6 +17,7 @@ export interface WorkDagRevisionRecord {
   plannerInputDigest: string;
   graph: DagGraph;
   semanticDigest: string;
+  outputContractSnapshot: WorkDagOutputContractSnapshot | null;
   createdAt: number;
 }
 
@@ -56,6 +59,7 @@ export interface WorkDagNodeExecutionRecord {
   startedAt: number | null;
   finishedAt: number | null;
   result: DagNodeResult | null;
+  startEnvironment: (ExecutionEnvironmentBinding & { workerId: string }) | null;
   externalRef: string | null;
   createdAt: number;
   updatedAt: number;
@@ -80,6 +84,10 @@ export interface DagNodeEvidenceOutput {
   resourceIdentity?: string | null;
   verifierIdentity: string;
   artifactRef?: string;
+  environmentRevision?: number;
+  environmentImageRef?: string;
+  environmentImageDigest?: string;
+  environmentIdentity?: string;
 }
 export interface DagNodeResult {
   status: "succeeded" | "failed" | "external_outcome_unknown";
@@ -87,6 +95,7 @@ export interface DagNodeResult {
   facts?: DagNodeFactOutput[];
   artifacts?: DagNodeArtifactOutput[];
   evidence?: DagNodeEvidenceOutput[];
+  executionEnvironment?: ExecutionEnvironmentBinding & { workerId?: string };
   externalRef?: string;
 }
 export interface WorkDagFactRecord {
@@ -97,6 +106,10 @@ export interface WorkDagFactRecord {
   subjectRevision: string | null;
   resourceIdentity: string | null;
   sourceExecutionId: string;
+  contractVersion: string;
+  contractDigest: string;
+  requirementSemanticsDigest: string;
+  relevantPolicyDigest: string;
   createdAt: number;
 }
 export interface WorkDagEvidenceRecord {
@@ -110,6 +123,13 @@ export interface WorkDagEvidenceRecord {
   artifactRef: string | null;
   sourceExecutionId: string;
   requirementSemanticsDigest: string;
+  contractVersion: string;
+  contractDigest: string;
+  relevantPolicyDigest: string;
+  environmentRevision: number | null;
+  environmentImageRef: string | null;
+  environmentImageDigest: string | null;
+  environmentIdentity: string | null;
   createdAt: number;
 }
 
@@ -121,6 +141,10 @@ export interface WorkDagArtifactRecord {
   subjectRevision: string | null;
   resourceIdentity: string | null;
   sourceExecutionId: string;
+  contractVersion: string;
+  contractDigest: string;
+  requirementSemanticsDigest: string;
+  relevantPolicyDigest: string;
   createdAt: number;
 }
 export type WorkDagWaitState = "waiting" | "signaled" | "expired" | "cancelled";

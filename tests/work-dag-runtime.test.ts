@@ -12,7 +12,80 @@ import {
 import { WorkDagSeedPlanner } from "../src/expert-platform/work-dag-planners.js";
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 import { WorkDagRuntime } from "../src/expert-platform/work-dag-runtime-service.js";
-import { workflowOnlyDagPolicyContext } from "../src/expert-platform/work-dag-policy-context.js";
+import {
+  workDagPolicyContextDigest,
+  workflowOnlyDagPolicyContext,
+} from "../src/expert-platform/work-dag-policy-context.js";
+
+const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
+const TRUSTED_EXPERT_IDENTITY = "team-skill-hub";
+
+type TestEnvironmentBinding = {
+  revision: number;
+  imageRef: string;
+  imageDigest: string;
+  identity: string;
+  workerId: string;
+};
+
+function evidenceEnvironmentFields(binding: TestEnvironmentBinding) {
+  return {
+    environmentRevision: binding.revision,
+    environmentImageRef: binding.imageRef,
+    environmentImageDigest: binding.imageDigest,
+    environmentIdentity: binding.identity,
+  };
+}
+
+function prepareRuntimeEnvironment(
+  store: WorkOrchestrationStore,
+  workItemId: string,
+  workerId: string,
+  now = Date.now(),
+): { attemptId: string; binding: TestEnvironmentBinding } {
+  let attempt = store.getActiveAttempt(workItemId);
+  if (!attempt) {
+    const work = store.getWorkInternal(workItemId);
+    attempt = store.createWorkAttempt(
+      workItemId,
+      "a",
+      "s",
+      work.stateRevision,
+      {
+        reason: "initial",
+        expertId: "test-expert",
+        deploymentId: "test-deployment",
+        deploymentConfigVersion: 1,
+        createdBy: "a",
+      },
+      now,
+    );
+  }
+  const workspace = store.ensureWorkspace(workItemId, attempt.workAttemptId, { resourceKey: "workspace" });
+  if (workspace.ownerWorkerId !== workerId) {
+    store.assignWorkspaceOwner(workspace.workspaceId, workerId, "/srv/work/" + workspace.workspaceKey, now + 1);
+  }
+  const environment = store.bindWorkspaceExecutionEnvironmentBase(
+    workspace.workspaceId,
+    workerId,
+    "team-skill-hub-test:1",
+    "sha256:" + "1".repeat(64),
+    now + 2,
+  );
+  const imageRef = environment.imageRef ?? environment.baseImageRef;
+  const imageDigest = environment.imageDigest ?? environment.baseImageDigest;
+  if (!imageRef || !imageDigest) throw new Error("TEST_EXECUTION_ENVIRONMENT_NOT_BOUND");
+  return {
+    attemptId: attempt.workAttemptId,
+    binding: {
+      revision: environment.revision,
+      imageRef,
+      imageDigest,
+      identity: environment.identity ?? `workspace:${environment.workspaceKey}|rev:0|image:${imageDigest}`,
+      workerId,
+    },
+  };
+}
 
 function fixture(
   requiredEvidence: string[],
@@ -53,6 +126,10 @@ function fixture(
     workflowId: "dynamic-runtime",
   });
   store.ensureRequirementSnapshot(work.workItemId);
+  if (requiredEvidence.some((type) => type !== "expert_result")) {
+    const current = store.getWorkInternal(work.workItemId);
+    store.setCurrentSubjectRevision(work.workItemId, "a", "s", current.stateRevision, "workspace:initial", 56);
+  }
   return { dir, store, workId: work.workItemId };
 }
 
@@ -101,7 +178,9 @@ test("runtime plans, executes and completes from durable requirements", async ()
       async execute() {
         return {
           status: "succeeded",
-          evidence: [{ type: "expert_result", passed: true, subjectRevision: null, verifierIdentity: "fake" }],
+          evidence: [
+            { type: "expert_result", passed: true, subjectRevision: null, verifierIdentity: TRUSTED_EXPERT_IDENTITY },
+          ],
         };
       },
     };
@@ -120,41 +199,99 @@ test("runtime plans, executes and completes from durable requirements", async ()
   }
 });
 
-test("verification failure causes agent repair re-plan, then a fresh verification node", async () => {
-  const f = fixture(["unit_test"]);
+test("542174bb: build failure triggers repair, then build and unit tests pass on the changed subject", async () => {
+  const f = fixture(["build", "unit_test"]);
   try {
-    let verificationCalls = 0;
+    const verificationCalls: string[] = [];
+    const verifiedSubjects: string[] = [];
     const verification: WorkDagExecutorAdapter = {
       kind: "verification",
-      capability: "unit_test",
-      async execute() {
-        verificationCalls++;
-        return verificationCalls === 1
-          ? {
-              status: "failed",
-              summary: "test failed",
-              evidence: [{ type: "unit_test", passed: false, subjectRevision: null, verifierIdentity: "fake" }],
-            }
-          : {
-              status: "succeeded",
-              evidence: [{ type: "unit_test", passed: true, subjectRevision: null, verifierIdentity: "fake" }],
-            };
+      async execute(context) {
+        verificationCalls.push(context.node.capability);
+        const environment = prepareRuntimeEnvironment(f.store, f.workId, "worker");
+        const subjectRevision = f.store.getWorkInternal(f.workId).currentSubjectRevision ?? "missing";
+        verifiedSubjects.push(subjectRevision);
+        const passed =
+          context.node.capability !== "build" || verificationCalls.filter((item) => item === "build").length > 1;
+        return {
+          status: passed ? "succeeded" : "failed",
+          ...(passed ? {} : { summary: "BUILD_FAILED" }),
+          executionEnvironment: environment.binding,
+          evidence: [
+            {
+              type: context.node.capability,
+              passed,
+              subjectRevision,
+              resourceIdentity: "workspace",
+              verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+              ...evidenceEnvironmentFields(environment.binding),
+            },
+          ],
+        };
       },
     };
     const agent: WorkDagExecutorAdapter = {
       kind: "agent",
       async execute() {
-        return { status: "succeeded", facts: [{ key: "repair.done", value: true }] };
+        const environment = prepareRuntimeEnvironment(f.store, f.workId, "worker");
+        const current = f.store.getWorkInternal(f.workId);
+        f.store.setCurrentSubjectRevision(f.workId, "a", "s", current.stateRevision, "workspace:after-repair", 160);
+        return {
+          status: "succeeded",
+          executionEnvironment: environment.binding,
+          facts: [
+            { key: "agent.completed", value: true },
+            { key: "workspace.changed", value: true },
+          ],
+        };
+      },
+    };
+    const policyContextProvider = {
+      resolve(_work: unknown, workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>) {
+        const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+        const policyContextWithoutDigest = {
+          ...base,
+          deployment: {
+            deploymentId: "test-deployment",
+            configVersion: 1,
+            expertId: "test-expert",
+            runtimeProfile: "test",
+            digest: "test-deployment@1",
+          },
+        };
+        return {
+          ...policyContextWithoutDigest,
+          digest: workDagPolicyContextDigest(policyContextWithoutDigest),
+        };
       },
     };
     const runtime = new WorkDagRuntime(
       f.store,
-      new WorkDagPlannerCoordinator(f.store, new WorkDagSeedPlanner()),
+      new WorkDagPlannerCoordinator(f.store, new WorkDagSeedPlanner(), 30_000, policyContextProvider),
       new WorkDagScheduler(f.store, [agent, verification]),
     );
     await drive(runtime, f.workId);
-    assert.equal(f.store.getWorkInternal(f.workId).status, "completed");
-    assert.equal(verificationCalls, 2);
+    const activeAttempt = f.store.getActiveAttempt(f.workId);
+    if (activeAttempt) {
+      const activeWork = f.store.getWorkInternal(f.workId);
+      f.store.finishWorkAttempt(
+        f.workId,
+        activeAttempt.workAttemptId,
+        "a",
+        "s",
+        activeWork.stateRevision,
+        "succeeded",
+        "running",
+        200,
+      );
+    }
+    await drive(runtime, f.workId);
+    const finalWork = f.store.getWorkInternal(f.workId);
+    assert.equal(finalWork.status, "completed");
+    assert.equal(finalWork.currentSubjectRevision, "workspace:after-repair");
+    assert.deepEqual(verificationCalls, ["build", "build", "unit_test"]);
+    assert.deepEqual(verifiedSubjects, ["workspace:initial", "workspace:after-repair", "workspace:after-repair"]);
+    assert.equal(f.store.listAttempts(f.workId).length, 1, JSON.stringify(f.store.listAttempts(f.workId)));
     assert.ok(f.store.listDagRevisions(f.workId).length >= 3);
     assert.ok(
       f.store
@@ -177,7 +314,7 @@ test("accepted failure-conditioned branch runs before generic failure replanning
           id: "verify",
           kind: "verification",
           capability: "unit_test",
-          subject: null,
+          subject: "workspace:initial",
           resource: "workspace",
           mutates: false,
           requirements: [],
@@ -216,17 +353,27 @@ test("accepted failure-conditioned branch runs before generic failure replanning
       },
       100,
     );
-    assert.equal(proposal.status, "accepted");
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
 
     let repairCalls = 0;
     const verification: WorkDagExecutorAdapter = {
       kind: "verification",
       capability: "unit_test",
       async execute() {
+        const environment = prepareRuntimeEnvironment(f.store, f.workId, "worker");
         return {
           status: "failed",
           summary: "test failed",
-          evidence: [{ type: "unit_test", passed: false, subjectRevision: null, verifierIdentity: "fake" }],
+          executionEnvironment: environment.binding,
+          evidence: [
+            {
+              type: "unit_test",
+              passed: false,
+              subjectRevision: "workspace:initial",
+              verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+              ...evidenceEnvironmentFields(environment.binding),
+            },
+          ],
         };
       },
     };
@@ -235,7 +382,8 @@ test("accepted failure-conditioned branch runs before generic failure replanning
       capability: "repair",
       async execute() {
         repairCalls++;
-        return { status: "succeeded", summary: "repair ran" };
+        const environment = prepareRuntimeEnvironment(f.store, f.workId, "worker");
+        return { status: "succeeded", summary: "repair ran", executionEnvironment: environment.binding };
       },
     };
     const planner = {
@@ -276,7 +424,7 @@ test("failure-conditioned successor is preferred over an unrelated ready node", 
           id: "verify",
           kind: "verification",
           capability: "unit_test",
-          subject: null,
+          subject: "workspace:initial",
           resource: "workspace",
           mutates: false,
           requirements: [],
@@ -308,22 +456,20 @@ test("failure-conditioned successor is preferred over an unrelated ready node", 
         },
       ],
     };
-    assert.equal(
-      f.store.submitDagProposal({
-        workItemId: f.workId,
-        principalId: "a",
-        scope: "s",
-        expectedWorkRevision: input.frozen.workRevision,
-        expectedDagRevision: 0,
-        expectedRequirementRevision: input.frozen.requirementRevision,
-        plannerIdentity: "test",
-        plannerVersion: "1",
-        plannerInputDigest: input.digest,
-        reasonCode: "initial",
-        graph,
-      }).status,
-      "accepted",
-    );
+    const proposal = f.store.submitDagProposal({
+      workItemId: f.workId,
+      principalId: "a",
+      scope: "s",
+      expectedWorkRevision: input.frozen.workRevision,
+      expectedDagRevision: 0,
+      expectedRequirementRevision: input.frozen.requirementRevision,
+      plannerIdentity: "test",
+      plannerVersion: "1",
+      plannerInputDigest: input.digest,
+      reasonCode: "initial",
+      graph,
+    });
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
 
     let repairCalls = 0;
     let unrelatedCalls = 0;
@@ -341,10 +487,20 @@ test("failure-conditioned successor is preferred over an unrelated ready node", 
           kind: "verification",
           capability: "unit_test",
           async execute() {
+            const environment = prepareRuntimeEnvironment(f.store, f.workId, "worker");
             return {
               status: "failed",
               summary: "test failed",
-              evidence: [{ type: "unit_test", passed: false, subjectRevision: null, verifierIdentity: "fake" }],
+              executionEnvironment: environment.binding,
+              evidence: [
+                {
+                  type: "unit_test",
+                  passed: false,
+                  subjectRevision: "workspace:initial",
+                  verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+                  ...evidenceEnvironmentFields(environment.binding),
+                },
+              ],
             };
           },
         },
@@ -361,7 +517,8 @@ test("failure-conditioned successor is preferred over an unrelated ready node", 
           capability: "repair",
           async execute() {
             repairCalls++;
-            return { status: "succeeded" };
+            const environment = prepareRuntimeEnvironment(f.store, f.workId, "worker");
+            return { status: "succeeded", executionEnvironment: environment.binding };
           },
         },
       ]),
@@ -477,7 +634,14 @@ test("agent executor failure retries the same logical node generation before rep
           ? { status: "failed", summary: "EXECUTOR_CRASH" }
           : {
               status: "succeeded",
-              evidence: [{ type: "expert_result", passed: true, subjectRevision: null, verifierIdentity: "fake" }],
+              evidence: [
+                {
+                  type: "expert_result",
+                  passed: true,
+                  subjectRevision: null,
+                  verifierIdentity: TRUSTED_EXPERT_IDENTITY,
+                },
+              ],
             };
       },
     };
@@ -521,7 +685,14 @@ test("transient model failure uses durable backoff before retrying the same agen
           ? { status: "failed", summary: "MODEL_REQUEST_FAILED" }
           : {
               status: "succeeded",
-              evidence: [{ type: "expert_result", passed: true, subjectRevision: null, verifierIdentity: "fake" }],
+              evidence: [
+                {
+                  type: "expert_result",
+                  passed: true,
+                  subjectRevision: null,
+                  verifierIdentity: TRUSTED_EXPERT_IDENTITY,
+                },
+              ],
             };
       },
     };
@@ -615,6 +786,32 @@ test("review executor failure blocks after retry exhaustion instead of being rep
     });
     store.ensureRequirementSnapshot(work.workItemId);
     let currentWork = store.getWorkInternal(work.workItemId);
+    const workflow = store.getWorkflow(currentWork.workflowId, currentWork.workflowVersion);
+    const basePolicyContext = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const policyContextWithoutDigest = {
+      ...basePolicyContext,
+      deployment: {
+        deploymentId: "review-deployment",
+        configVersion: 1,
+        expertId: "reviewer",
+        runtimeProfile: "codex-readonly",
+        digest: "review-deployment@1",
+      },
+    };
+    const policyContext = {
+      ...policyContextWithoutDigest,
+      digest: workDagPolicyContextDigest(policyContextWithoutDigest),
+    };
+    store.bindRequirementPolicyContext(
+      work.workItemId,
+      "a",
+      "s",
+      currentWork.stateRevision,
+      currentWork.currentRequirementRevision,
+      policyContext,
+      80,
+    );
+    currentWork = store.getWorkInternal(work.workItemId);
     const activeAttempt = store.createWorkAttempt(
       work.workItemId,
       "a",
@@ -637,9 +834,10 @@ test("review executor failure blocks after retry exhaustion instead of being rep
         return { status: "failed", summary: "EXECUTION_FAILED" };
       },
     };
+    const policyProvider = { resolve: () => policyContext };
     const runtime = new WorkDagRuntime(
       store,
-      new WorkDagPlannerCoordinator(store, new WorkDagSeedPlanner()),
+      new WorkDagPlannerCoordinator(store, new WorkDagSeedPlanner(), 30_000, policyProvider),
       new WorkDagScheduler(store, [review]),
     );
     for (let i = 0; i < 8; i++) {
@@ -662,7 +860,7 @@ test("review executor failure blocks after retry exhaustion instead of being rep
   }
 });
 
-test("deterministic workspace failure blocks once instead of retrying the agent node", async () => {
+test("b46e9c5d: deterministic workspace permission failure blocks once without retrying or duplicating its attempt", async () => {
   const f = fixture(["expert_result"]);
   try {
     let calls = 0;
@@ -670,6 +868,7 @@ test("deterministic workspace failure blocks once instead of retrying the agent 
       kind: "agent",
       async execute() {
         calls++;
+        prepareRuntimeEnvironment(f.store, f.workId, "worker");
         return { status: "failed", summary: "WORKER_CHECKOUT_PERMISSION_NOT_SHARED" };
       },
     };
@@ -686,6 +885,59 @@ test("deterministic workspace failure blocks once instead of retrying the agent 
     assert.match(work.blockedContext ?? "", /WORKER_CHECKOUT_PERMISSION_NOT_SHARED/);
     assert.equal(calls, 1);
     assert.equal(f.store.listDagExecutions(f.workId).length, 1);
+    assert.equal(f.store.listAttempts(f.workId).length, 1);
+    assert.equal(f.store.getActiveAttempt(f.workId), null);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("3838fdce: malformed agent outcome marker blocks without success or blind retry and preserves workspace subject", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    let calls = 0;
+    const adapter: WorkDagExecutorAdapter = {
+      kind: "agent",
+      async execute() {
+        calls++;
+        const environment = prepareRuntimeEnvironment(f.store, f.workId, "worker");
+        const current = f.store.getWorkInternal(f.workId);
+        f.store.setCurrentSubjectRevision(
+          f.workId,
+          "a",
+          "s",
+          current.stateRevision,
+          "workspace:partial-after-protocol-error",
+          150,
+        );
+        return {
+          status: "failed",
+          summary: "AGENT_OUTCOME_PROTOCOL_INVALID: missing terminal outcome marker",
+          executionEnvironment: environment.binding,
+        };
+      },
+    };
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, new WorkDagSeedPlanner()),
+      new WorkDagScheduler(f.store, [adapter]),
+    );
+
+    await drive(runtime, f.workId, 10);
+    const work = f.store.getWorkInternal(f.workId);
+    const executions = f.store.listDagExecutions(f.workId);
+    assert.equal(work.status, "blocked");
+    assert.equal(work.currentSubjectRevision, "workspace:partial-after-protocol-error");
+    assert.match(work.blockedContext ?? "", /AGENT_OUTCOME_PROTOCOL_INVALID/);
+    assert.equal(calls, 1);
+    assert.equal(executions.length, 1);
+    assert.equal(executions[0]?.state, "failed");
+    assert.equal(
+      f.store.listDagFacts(f.workId).some((fact) => fact.key === "agent.completed"),
+      false,
+    );
+    assert.equal(f.store.listAttempts(f.workId).length, 1);
   } finally {
     f.store.close();
     rmSync(f.dir, { recursive: true, force: true });
@@ -757,7 +1009,7 @@ test("deterministic expert routing failure blocks once instead of burning retry 
   }
 });
 
-test("semantic agent blocker blocks immediately instead of retrying a completed refusal", async () => {
+test("d9af61b2: AGENT_BLOCKED:REMOTE_ACCESS refusal blocks immediately and never satisfies agent.completed", async () => {
   const f = fixture(["expert_result"]);
   try {
     let calls = 0;
@@ -786,6 +1038,15 @@ test("semantic agent blocker blocks immediately instead of retrying a completed 
     assert.match(work.blockedContext ?? "", /REMOTE_ACCESS/);
     assert.equal(calls, 1);
     assert.equal(f.store.listDagExecutions(f.workId).length, 1);
+    assert.equal(
+      f.store.listDagFacts(f.workId).some((fact) => fact.key === "agent.completed"),
+      false,
+    );
+    assert.equal(
+      f.store.listDagEvidence(f.workId).some((item) => item.type === "expert_result"),
+      false,
+    );
+    assert.equal(f.store.listDagArtifacts(f.workId).length, 0);
   } finally {
     f.store.close();
     rmSync(f.dir, { recursive: true, force: true });
@@ -885,7 +1146,9 @@ test("requirement-update noop replan is consumed instead of repeating on every r
       async execute() {
         return {
           status: "succeeded",
-          evidence: [{ type: "expert_result", passed: true, subjectRevision: null, verifierIdentity: "fake" }],
+          evidence: [
+            { type: "expert_result", passed: true, subjectRevision: null, verifierIdentity: TRUSTED_EXPERT_IDENTITY },
+          ],
         };
       },
     };
@@ -965,8 +1228,9 @@ test("requirement-update noop replan is consumed instead of repeating on every r
   }
 });
 
-test("execution-contract drift retires the active Attempt and accepts the same graph under a new policy revision", async () => {
+test("execution-contract drift survives process restart, retires the active Attempt and accepts a new policy revision", async () => {
   const f = fixture(["expert_result"], 10, ["on_user_update"]);
+  let restartedStore: WorkOrchestrationStore | null = null;
   try {
     const graph: DagGraph = {
       nodes: [
@@ -1000,6 +1264,7 @@ test("execution-contract drift retires the active Attempt and accepts the same g
       100,
     );
     assert.equal(accepted.status, "accepted");
+    const originalPolicyRevision = f.store.getDagRevision(f.workId, 1).policyRevision;
 
     let work = f.store.getWorkInternal(f.workId);
     const oldAttempt = f.store.createWorkAttempt(
@@ -1037,6 +1302,18 @@ test("execution-contract drift retires the active Attempt and accepts the same g
       102,
     );
 
+    const pinnedPolicyContextDigest = f.store.getRequirementSnapshot(
+      f.workId,
+      f.store.getWorkInternal(f.workId).currentRequirementRevision,
+    ).policyContextDigest;
+    f.store.close();
+    restartedStore = new WorkOrchestrationStore(join(f.dir, "runtime.db"));
+    const persistedWork = restartedStore.getWorkInternal(f.workId);
+    assert.equal(
+      restartedStore.getRequirementSnapshot(f.workId, persistedWork.currentRequirementRevision).policyContextDigest,
+      pinnedPolicyContextDigest,
+    );
+
     const planner = {
       identity: "test",
       version: "1",
@@ -1046,9 +1323,10 @@ test("execution-contract drift retires the active Attempt and accepts the same g
     };
     const policyProvider = {
       resolve(currentWork: ReturnType<WorkOrchestrationStore["getWorkInternal"]>) {
-        const workflow = f.store.getWorkflow(currentWork.workflowId, currentWork.workflowVersion);
-        return {
-          ...workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition),
+        const workflow = restartedStore!.getWorkflow(currentWork.workflowId, currentWork.workflowVersion);
+        const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+        const policyContextWithoutDigest = {
+          ...base,
           deployment: {
             deploymentId: "new-deployment",
             configVersion: 2,
@@ -1056,30 +1334,39 @@ test("execution-contract drift retires the active Attempt and accepts the same g
             runtimeProfile: "codex-readonly",
             digest: "new-deployment@2",
           },
-          digest: "new-policy-context",
+        };
+        return {
+          ...policyContextWithoutDigest,
+          digest: workDagPolicyContextDigest(policyContextWithoutDigest),
         };
       },
     };
     const runtime = new WorkDagRuntime(
-      f.store,
-      new WorkDagPlannerCoordinator(f.store, planner, 30_000, policyProvider),
-      new WorkDagScheduler(f.store, []),
+      restartedStore,
+      new WorkDagPlannerCoordinator(restartedStore, planner, 30_000, policyProvider),
+      new WorkDagScheduler(restartedStore, []),
     );
 
     assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 110), true);
-    work = f.store.getWorkInternal(f.workId);
+    work = restartedStore.getWorkInternal(f.workId);
     assert.equal(work.status, "queued");
     assert.equal(work.activeWorkAttemptId, null);
-    assert.equal(f.store.getWorkAttempt(oldAttempt.workAttemptId).status, "cancelled");
-    assert.ok(f.store.listDagProposals(f.workId).at(-1)?.decisionCodes.includes("PLAN_POLICY_CONTEXT_DRIFT"));
+    assert.equal(restartedStore.getWorkAttempt(oldAttempt.workAttemptId).status, "cancelled");
+    assert.ok(restartedStore.listDagProposals(f.workId).at(-1)?.decisionCodes.includes("PLAN_POLICY_CONTEXT_DRIFT"));
 
     assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 120), true);
-    work = f.store.getWorkInternal(f.workId);
+    work = restartedStore.getWorkInternal(f.workId);
     assert.equal(work.currentDagRevision, 2);
-    assert.match(f.store.getDagRevision(f.workId, 2).policyRevision, /new-policy-context/);
-    assert.equal(f.store.listDagProposals(f.workId).at(-1)?.status, "accepted");
+    assert.notEqual(restartedStore.getDagRevision(f.workId, 2).policyRevision, originalPolicyRevision);
+    assert.equal(restartedStore.listDagProposals(f.workId).at(-1)?.status, "accepted");
+    assert.equal(
+      restartedStore.getRequirementSnapshot(f.workId, work.currentRequirementRevision).policyContext?.deployment
+        ?.deploymentId,
+      "new-deployment",
+    );
   } finally {
-    f.store.close();
+    if (restartedStore) restartedStore.close();
+    else f.store.close();
     rmSync(f.dir, { recursive: true, force: true });
   }
 });
@@ -1215,7 +1502,7 @@ test("resume continues the accepted plan when blocker-resolution replanning is d
               type: "expert_result",
               passed: true,
               subjectRevision: null,
-              verifierIdentity: "fake",
+              verifierIdentity: TRUSTED_EXPERT_IDENTITY,
             },
           ],
         };
@@ -1314,6 +1601,222 @@ test("manual re-plan request is durable, deduplicated while pending and consumed
   }
 });
 
+test("15273878: blocked Work at DAG revision zero consumes one manual re-plan and resumes", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    let work = f.store.getWorkInternal(f.workId);
+    f.store.blockWork(
+      f.workId,
+      "a",
+      "s",
+      work.stateRevision,
+      "DAG_PLAN_REJECTED",
+      JSON.stringify({ code: "PLAN_MISSING_REQUIRED_OBLIGATION_PATH" }),
+      100,
+      { resumeCondition: "manual", blockedByType: "dag_proposal" },
+    );
+    work = f.store.getWorkInternal(f.workId);
+    const request = f.store.requestDagReplan(
+      f.workId,
+      "a",
+      "s",
+      work.stateRevision,
+      "recover historical blocked work",
+      110,
+    );
+    const graph: DagGraph = {
+      nodes: [
+        {
+          id: "agent",
+          kind: "agent",
+          capability: "analysis",
+          subject: null,
+          resource: "workspace",
+          mutates: false,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    };
+    const reasons: string[] = [];
+    const planner: any = {
+      identity: "test",
+      version: "1",
+      async propose(_input: unknown, reason: string) {
+        reasons.push(reason);
+        return graph;
+      },
+    };
+    const agent: WorkDagExecutorAdapter = {
+      kind: "agent",
+      async execute() {
+        return {
+          status: "succeeded",
+          evidence: [
+            {
+              type: "expert_result",
+              passed: true,
+              subjectRevision: null,
+              verifierIdentity: TRUSTED_EXPERT_IDENTITY,
+            },
+          ],
+        };
+      },
+    };
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, planner),
+      new WorkDagScheduler(f.store, [agent]),
+    );
+
+    assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 120), true);
+    work = f.store.getWorkInternal(f.workId);
+    const proposal = f.store.listDagProposals(f.workId).at(-1)!;
+    const consumed = f.store.listDagReplanRequests(f.workId).find((item) => item.requestId === request.requestId)!;
+    assert.equal(proposal.reasonCode, "manual");
+    assert.equal(proposal.status, "accepted");
+    assert.equal(work.currentDagRevision, 1);
+    assert.equal(work.status, "queued");
+    assert.equal(consumed.state, "consumed");
+    assert.equal(consumed.proposalId, proposal.proposalId);
+    assert.deepEqual(reasons, ["manual"]);
+    assert.equal(f.store.listDagRevisions(f.workId).length, 1);
+    assert.equal(
+      f.store.listDagFacts(f.workId).some((fact) => fact.key === "blocker.resolved"),
+      false,
+    );
+
+    for (let now = 130; now < 150; now++) {
+      if (!(await runtime.reconcileWork(f.workId, "a", "s", now))) break;
+    }
+    assert.equal(f.store.getWorkInternal(f.workId).status, "completed");
+    assert.equal(f.store.listDagRevisions(f.workId).length, 1);
+    assert.equal(f.store.listDagExecutions(f.workId).length, 1);
+    assert.equal(f.store.listDagReplanRequests(f.workId)[0]?.state, "consumed");
+    assert.deepEqual(reasons, ["manual"]);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("15273878: restart after accepted manual plan resumes without a duplicate DAG revision", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    let work = f.store.getWorkInternal(f.workId);
+    f.store.blockWork(
+      f.workId,
+      "a",
+      "s",
+      work.stateRevision,
+      "DAG_PLAN_REJECTED",
+      JSON.stringify({ code: "PLAN_MISSING_REQUIRED_OBLIGATION_PATH" }),
+      100,
+      { resumeCondition: "manual", blockedByType: "dag_proposal" },
+    );
+    work = f.store.getWorkInternal(f.workId);
+    const request = f.store.requestDagReplan(
+      f.workId,
+      "a",
+      "s",
+      work.stateRevision,
+      "recover after process restart",
+      110,
+    );
+    const graph: DagGraph = {
+      nodes: [
+        {
+          id: "agent",
+          kind: "agent",
+          capability: "analysis",
+          subject: null,
+          resource: "workspace",
+          mutates: false,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    };
+    const input = f.store.getDagPlannerInput(f.workId);
+    const firstProposal = f.store.submitDagProposal(
+      {
+        workItemId: f.workId,
+        principalId: "a",
+        scope: "s",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: 0,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "test",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "manual",
+        graph,
+      },
+      120,
+    );
+    assert.equal(firstProposal.status, "accepted");
+    assert.equal(f.store.getWorkInternal(f.workId).status, "blocked");
+
+    const reasons: string[] = [];
+    const planner: any = {
+      identity: "test",
+      version: "1",
+      async propose(_input: unknown, reason: string) {
+        reasons.push(reason);
+        return graph;
+      },
+    };
+    const agent: WorkDagExecutorAdapter = {
+      kind: "agent",
+      async execute() {
+        return {
+          status: "succeeded",
+          evidence: [
+            {
+              type: "expert_result",
+              passed: true,
+              subjectRevision: null,
+              verifierIdentity: TRUSTED_EXPERT_IDENTITY,
+            },
+          ],
+        };
+      },
+    };
+    const restartedRuntime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, planner),
+      new WorkDagScheduler(f.store, [agent]),
+    );
+
+    assert.equal(await restartedRuntime.reconcileWork(f.workId, "a", "s", 130), true);
+    work = f.store.getWorkInternal(f.workId);
+    const retryProposal = f.store.listDagProposals(f.workId).at(-1)!;
+    const consumed = f.store.listDagReplanRequests(f.workId).find((item) => item.requestId === request.requestId)!;
+    assert.equal(retryProposal.status, "noop");
+    assert.equal(work.currentDagRevision, 1);
+    assert.equal(work.status, "queued");
+    assert.equal(consumed.state, "consumed");
+    assert.equal(consumed.proposalId, retryProposal.proposalId);
+    assert.equal(f.store.listDagRevisions(f.workId).length, 1);
+    assert.equal(f.store.listDagExecutions(f.workId).length, 1);
+    assert.equal(
+      f.store.listDagFacts(f.workId).some((fact) => fact.key === "blocker.resolved"),
+      false,
+    );
+    assert.deepEqual(reasons, ["manual"]);
+
+    for (let now = 140; now < 160; now++) {
+      if (!(await restartedRuntime.reconcileWork(f.workId, "a", "s", now))) break;
+    }
+    assert.equal(f.store.getWorkInternal(f.workId).status, "completed");
+    assert.equal(f.store.listDagRevisions(f.workId).length, 1);
+    assert.equal(f.store.listDagExecutions(f.workId).length, 1);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test("external outcome unknown blocks instead of replaying or completing", async () => {
   const f = fixture(["expert_result"]);
   try {
@@ -1332,6 +1835,22 @@ test("external outcome unknown blocks instead of replaying or completing", async
     const work = f.store.getWorkInternal(f.workId);
     assert.equal(work.status, "blocked");
     assert.equal(work.blockedReason, "DAG_EXTERNAL_OUTCOME_UNKNOWN");
+    assert.equal(f.store.listDagExecutions(f.workId).length, 1);
+    const request = f.store.requestDagReplan(
+      f.workId,
+      "a",
+      "s",
+      work.stateRevision,
+      "must not bypass unknown external outcome",
+      200,
+    );
+    assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 210), false);
+    assert.equal(f.store.getWorkInternal(f.workId).status, "blocked");
+    assert.equal(
+      f.store.listDagReplanRequests(f.workId).find((item) => item.requestId === request.requestId)?.state,
+      "pending",
+    );
+    assert.equal(f.store.listDagProposals(f.workId).length, 1);
     assert.equal(f.store.listDagExecutions(f.workId).length, 1);
   } finally {
     f.store.close();
@@ -1491,7 +2010,7 @@ test("stale verification subject triggers subject_changed replan instead of repa
           id: "verify-old",
           kind: "verification",
           capability: "unit_test",
-          subject: null,
+          subject: "workspace:initial",
           resource: "workspace",
           mutates: false,
           requirements: [],
@@ -1527,7 +2046,7 @@ test("stale verification subject triggers subject_changed replan instead of repa
               id: "verify-new",
               kind: "verification" as const,
               capability: "unit_test",
-              subject: null,
+              subject: "workspace:initial",
               resource: "workspace",
               mutates: false,
               requirements: [],

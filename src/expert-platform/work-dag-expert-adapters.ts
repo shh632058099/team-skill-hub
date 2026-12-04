@@ -61,7 +61,16 @@ function asResolved(binding: Record<string, unknown>): ResolvedDispatch {
 }
 
 function taskSubject(task: TaskRecord): string {
-  if (task.workspaceChangeSummary) return "workspace:" + task.workspaceChangeSummary.contentRevision;
+  if (task.workspaceChangeSummary) {
+    const summary = task.workspaceChangeSummary;
+    const hasChanges =
+      summary.diffStat.filesChanged > 0 ||
+      summary.changedFiles.length > 0 ||
+      summary.addedFiles.length > 0 ||
+      summary.deletedFiles.length > 0;
+    if (!hasChanges) return summary.baseCommit || task.commitSha || "workspace:" + summary.contentRevision;
+    return "workspace:" + summary.contentRevision;
+  }
   if (task.commitSha) return task.commitSha;
   return (
     "task-result:" +
@@ -631,14 +640,20 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
     }
     return taskTerminalResult(this.tasks, context, (task) => {
       const subject = taskSubject(task);
-      updateDagSubject(this.workStore, context, subject);
+      const priorRuntime = this.workStore.getDagContext(context.work.workItemId);
+      const priorSubject = subjectForResource(priorRuntime, context.node.resource);
       const workspaceChanged =
         task.workspaceChangeSummary === null
-          ? undefined
+          ? task.commitSha && priorSubject !== null
+            ? task.commitSha !== priorSubject || priorRuntime.facts["workspace.changed"] === true
+            : typeof priorRuntime.facts["workspace.changed"] === "boolean"
+              ? priorRuntime.facts["workspace.changed"]
+              : undefined
           : task.workspaceChangeSummary.diffStat.filesChanged > 0 ||
             task.workspaceChangeSummary.changedFiles.length > 0 ||
             task.workspaceChangeSummary.addedFiles.length > 0 ||
             task.workspaceChangeSummary.deletedFiles.length > 0;
+      updateDagSubject(this.workStore, context, subject);
       return {
         status: "succeeded",
         summary: task.result ?? "Agent completed",
@@ -654,6 +669,7 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
             verifierIdentity: "team-skill-hub",
           },
         ],
+        ...(task.executionEnvironment ? { executionEnvironment: task.executionEnvironment } : {}),
       };
     });
   }
@@ -714,6 +730,14 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
         passed: result.status === "passed",
         subjectRevision: subject ?? result.subjectRevision,
         verifierIdentity: result.verifierIdentity,
+        ...(result.environmentRevision === undefined || !result.environmentImageRef || !result.environmentImageDigest
+          ? {}
+          : {
+              environmentRevision: result.environmentRevision,
+              environmentImageRef: result.environmentImageRef,
+              environmentImageDigest: result.environmentImageDigest,
+              environmentIdentity: result.environmentIdentity,
+            }),
       }));
       const failed = task.validationSnapshot.some((step) => {
         const result = task.verificationResults.find((candidate) => candidate.stepId === step.id);
@@ -741,6 +765,7 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
         status: failed ? "failed" : "succeeded",
         summary: failed ? failureSummary : "Verification passed",
         evidence,
+        ...(task.executionEnvironment ? { executionEnvironment: task.executionEnvironment } : {}),
         facts: [{ key: "verification.completed", value: true }],
       };
     });
@@ -1081,7 +1106,10 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       return {
         status: "failed",
         summary: decision.reason ?? "REVIEW_REWORK",
-        facts: [{ key: "review.rework", value: true }],
+        facts: [
+          { key: "review.accepted", value: false },
+          { key: "review.rework", value: true },
+        ],
       };
     }
 
@@ -1097,7 +1125,10 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
     return {
       status: "failed",
       summary: decision.reason ?? "REVIEW_REJECTED",
-      facts: [{ key: "review.rejected", value: true }],
+      facts: [
+        { key: "review.accepted", value: false },
+        { key: "review.rejected", value: true },
+      ],
     };
   }
 
@@ -1152,7 +1183,10 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         return {
           status: "failed",
           summary: task.result ?? "AGENT_REVIEW_FAILED",
-          facts: [{ key: "review.agent_failed", value: true }],
+          facts: [
+            { key: "review.accepted", value: false },
+            { key: "review.agent_failed", value: true },
+          ],
         };
       }
 
@@ -1167,7 +1201,10 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         return {
           status: "failed",
           summary: "STALE_REVIEW_SUBJECT",
-          facts: [{ key: "review.stale", value: true }],
+          facts: [
+            { key: "review.accepted", value: false },
+            { key: "review.stale", value: true },
+          ],
         };
       }
 
@@ -1178,7 +1215,10 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         return {
           status: "failed",
           summary: "AGENT_REVIEW_RESULT_INVALID",
-          facts: [{ key: "review.agent_invalid", value: true }],
+          facts: [
+            { key: "review.accepted", value: false },
+            { key: "review.agent_invalid", value: true },
+          ],
         };
       }
 

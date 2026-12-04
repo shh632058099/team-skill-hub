@@ -55,6 +55,18 @@ export interface ResolvedDispatch {
   deploymentSnapshot?: DeploymentTaskSnapshot;
 }
 
+export function resolveSkillHubAllowedHosts(host: string, env: NodeJS.ProcessEnv = process.env): string[] | undefined {
+  const configured = (env.SKILL_HUB_ALLOWED_HOSTS ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  return host === "0.0.0.0"
+    ? [...new Set(["localhost", "127.0.0.1", "[::1]", ...configured])]
+    : configured.length > 0
+      ? configured
+      : undefined;
+}
+
 function deploymentRuntimePolicy(runtimeProfile: string) {
   try {
     return resolveRuntimeProfilePolicy(runtimeProfile);
@@ -68,10 +80,17 @@ function satisfiesWorkspaceAccess(actual: "read-only" | "read-write", required: 
 }
 
 export class ExpertDispatchService {
+  private readonly allowedMcpHosts: ReadonlySet<string> | undefined;
+
   constructor(
     private readonly experts: ExpertStore,
     private readonly tasks: ExpertTaskStore,
-  ) {}
+    allowedMcpHosts: readonly string[] | undefined = resolveSkillHubAllowedHosts(process.env.HOST ?? "127.0.0.1"),
+  ) {
+    this.allowedMcpHosts = allowedMcpHosts
+      ? new Set(allowedMcpHosts.map((host) => host.trim().toLowerCase()).filter(Boolean))
+      : undefined;
+  }
 
   listAvailable(principalId: string): AvailableExpert[] {
     if (!principalId.trim()) throw new Error("INVALID_REQUEST");
@@ -231,6 +250,14 @@ export class ExpertDispatchService {
         allowedTools: configuredMcp.allowedTools,
         required: configuredMcp.required ?? false,
       };
+    }
+    if (effectiveMcp?.required) {
+      const endpoint = effectiveMcp.urlOverride;
+      if (!endpoint) throw new Error("WORKER_MCP_URL_NOT_CONFIGURED");
+      const host = new URL(endpoint).hostname.toLowerCase();
+      if (this.allowedMcpHosts && !this.allowedMcpHosts.has(host)) {
+        throw new Error(`WORKER_MCP_HOST_NOT_ALLOWED:${host}`);
+      }
     }
     const deploymentSnapshot: DeploymentTaskSnapshot | undefined =
       selected.executor && source

@@ -33,10 +33,16 @@ export interface WorkDagResourcePolicyContext {
   deployment: WorkDagDeploymentPolicyContext;
   executorCapabilities: Readonly<Record<DagKind, readonly string[]>>;
 }
+export type WorkDagExternalActionFactValueType = "string" | "number" | "boolean" | "null";
+export interface WorkDagExternalActionOutputContracts {
+  facts?: Record<string, WorkDagExternalActionFactValueType>;
+  artifacts?: string[];
+}
 export interface WorkDagExternalActionPolicyContext {
   capability: string;
   mutates: boolean;
   resourcePrefix?: string;
+  outputs?: WorkDagExternalActionOutputContracts;
 }
 export interface WorkDagPolicyLimits {
   maxReplans: number;
@@ -159,9 +165,17 @@ function defaultCapabilities(): Record<DagKind, string[]> {
   };
 }
 
+export function workDagPolicyContextDigest(context: WorkDagPolicyContext): string {
+  const { usage: _usage, digest: _previousDigest, ...pinnedPolicy } = context;
+  return stableDigest(pinnedPolicy);
+}
+
+export function verifyWorkDagPolicyContextSnapshot(context: WorkDagPolicyContext | null | undefined): boolean {
+  return Boolean(context?.digest) && context!.digest === workDagPolicyContextDigest(context!);
+}
+
 function finalize(input: Omit<WorkDagPolicyContext, "digest"> | WorkDagPolicyContext): WorkDagPolicyContext {
-  const { usage: _usage, digest: _previousDigest, ...pinnedPolicy } = input as WorkDagPolicyContext;
-  return { ...input, digest: stableDigest(pinnedPolicy) };
+  return { ...input, digest: workDagPolicyContextDigest(input as WorkDagPolicyContext) };
 }
 
 export function withExternalActionCapabilities(
@@ -174,6 +188,16 @@ export function withExternalActionCapabilities(
         capability: policy.capability.trim(),
         mutates: policy.mutates,
         ...(policy.resourcePrefix ? { resourcePrefix: policy.resourcePrefix.trim() } : {}),
+        ...(policy.outputs
+          ? {
+              outputs: {
+                facts: Object.fromEntries(
+                  Object.entries(policy.outputs.facts ?? {}).sort(([left], [right]) => left.localeCompare(right)),
+                ),
+                artifacts: [...new Set(policy.outputs.artifacts ?? [])].sort(),
+              },
+            }
+          : {}),
       }))
       .filter((policy) => policy.capability)
       .sort((left, right) => left.capability.localeCompare(right.capability))
@@ -187,6 +211,63 @@ export function withExternalActionCapabilities(
       external_action: Object.keys(normalized).sort(),
     },
   });
+}
+
+export function workDagRelevantPolicyDigest(
+  context: WorkDagPolicyContext | null | undefined,
+  resource: string | null,
+  capability?: string,
+): string {
+  if (!context) return "";
+  if (resource === null) return context.digest || "";
+  const primaryResource = context.repository ? "repo:" + context.repository.repositoryId : null;
+  const canonicalResource = canonicalResourceIdentity(resource, primaryResource);
+  if (!canonicalResource) return "";
+  const shared = {
+    workflowRef: context.workflowRef,
+    workflowDigest: context.workflowDigest,
+    executionConstraints: context.executionConstraints ?? null,
+    organization: context.organization,
+    limits: context.limits,
+  };
+  if (canonicalResource.startsWith("external:")) {
+    const policy = capability ? context.externalActionPolicies?.[capability] : undefined;
+    if (!policy || !context.executorCapabilities.external_action.includes(capability!)) return "";
+    const prefix = policy.resourcePrefix?.trim();
+    if (
+      prefix &&
+      canonicalResource !== prefix &&
+      !canonicalResource.startsWith(prefix.endsWith(":") ? prefix : prefix + ":")
+    ) {
+      return "";
+    }
+    return stableDigest({
+      shared,
+      resource: canonicalResource,
+      externalActionPolicy: {
+        capability: policy.capability,
+        mutates: policy.mutates,
+        resourcePrefix: policy.resourcePrefix ?? null,
+        outputs: policy.outputs ?? null,
+      },
+    });
+  }
+  const matchingPolicy =
+    context.resourcePolicies?.[canonicalResource] ??
+    (canonicalResource === primaryResource && context.repository && context.deployment
+      ? {
+          repository: context.repository,
+          deployment: context.deployment,
+          executorCapabilities: context.executorCapabilities,
+        }
+      : null);
+  if (!matchingPolicy) {
+    if (canonicalResource !== "workspace" || context.repository || Object.keys(context.resourcePolicies ?? {}).length) {
+      return "";
+    }
+    return stableDigest({ shared, resource: canonicalResource, resourcePolicy: null });
+  }
+  return stableDigest({ shared, resource: canonicalResource, resourcePolicy: matchingPolicy });
 }
 
 export function workDagPolicyContextRef(context: WorkDagPolicyContext): string {

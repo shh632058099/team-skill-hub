@@ -16,10 +16,51 @@ export interface VerificationRunResult {
   errorCode: string | null;
 }
 
+export interface ExecutionEnvironmentBinding {
+  revision: number;
+  imageRef: string;
+  imageDigest: string;
+  identity: string;
+}
+
 export interface VerificationEvidenceResult extends VerificationRunResult {
   subjectRevision: string;
   environmentIdentity: string;
+  environmentRevision?: number;
+  environmentImageRef?: string;
+  environmentImageDigest?: string;
   verifierIdentity: string;
+}
+
+export function normalizeExecutionEnvironmentBinding(
+  value: unknown,
+  expectedWorkspaceKey?: string,
+): ExecutionEnvironmentBinding | null {
+  if (value == null) return null;
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("INVALID_EXECUTION_ENVIRONMENT_BINDING");
+  }
+  const record = value as Record<string, unknown>;
+  const revision = Number(record.revision);
+  const imageRef = typeof record.imageRef === "string" ? record.imageRef.trim() : "";
+  const imageDigest = typeof record.imageDigest === "string" ? record.imageDigest.trim() : "";
+  const identity = typeof record.identity === "string" ? record.identity.trim() : "";
+  const identityMatch =
+    /^workspace:([A-Za-z0-9][A-Za-z0-9._-]{0,199})\|rev:(0|[1-9][0-9]*)\|image:(sha256:[a-f0-9]{64})$/i.exec(identity);
+  if (
+    !Number.isSafeInteger(revision) ||
+    revision < 0 ||
+    !imageRef ||
+    imageRef.length > 500 ||
+    !/^sha256:[a-f0-9]{64}$/i.test(imageDigest) ||
+    !identityMatch ||
+    Number(identityMatch[2]) !== revision ||
+    identityMatch[3]!.toLowerCase() !== imageDigest.toLowerCase() ||
+    (expectedWorkspaceKey !== undefined && identityMatch[1] !== expectedWorkspaceKey)
+  ) {
+    throw new Error("INVALID_EXECUTION_ENVIRONMENT_BINDING");
+  }
+  return { revision, imageRef, imageDigest, identity };
 }
 
 export function normalizeVerificationEvidenceResults(value: unknown): VerificationEvidenceResult[] {
@@ -38,6 +79,20 @@ export function normalizeVerificationEvidenceResults(value: unknown): Verificati
     const errorCode = record.errorCode == null ? null : String(record.errorCode).trim();
     const subjectRevision = typeof record.subjectRevision === "string" ? record.subjectRevision.trim() : "";
     const environmentIdentity = typeof record.environmentIdentity === "string" ? record.environmentIdentity.trim() : "";
+    const environmentRevision = record.environmentRevision == null ? null : Number(record.environmentRevision);
+    const environmentImageRef = typeof record.environmentImageRef === "string" ? record.environmentImageRef.trim() : "";
+    const environmentImageDigest =
+      typeof record.environmentImageDigest === "string" ? record.environmentImageDigest.trim() : "";
+    const hasEnvironmentBinding =
+      environmentRevision !== null || environmentImageRef.length > 0 || environmentImageDigest.length > 0;
+    const environmentBinding = hasEnvironmentBinding
+      ? normalizeExecutionEnvironmentBinding({
+          revision: environmentRevision,
+          imageRef: environmentImageRef,
+          imageDigest: environmentImageDigest,
+          identity: environmentIdentity,
+        })
+      : null;
     const verifierIdentity = typeof record.verifierIdentity === "string" ? record.verifierIdentity.trim() : "";
     if (
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(stepId) ||
@@ -69,6 +124,13 @@ export function normalizeVerificationEvidenceResults(value: unknown): Verificati
       errorCode,
       subjectRevision,
       environmentIdentity,
+      ...(environmentBinding
+        ? {
+            environmentRevision: environmentBinding.revision,
+            environmentImageRef: environmentBinding.imageRef,
+            environmentImageDigest: environmentBinding.imageDigest,
+          }
+        : {}),
       verifierIdentity,
     };
   });

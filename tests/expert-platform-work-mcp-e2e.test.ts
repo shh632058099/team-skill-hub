@@ -285,7 +285,7 @@ test("MCP handler prefers an injected app-scoped Expert runtime over opening EXP
   }
 });
 
-test("MCP dynamic DAG control plane versions requirements, signals waits, and resolves unknown outcomes", async () => {
+test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT_UNSUPPORTED_LIFECYCLE_ALIAS and preserves requirement revisions", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "work-dag-mcp-control-"));
   const runtimeDb = path.join(root, "runtime.sqlite");
   const dataDir = path.join(root, "app-data");
@@ -788,7 +788,7 @@ test("MCP dynamic DAG control plane versions requirements, signals waits, and re
   }
 });
 
-test("MCP Work API drives durable work through review, rework, authorization and cancellation", async () => {
+test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond the primary Attempt.taskId", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "work-mcp-e2e-"));
   const runtimeDb = path.join(root, "runtime.sqlite");
   const dataDir = path.join(root, "app-data");
@@ -854,18 +854,58 @@ test("MCP Work API drives durable work through review, rework, authorization and
       id: "ota-default",
       expertId: "ota",
       repositoryIds: ["ota-repo"],
-      repositories: [],
+      repositories: [
+        {
+          id: "ota-repo",
+          url: "https://example.test/ota.git",
+          branch: "main",
+          verificationPolicy: {
+            version: 1,
+            required: [{ id: "build", type: "command", argv: ["true"], timeoutMs: 1000, evidenceType: "build" }],
+          },
+        },
+      ],
       principals: ["alice"],
       runtimeProfile: "codex-readonly",
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
       active: true,
     });
     experts.putDeployment({
       id: "ota-write-default",
       expertId: "ota-write",
       repositoryIds: ["ota-repo"],
-      repositories: [],
+      repositories: [
+        {
+          id: "ota-repo",
+          url: "https://example.test/ota.git",
+          branch: "main",
+          verificationPolicy: {
+            version: 1,
+            required: [{ id: "build", type: "command", argv: ["true"], timeoutMs: 1000, evidenceType: "build" }],
+          },
+        },
+      ],
       principals: ["alice"],
       runtimeProfile: "codex-workspace-write",
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
       active: true,
     });
     experts.close();
@@ -1146,7 +1186,10 @@ test("MCP Work API drives durable work through review, rework, authorization and
     );
     await assert.rejects(() => callMcp(mcpUrl, otherKey, 4, "get_work", { workItemId: workId }), /FORBIDDEN|NOT_FOUND/);
 
-    const claim = tasks.claim("worker-a", 1_000, 30_000, "ota")!;
+    const claim = tasks.claim("worker-a", 1_000, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
     assert.equal(claim.taskId, taskId);
 
     const baseline = await callMcp(mcpUrl, apiKey, 40, "wait_work", {
@@ -1169,6 +1212,7 @@ test("MCP Work API drives durable work through review, rework, authorization and
     });
 
     const primaryTask = tasks.get(taskId, "alice", "team-a");
+    assert.equal(submitted.currentTask.taskId, primaryTask.taskId);
     const retryTask = tasks.submit({
       principalId: "alice",
       scope: "team-a",
@@ -1187,8 +1231,12 @@ test("MCP Work API drives durable work through review, rework, authorization and
       workspaceKey: primaryTask.workspaceKey ?? undefined,
       executionKind: "agent",
     });
+    assert.notEqual(retryTask.taskId, primaryTask.taskId);
     tasks.requireWorker(retryTask.taskId, "worker-retry");
-    const retryClaim = tasks.claim("worker-retry", 1_050, 30_000, "ota")!;
+    const retryClaim = tasks.claim("worker-retry", 1_050, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
     assert.equal(retryClaim.taskId, retryTask.taskId);
     tasks.recordActivity(retryClaim, "model.started", 1, "", 0, 1_100);
     tasks.complete(retryClaim, "Retry generation complete", 1_150, { commitSha: "a".repeat(40) });
@@ -1415,7 +1463,11 @@ test("MCP Work API drives durable work through review, rework, authorization and
       deploymentId: "ota-write-default",
     });
     const approvalTaskId = String(approvalSubmission.currentTask.taskId);
-    const approvalClaim = tasks.claim("worker-a", 7_000, 30_000, "ota-write")!;
+    const approvalClaim = tasks.claim("worker-a", 7_000, 30_000, "ota-write", {
+      backend: "codex",
+      runtimeProfiles: ["codex-workspace-write"],
+      workspacePermissionModels: ["shared-gid-v1", "single-uid-v2"],
+    })!;
     assert.equal(approvalClaim.taskId, approvalTaskId);
     const approvalSummary = {
       baseCommit: "c".repeat(40),
@@ -1527,7 +1579,11 @@ test("MCP Work API drives durable work through review, rework, authorization and
       repositoryId: "ota-repo",
       deploymentId: "ota-write-default",
     });
-    const adminClaim = tasks.claim("worker-a", 9_000, 30_000, "ota-write")!;
+    const adminClaim = tasks.claim("worker-a", 9_000, 30_000, "ota-write", {
+      backend: "codex",
+      runtimeProfiles: ["codex-workspace-write"],
+      workspacePermissionModels: ["shared-gid-v1", "single-uid-v2"],
+    })!;
     assert.equal(adminClaim.taskId, adminSubmission.currentTask.taskId);
     const adminSummary = {
       ...approvalSummary,
@@ -1571,7 +1627,11 @@ test("MCP Work API drives durable work through review, rework, authorization and
       repositoryId: "ota-repo",
       deploymentId: "ota-write-default",
     });
-    const publicationClaim = tasks.claim("worker-a", 11_000, 30_000, "ota-write")!;
+    const publicationClaim = tasks.claim("worker-a", 11_000, 30_000, "ota-write", {
+      backend: "codex",
+      runtimeProfiles: ["codex-workspace-write"],
+      workspacePermissionModels: ["shared-gid-v1", "single-uid-v2"],
+    })!;
     assert.equal(publicationClaim.taskId, publicationSubmission.currentTask.taskId);
     const publicationSummary = {
       ...approvalSummary,
@@ -1674,8 +1734,8 @@ test("MCP Work API drives durable work through review, rework, authorization and
         workAttemptId: publicationReviewed.attempts.at(-1).workAttemptId,
         publicationId: preparedPublication.publicationId,
         ownerWorkerId: "worker-a",
-        repositoryIdentity: "https://example.test/ota.git",
-        repositoryUrl: "https://example.test/ota.git",
+        repositoryIdentity: "https://github.com/example/ota.git",
+        repositoryUrl: "https://github.com/example/ota.git",
         headBranch: "skillhub/work/mcp-publication-a1",
         headCommit: "2".repeat(40),
         baseBranch: "main",
@@ -1811,7 +1871,10 @@ test("MCP Work API drives durable work through review, rework, authorization and
       repositoryId: "ota-repo",
       deploymentId: "ota-default",
     });
-    const sourceTerminalClaim = tasks.claim("worker-source-terminal", 10_000, 30_000, "ota")!;
+    const sourceTerminalClaim = tasks.claim("worker-source-terminal", 10_000, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
     assert.equal(sourceTerminalClaim.taskId, sourceTerminalSubmission.currentTask.taskId);
     const sourceTerminal = await callMcp(mcpUrl, apiKey, 802, "update_work_source", {
       workItemId: sourceTerminalSubmission.work.workItemId,
@@ -1843,7 +1906,17 @@ test("MCP Work API drives durable work through review, rework, authorization and
       id: "ota-resume-default",
       expertId: "ota",
       repositoryIds: ["ota-repo"],
-      repositories: [],
+      repositories: [
+        {
+          id: "ota-repo",
+          url: "https://example.test/ota.git",
+          branch: "main",
+          verificationPolicy: {
+            version: 1,
+            required: [{ id: "build", type: "command", argv: ["true"], timeoutMs: 1000, evidenceType: "build" }],
+          },
+        },
+      ],
       principals: ["alice"],
       runtimeProfile: "codex-readonly",
       active: true,
@@ -1869,7 +1942,10 @@ test("MCP Work API drives durable work through review, rework, authorization and
       deploymentId: "ota-default",
     });
     const reworkTaskId = String(reworkSubmission.currentTask.taskId);
-    const reworkClaim = tasks.claim("worker-a", 3_000, 30_000, "ota")!;
+    const reworkClaim = tasks.claim("worker-a", 3_000, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
     assert.equal(reworkClaim.taskId, reworkTaskId);
     tasks.complete(reworkClaim, "needs more validation", 4_000, { commitSha: "b".repeat(40) });
     const reworkWaiting = await callMcp(mcpUrl, apiKey, 8, "get_work", {
@@ -1939,9 +2015,29 @@ test("server startup reconciliation advances durable completed work without a cl
       id: "ota-default",
       expertId: "ota",
       repositoryIds: ["ota-repo"],
-      repositories: [],
+      repositories: [
+        {
+          id: "ota-repo",
+          url: "https://example.test/ota.git",
+          branch: "main",
+          verificationPolicy: {
+            version: 1,
+            required: [{ id: "build", type: "command", argv: ["true"], timeoutMs: 1000, evidenceType: "build" }],
+          },
+        },
+      ],
       principals: ["alice"],
       runtimeProfile: "codex-readonly",
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
       active: true,
     });
     const orchestrator = new WorkOrchestrator(work, tasks, new ExpertDispatchService(experts, tasks));
@@ -1956,7 +2052,10 @@ test("server startup reconciliation advances durable completed work without a cl
       deploymentId: "ota-default",
       repositoryId: "ota-repo",
     });
-    const claim = tasks.claim("worker-a", 1_000, 30_000, "ota")!;
+    const claim = tasks.claim("worker-a", 1_000, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
     tasks.complete(claim, "done before restart", 2_000, { commitSha: "e".repeat(40) });
     work.close();
     tasks.close();
@@ -2035,9 +2134,29 @@ test("server restart resumes one durable verification continuation and preserves
       id: "ota-default",
       expertId: "ota",
       repositoryIds: ["ota-repo"],
-      repositories: [],
+      repositories: [
+        {
+          id: "ota-repo",
+          url: "https://example.test/ota.git",
+          branch: "main",
+          verificationPolicy: {
+            version: 1,
+            required: [{ id: "build", type: "command", argv: ["true"], timeoutMs: 1000, evidenceType: "build" }],
+          },
+        },
+      ],
       principals: ["alice"],
       runtimeProfile: "codex-readonly",
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
       active: true,
     });
     const baseWorkflow = work.getWorkflow("code-fix-default").definition;
@@ -2080,7 +2199,10 @@ test("server restart resumes one durable verification continuation and preserves
       1_100,
       revision,
     );
-    const first = tasks.claim("worker-a", 1_000, 30_000, "ota")!;
+    const first = tasks.claim("worker-a", 1_000, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
     tasks.complete(first, "first run", 2_000, { commitSha: revision }, [
       {
         stepId: "unit",
@@ -2152,7 +2274,10 @@ test("server restart resumes one durable verification continuation and preserves
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(observerTasks.get(taskId, "alice", "team-a").continuationCount, 1);
 
-    const second = observerTasks.claim("worker-a", Date.now(), 30_000, "ota")!;
+    const second = observerTasks.claim("worker-a", Date.now(), 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
     assert.equal(second.taskId, taskId);
     assert.notEqual(second.runId, first.runId);
     observerTasks.complete(second, "second run", Date.now(), { commitSha: revision }, [

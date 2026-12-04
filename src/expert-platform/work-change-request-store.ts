@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { assertChangeRequestResultMatchesRepository } from "./git-change-request-provider.js";
 
 export type WorkChangeRequestState = "pending" | "creating" | "created" | "blocked";
 
@@ -75,6 +76,17 @@ export type ChangeRequestOperationResult =
       success: false;
       errorCode: string;
     };
+
+export type ChangeRequestReconciliationResult =
+  | {
+      outcome: "created";
+      provider: string;
+      externalId: string;
+      url: string;
+      headCommit: string;
+      baseBranch: string;
+    }
+  | { outcome: "not_created" | "unknown" };
 
 type Row = Record<string, unknown>;
 
@@ -288,9 +300,16 @@ export class WorkChangeRequestStore {
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new Error("INVALID_CHANGE_REQUEST_LEASE");
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.db
+        .prepare(
+          "UPDATE work_change_requests SET state='blocked',last_error_code='CHANGE_REQUEST_OUTCOME_UNKNOWN'," +
+            "operation_fencing=operation_fencing+1,operation_lease_until=NULL,operation_claimed_worker_id=NULL," +
+            "next_attempt_at=NULL,updated_at=? WHERE state='creating' AND (operation_lease_until IS NULL OR operation_lease_until<?)",
+        )
+        .run(now, now);
       const row = this.db
         .prepare(
-          "SELECT * FROM work_change_requests WHERE owner_worker_id=? AND state IN ('pending','creating') " +
+          "SELECT * FROM work_change_requests WHERE owner_worker_id=? AND state='pending' " +
             "AND (operation_lease_until IS NULL OR operation_lease_until<?) " +
             "AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY created_at,change_request_id LIMIT 1",
         )
@@ -369,6 +388,7 @@ export class WorkChangeRequestStore {
         provider = requiredText(result.provider, 100);
         externalId = requiredText(result.externalId, 200);
         url = requiredText(result.url, 2000);
+        assertChangeRequestResultMatchesRepository(current.repositoryUrl, { provider, externalId, url });
         state = "created";
       } else {
         lastErrorCode = requiredText(result.errorCode, 100);
@@ -407,6 +427,80 @@ export class WorkChangeRequestStore {
       if (changed.changes !== 1) throw new Error("STALE_CHANGE_REQUEST_OPERATION");
       this.db.exec("COMMIT");
       return this.get(claim.changeRequestId);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  reconcileUnknown(
+    changeRequestId: string,
+    result: ChangeRequestReconciliationResult,
+    now = Date.now(),
+  ): WorkChangeRequestRecord {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare("SELECT * FROM work_change_requests WHERE change_request_id=?")
+        .get(changeRequestId) as Row | undefined;
+      if (!row) throw new Error("CHANGE_REQUEST_NOT_FOUND");
+      const current = this.fromRow(row);
+      if (
+        current.state !== "blocked" ||
+        (current.lastErrorCode !== "CHANGE_REQUEST_OUTCOME_UNKNOWN" &&
+          current.lastErrorCode !== "WORK_CANCELLED_OUTCOME_UNKNOWN")
+      ) {
+        throw new Error("CHANGE_REQUEST_OUTCOME_NOT_RECONCILABLE");
+      }
+      if (result.outcome === "unknown") {
+        this.db.exec("COMMIT");
+        return current;
+      }
+
+      let state: WorkChangeRequestState;
+      let provider: string | null = null;
+      let externalId: string | null = null;
+      let url: string | null = null;
+      let nextAttemptAt: number | null = null;
+      let lastErrorCode: string | null = null;
+      if (result.outcome === "created") {
+        if (result.headCommit.toLowerCase() !== current.headCommit.toLowerCase()) {
+          throw new Error("CHANGE_REQUEST_HEAD_MISMATCH");
+        }
+        if (result.baseBranch !== current.baseBranch) throw new Error("CHANGE_REQUEST_BASE_MISMATCH");
+        provider = requiredText(result.provider, 100);
+        externalId = requiredText(result.externalId, 200);
+        url = requiredText(result.url, 2000);
+        assertChangeRequestResultMatchesRepository(current.repositoryUrl, { provider, externalId, url });
+        state = "created";
+      } else if (current.lastErrorCode === "WORK_CANCELLED_OUTCOME_UNKNOWN") {
+        state = "blocked";
+        lastErrorCode = "WORK_CANCELLED";
+      } else {
+        state = "pending";
+        nextAttemptAt = now;
+      }
+
+      const changed = this.db
+        .prepare(
+          "UPDATE work_change_requests SET state=?,provider=?,external_id=?,url=?,next_attempt_at=?,last_error_code=?," +
+            "operation_lease_until=NULL,operation_claimed_worker_id=NULL,updated_at=? " +
+            "WHERE change_request_id=? AND state='blocked' AND operation_fencing=?",
+        )
+        .run(
+          state,
+          provider,
+          externalId,
+          url,
+          nextAttemptAt,
+          lastErrorCode,
+          now,
+          changeRequestId,
+          current.operationFencing,
+        );
+      if (changed.changes !== 1) throw new Error("STALE_CHANGE_REQUEST_OPERATION");
+      this.db.exec("COMMIT");
+      return this.get(changeRequestId);
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;

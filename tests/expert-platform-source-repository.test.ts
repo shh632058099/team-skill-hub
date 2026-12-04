@@ -289,6 +289,89 @@ test("interrupted checkout cannot be misclassified as a ready WorkAttempt worksp
   }
 });
 
+test("081e73bb: public repositories clone anonymously when a pinned credential reference is stale", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "expert-public-anonymous-clone-"));
+  try {
+    const seed = path.join(root, "seed");
+    const bare = path.join(root, "public-origin.git");
+    await mkdir(seed);
+    git(["init", "-b", "main"], seed);
+    git(["config", "user.email", "test@example.invalid"], seed);
+    git(["config", "user.name", "Expert Test"], seed);
+    await writeFile(path.join(seed, "README.md"), "public anonymous checkout\n");
+    git(["add", "README.md"], seed);
+    git(["commit", "-m", "initial"], seed);
+    git(["init", "--bare", bare]);
+    git(["remote", "add", "origin", bare], seed);
+    git(["push", "-u", "origin", "main"], seed);
+
+    const result = await prepareRepositoryWorkspace({
+      id: "repo-public-anonymous",
+      url: bare,
+      branch: "main",
+      root: path.join(root, "workspaces"),
+      credentialRef: "stale-public-readonly",
+      credentials: {},
+    });
+    assert.match(result.commitSha, /^[a-f0-9]{40}$/);
+    assert.equal(readFileSync(path.join(result.path, "README.md"), "utf8"), "public anonymous checkout\n");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("081e73bb: private repository without credentials blocks before Agent with SOURCE_REPOSITORY_CREDENTIAL_NOT_CONFIGURED", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "expert-private-credential-preflight-"));
+  let cloneCalls = 0;
+  let checkoutCalls = 0;
+  try {
+    await assert.rejects(
+      prepareRepositoryWorkspace({
+        id: "repo-private-preflight",
+        url: "https://example.invalid/private.git",
+        branch: "main",
+        root: path.join(root, "workspaces"),
+        credentialRef: "stale-private-readonly",
+        credentials: {},
+        runGit: async (args) => {
+          if (args[0] === "clone") {
+            cloneCalls++;
+            throw new Error("GIT_OPERATION_FAILED:fatal: Authentication failed");
+          }
+          if (args.includes("checkout")) checkoutCalls++;
+        },
+      }),
+      /SOURCE_REPOSITORY_CREDENTIAL_NOT_CONFIGURED/,
+    );
+    assert.equal(cloneCalls, 1, "the anonymous preflight must be attempted first");
+    assert.equal(checkoutCalls, 0, "Agent checkout must not start after credential preflight fails");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("081e73bb: missing SSH credentials map public-key failures to SOURCE_REPOSITORY_CREDENTIAL_NOT_CONFIGURED", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "expert-private-ssh-credential-preflight-"));
+  try {
+    await assert.rejects(
+      prepareRepositoryWorkspace({
+        id: "repo-private-ssh-preflight",
+        url: "git@example.invalid:private/repo.git",
+        branch: "main",
+        root: path.join(root, "workspaces"),
+        credentialRef: "stale-private-ssh",
+        credentials: {},
+        runGit: async (args) => {
+          if (args[0] === "clone") throw new Error("GIT_OPERATION_FAILED:Permission denied (publickey)");
+        },
+      }),
+      /SOURCE_REPOSITORY_CREDENTIAL_NOT_CONFIGURED/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("Git credential config supports SSH key paths and HTTPS token environment references", () => {
   assert.deepEqual(
     loadGitCredentialConfigs(

@@ -123,6 +123,50 @@ test("GitHub change request provider rejects a PR that is not bound to the pushe
   }
 });
 
+test("GitHub change request provider classifies an ambiguous POST result as outcome unknown", async () => {
+  const previous = process.env.TEST_CHANGE_REQUEST_TOKEN;
+  process.env.TEST_CHANGE_REQUEST_TOKEN = "secret-token";
+  try {
+    const provider = new GitHubChangeRequestProvider(
+      "https://github.com/example/project.git",
+      credentials,
+      async () => {
+        throw new TypeError("fetch failed");
+      },
+    );
+    await assert.rejects(() => provider.create(input()), /CHANGE_REQUEST_OUTCOME_UNKNOWN/);
+  } finally {
+    if (previous === undefined) delete process.env.TEST_CHANGE_REQUEST_TOKEN;
+    else process.env.TEST_CHANGE_REQUEST_TOKEN = previous;
+  }
+});
+
+test("GitHub change request provider rejects a PR URL for another repository", async () => {
+  const previous = process.env.TEST_CHANGE_REQUEST_TOKEN;
+  process.env.TEST_CHANGE_REQUEST_TOKEN = "secret-token";
+  try {
+    const provider = new GitHubChangeRequestProvider(
+      "https://github.com/example/project.git",
+      credentials,
+      async () =>
+        new Response(
+          JSON.stringify({
+            number: 21,
+            html_url: "https://github.com/other/project/pull/21",
+            state: "open",
+            head: { sha: "c".repeat(40), ref: "tsh/work-a1" },
+            base: { ref: "main" },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        ),
+    );
+    await assert.rejects(() => provider.create(input()), /CHANGE_REQUEST_TARGET_MISMATCH/);
+  } finally {
+    if (previous === undefined) delete process.env.TEST_CHANGE_REQUEST_TOKEN;
+    else process.env.TEST_CHANGE_REQUEST_TOKEN = previous;
+  }
+});
+
 test("GitLab change request provider recovers an existing MR after duplicate create", async () => {
   const previous = process.env.TEST_CHANGE_REQUEST_TOKEN;
   process.env.TEST_CHANGE_REQUEST_TOKEN = "secret-token";

@@ -13,6 +13,9 @@ import { WorkChangeRequestStore } from "../src/expert-platform/work-change-reque
 import { WorkOrchestrator } from "../src/expert-platform/work-orchestrator.js";
 import { WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
 import { createExpertTaskDagAdapters } from "../src/expert-platform/work-dag-expert-adapters.js";
+import { WorkDagPolicyContextResolver } from "../src/expert-platform/work-dag-policy-context.js";
+
+const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
 import { createDeliveryDagAdapters } from "../src/expert-platform/work-dag-delivery-adapters.js";
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 
@@ -102,6 +105,57 @@ function fixture(workerAvailable?: (workerId: string, now: number) => boolean, e
       experts.close();
       rmSync(dir, { recursive: true, force: true });
     },
+  };
+}
+
+type TestEnvironmentBinding = {
+  revision: number;
+  imageRef: string;
+  imageDigest: string;
+  identity: string;
+  workerId: string;
+};
+
+function readTestEnvironmentBinding(
+  store: WorkOrchestrationStore,
+  workspaceId: string,
+  workerId: string,
+): TestEnvironmentBinding {
+  const environment = store.getWorkspaceExecutionEnvironment(workspaceId);
+  const imageRef = environment.imageRef ?? environment.baseImageRef;
+  const imageDigest = environment.imageDigest ?? environment.baseImageDigest;
+  if (!imageRef || !imageDigest) throw new Error("TEST_EXECUTION_ENVIRONMENT_NOT_BOUND");
+  return {
+    revision: environment.revision,
+    imageRef,
+    imageDigest,
+    identity: environment.identity ?? `workspace:${environment.workspaceKey}|rev:0|image:${imageDigest}`,
+    workerId,
+  };
+}
+
+function bindTestEnvironment(
+  store: WorkOrchestrationStore,
+  workspaceId: string,
+  workerId: string,
+  now: number,
+): TestEnvironmentBinding {
+  store.bindWorkspaceExecutionEnvironmentBase(
+    workspaceId,
+    workerId,
+    "team-skill-hub-expert-codex:0.1.1",
+    "sha256:" + "1".repeat(64),
+    now,
+  );
+  return readTestEnvironmentBinding(store, workspaceId, workerId);
+}
+
+function evidenceEnvironmentFields(binding: TestEnvironmentBinding) {
+  return {
+    environmentRevision: binding.revision,
+    environmentImageRef: binding.imageRef,
+    environmentImageDigest: binding.imageDigest,
+    environmentIdentity: binding.identity,
   };
 }
 
@@ -222,8 +276,18 @@ test("dynamic get_work exposes one authoritative completion gate from DAG eviden
       },
       100,
     );
+    const initialWork = f.work.getWorkInternal(detail.work.workItemId);
+    const subjectRevision = "a".repeat(40);
+    f.work.setCurrentSubjectRevision(
+      detail.work.workItemId,
+      "alice",
+      "team-a",
+      initialWork.stateRevision,
+      subjectRevision,
+      100,
+    );
     const input = f.work.getDagPlannerInput(detail.work.workItemId);
-    f.work.submitDagProposal(
+    const proposal = f.work.submitDagProposal(
       {
         workItemId: detail.work.workItemId,
         principalId: "alice",
@@ -241,7 +305,7 @@ test("dynamic get_work exposes one authoritative completion gate from DAG eviden
               id: "verify",
               kind: "verification",
               capability: "unit_test",
-              subject: null,
+              subject: subjectRevision,
               resource: "workspace",
               mutates: false,
               requirements: [],
@@ -252,6 +316,32 @@ test("dynamic get_work exposes one authoritative completion gate from DAG eviden
       },
       101,
     );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    const environmentWork = f.work.getWorkInternal(detail.work.workItemId);
+    const environmentAttempt = f.work.createWorkAttempt(
+      detail.work.workItemId,
+      "alice",
+      "team-a",
+      environmentWork.stateRevision,
+      {
+        reason: "initial",
+        expertId: "ota",
+        deploymentId: "ota-default",
+        deploymentConfigVersion: 1,
+        createdBy: "alice",
+      },
+      102,
+    );
+    const environmentWorkspace = f.work.ensureWorkspace(detail.work.workItemId, environmentAttempt.workAttemptId, {
+      resourceKey: "workspace",
+    });
+    f.work.assignWorkspaceOwner(
+      environmentWorkspace.workspaceId,
+      "worker",
+      "/srv/work/" + environmentWorkspace.workspaceKey,
+      103,
+    );
+    const environmentBinding = bindTestEnvironment(f.work, environmentWorkspace.workspaceId, "worker", 104);
     let work = f.work.getWorkInternal(detail.work.workItemId);
     let claim = f.work.claimDagNode(
       detail.work.workItemId,
@@ -261,19 +351,39 @@ test("dynamic get_work exposes one authoritative completion gate from DAG eviden
       "worker",
       work.stateRevision,
       1,
-      102,
+      105,
       1000,
     );
-    claim = f.work.startDagNodeExecution(claim.nodeExecutionId, "worker", claim.fence, 103);
+    claim = f.work.startDagNodeExecution(claim.nodeExecutionId, "worker", claim.fence, 106);
     f.work.reconcileDagNodeResult(
       claim.nodeExecutionId,
       "worker",
       claim.fence,
       {
         status: "succeeded",
-        evidence: [{ type: "unit_test", passed: true, subjectRevision: null, verifierIdentity: "worker" }],
+        executionEnvironment: environmentBinding,
+        evidence: [
+          {
+            type: "unit_test",
+            passed: true,
+            subjectRevision,
+            verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...evidenceEnvironmentFields(environmentBinding),
+          },
+        ],
       },
-      104,
+      107,
+    );
+    const afterEvidence = f.work.getWorkInternal(detail.work.workItemId);
+    f.work.finishWorkAttempt(
+      detail.work.workItemId,
+      environmentAttempt.workAttemptId,
+      "alice",
+      "team-a",
+      afterEvidence.stateRevision,
+      "succeeded",
+      "running",
+      108,
     );
     const current = f.orchestrator.getWork(detail.work.workItemId, "alice", "team-a");
     assert.equal(current.dag?.completion.ready, true);
@@ -520,7 +630,7 @@ test("dynamic-dag cancel preserves an in-flight publication push as external out
     const cancelled = f.orchestrator.cancelWork(detail.work.workItemId, "alice", "team-a", 113);
     assert.equal(cancelled.work.status, "cancelled");
     const publicationAfter = f.publications.getPublication(publication.publicationId);
-    assert.equal(publicationAfter.state, "failed");
+    assert.equal(publicationAfter.state, "blocked");
     assert.equal(publicationAfter.lastErrorCode, "WORK_CANCELLED_OUTCOME_UNKNOWN");
     const pushAfter = f.work.listDagExecutions(detail.work.workItemId).find((item) => item.nodeId === "push")!;
     assert.equal(pushAfter.state, "external_outcome_unknown");
@@ -2640,7 +2750,15 @@ test("publication-required workflow automatically prepares, pushes evidence, and
 
     const push = f.publications.claimPublicationOperation("worker-a", 2700, 30_000)!;
     assert.equal(push.operation, "push");
-    f.publications.completePublicationOperation(push, { success: true }, 2800);
+    f.publications.completePublicationOperation(
+      push,
+      {
+        success: true,
+        remoteCommitSha: "c".repeat(40),
+        remoteRef: "refs/heads/" + publication.branchName,
+      },
+      2800,
+    );
 
     detail = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 2900);
     assert.equal(detail.work.status, "completed");
@@ -2831,7 +2949,15 @@ test("pushed publication recovers into a durable change request and completes af
     assert.equal(publication.state, "approved");
 
     const push = f.publications.claimPublicationOperation("worker-a", 2600, 30_000)!;
-    f.publications.completePublicationOperation(push, { success: true }, 2700);
+    f.publications.completePublicationOperation(
+      push,
+      {
+        success: true,
+        remoteCommitSha: "c".repeat(40),
+        remoteRef: "refs/heads/" + publication.branchName,
+      },
+      2700,
+    );
 
     detail = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 2800);
     assert.equal(detail.work.status, "waiting_review");
@@ -2888,7 +3014,7 @@ test("single-uid-v2 survives review rework and repeated verification into public
     });
     const repository: ExpertSourceRepository = {
       id: "ota-repo",
-      url: "https://example.test/ota.git",
+      url: "https://github.com/example/ota.git",
       branch: "main",
       verificationPolicy: {
         version: 1,
@@ -2986,6 +3112,22 @@ test("single-uid-v2 survives review rework and repeated verification into public
       ...createDeliveryDagAdapters(f.work, f.publications, f.changeRequests, f.dynamicOrchestrator),
     ]);
 
+    const policyResolver = new WorkDagPolicyContextResolver(f.work, dispatch, f.experts, f.tasks);
+    const bindingWork = f.work.getWorkInternal(workId);
+    const policyContext = policyResolver.resolve(
+      bindingWork,
+      f.work.getWorkflow(bindingWork.workflowId, bindingWork.workflowVersion),
+    );
+    f.work.bindRequirementPolicyContext(
+      workId,
+      "alice",
+      "team-a",
+      bindingWork.stateRevision,
+      bindingWork.currentRequirementRevision,
+      policyContext,
+      101,
+    );
+
     const submitGraph = (graph: DagGraph, reasonCode: string, now: number) => {
       const input = f.work.getDagPlannerInput(workId);
       const proposal = f.work.submitDagProposal(
@@ -3001,6 +3143,8 @@ test("single-uid-v2 survives review rework and repeated verification into public
           plannerInputDigest: input.digest,
           reasonCode,
           graph,
+          policyContext:
+            f.work.getRequirementSnapshot(workId, input.frozen.requirementRevision).policyContext ?? undefined,
         },
         now,
       );
@@ -3123,6 +3267,7 @@ test("single-uid-v2 survives review rework and repeated verification into public
           baseCommit,
           identity,
         );
+        bindTestEnvironment(f.work, workspace.workspaceId, "worker-v2", now + 2);
       } else {
         assert.equal(workspace.workspaceId, durableWorkspaceId);
         assert.equal(workspace.permissionModel, "single-uid-v2");
@@ -3167,6 +3312,9 @@ test("single-uid-v2 survives review rework and repeated verification into public
       assert.equal(task.workspaceOwnerGid, 988);
       assert.equal(task.requiredWorkerId, "worker-v2");
       const claim = f.tasks.claim("worker-v2", now + 1, 1000, "ota", workerCompatibility)!;
+      const attempt = f.work.getActiveAttempt(workId)!;
+      const workspace = f.work.getWorkspaceForResource(attempt.workAttemptId, "workspace")!;
+      const environmentBinding = readTestEnvironmentBinding(f.work, workspace.workspaceId, "worker-v2");
       const subject = "workspace:" + summary.contentRevision;
       f.tasks.complete(
         claim,
@@ -3183,11 +3331,13 @@ test("single-uid-v2 survives review rework and repeated verification into public
             durationMs: 1,
             errorCode: null,
             subjectRevision: subject,
-            environmentIdentity: "worker:worker-v2",
-            verifierIdentity: "team-skill-hub-worker",
+            verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...evidenceEnvironmentFields(environmentBinding),
           },
         ],
         summary,
+        undefined,
+        environmentBinding,
       );
       assert.equal(await scheduler.reconcileOne(workId, "alice", "team-a", "hub", now + 3), true);
     };
@@ -3271,7 +3421,15 @@ test("single-uid-v2 survives review rework and repeated verification into public
     assert.equal(publication.state, "approved");
     const push = f.publications.claimPublicationOperation("worker-v2", 195, 1000)!;
     assert.equal(push.operation, "push");
-    f.publications.completePublicationOperation(push, { success: true }, 196);
+    f.publications.completePublicationOperation(
+      push,
+      {
+        success: true,
+        remoteCommitSha: "d".repeat(40),
+        remoteRef: "refs/heads/" + publication.branchName,
+      },
+      196,
+    );
     assert.equal(await scheduler.reconcileOne(workId, "alice", "team-a", "hub", 197), true);
     assert.equal(f.work.listDagExecutions(workId).find((item) => item.nodeId === "publish-push-2")?.state, "succeeded");
 
@@ -3285,7 +3443,7 @@ test("single-uid-v2 survives review rework and repeated verification into public
         success: true,
         provider: "github",
         externalId: "42",
-        url: "https://github.com/example/project/pull/42",
+        url: "https://github.com/example/ota/pull/42",
         headCommit: "d".repeat(40),
         baseBranch: "main",
       },

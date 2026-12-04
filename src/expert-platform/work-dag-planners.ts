@@ -1,4 +1,4 @@
-import { evaluatePredicate, validateGraph, type DagExecution, type DagGraph, type DagNode } from "./work-dag.js";
+import { obligationState, validateGraph, type DagExecution, type DagGraph, type DagNode } from "./work-dag.js";
 import type { WorkDagPlanner, WorkDagPlannerContext } from "./work-dag-engine.js";
 import { parseApprovalRequirementFactKey } from "./work-dag-requirements.js";
 
@@ -21,7 +21,9 @@ function isWorkspaceChangedCondition(obligation: WorkDagPlannerContext["obligati
 }
 
 function hasConditionalMutationContract(input: WorkDagPlannerContext): boolean {
-  const hasChangedConditional = input.obligations.some(isWorkspaceChangedCondition);
+  const hasChangedConditionalEvidence = input.obligations.some(
+    (obligation) => isWorkspaceChangedCondition(obligation) && obligation.satisfaction.kind === "evidence",
+  );
   const hasUnconditionalReview = input.obligations.some(
     (obligation) =>
       obligation.condition.kind === "always" &&
@@ -29,7 +31,11 @@ function hasConditionalMutationContract(input: WorkDagPlannerContext): boolean {
       obligation.satisfaction.key === "review.accepted" &&
       obligation.satisfaction.equals === true,
   );
-  return hasChangedConditional && hasUnconditionalReview;
+  if (!hasUnconditionalReview) return false;
+  const changeMode = input.workflow.definition.change?.mode;
+  if (changeMode === "conditional_code_change") return true;
+  if (changeMode === "code_change") return false;
+  return hasChangedConditionalEvidence && !requiresMutationForOpenWorldAgent(input);
 }
 
 function requiresMutationForOpenWorldAgent(input: WorkDagPlannerContext): boolean {
@@ -53,9 +59,8 @@ function requiresMutationForOpenWorldAgent(input: WorkDagPlannerContext): boolea
 function outstandingObligations(input: WorkDagPlannerContext) {
   const executions = currentExecutions(input);
   return input.obligations.filter((obligation) => {
-    const condition = evaluatePredicate(obligation.condition, input.runtime, executions);
-    if (condition === false) return false;
-    return evaluatePredicate(obligation.satisfaction, input.runtime, executions) !== true;
+    const state = obligationState(obligation, input.runtime, executions);
+    return state === "unresolved_condition" || state === "missing_satisfaction";
   });
 }
 
@@ -127,18 +132,21 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
     let needsAttempt = false;
     let needsOpenWorldAgent = false;
 
+    const executions = currentExecutions(input);
     for (const obligation of outstanding) {
-      switch (obligation.satisfaction.kind) {
+      const state = obligationState(obligation, input.runtime, executions);
+      const predicate = state === "unresolved_condition" ? obligation.condition : obligation.satisfaction;
+      switch (predicate.kind) {
         case "evidence":
-          evidenceTypes.add(obligation.satisfaction.type);
+          evidenceTypes.add(predicate.type);
           break;
         case "fact":
-          switch (obligation.satisfaction.key) {
+          switch (predicate.key) {
             case "attempt.latest_succeeded":
               needsAttempt = true;
               break;
             case "workspace.changed":
-              if (obligation.satisfaction.equals === true) needsOpenWorldAgent = true;
+              needsOpenWorldAgent = true;
               break;
             case "review.accepted":
               needsReview = true;
@@ -153,7 +161,7 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
               legacyAggregateApproval = true;
               break;
             default: {
-              const approval = parseApprovalRequirementFactKey(obligation.satisfaction.key);
+              const approval = parseApprovalRequirementFactKey(predicate.key);
               if (approval) {
                 approvalCapabilities.add(approval.scope);
                 break;
@@ -164,13 +172,14 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
           }
           break;
         case "artifact":
-          if (obligation.satisfaction.type === "git_commit") needsPublication = true;
-          else if (obligation.satisfaction.type === "change_request") needsChangeRequest = true;
+          if (predicate.type === "git_commit") needsPublication = true;
+          else if (predicate.type === "change_request") needsChangeRequest = true;
           else needsOpenWorldAgent = true;
           break;
         case "always":
         case "subject":
         case "no_blocker":
+        case "resource_active":
         case "node_result":
           needsOpenWorldAgent = true;
           break;
