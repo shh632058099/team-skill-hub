@@ -1225,11 +1225,12 @@ export async function startServer(
       }));
       const tasks = (result.tasks as Array<Record<string, unknown>>).map((task) => {
         const workItemId = task.work_item_id == null ? "" : String(task.work_item_id);
-        if (!workItemId || !workRuntimeResources) return { ...task, work_status: null };
+        if (!workItemId || !workRuntimeResources) return { ...task, work_status: null, work_created_at: null };
         try {
-          return { ...task, work_status: workRuntimeResources.work.getWorkInternal(workItemId).status };
+          const work = workRuntimeResources.work.getWorkInternal(workItemId);
+          return { ...task, work_status: work.status, work_created_at: work.createdAt };
         } catch {
-          return { ...task, work_status: null };
+          return { ...task, work_status: null, work_created_at: null };
         }
       });
       return { ...result, tasks };
