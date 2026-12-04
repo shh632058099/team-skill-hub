@@ -4594,7 +4594,7 @@ export class WorkOrchestrationStore {
       total: number;
     };
     const rows = this.db
-      .prepare("SELECT * FROM work_items" + clause + " ORDER BY updated_at DESC, work_item_id LIMIT ? OFFSET ?")
+      .prepare("SELECT * FROM work_items" + clause + " ORDER BY created_at DESC, work_item_id LIMIT ? OFFSET ?")
       .all(...params, limit, offset) as Row[];
     return {
       items: rows.map((row) => this.fromWorkRow(row)),

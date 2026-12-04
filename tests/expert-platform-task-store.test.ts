@@ -171,6 +171,62 @@ test("admin task history returns creation timestamps newest first", () => {
   }
 });
 
+test("admin task history exposes WorkItem identity and keeps each WorkItem group together", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-task-work-group-"));
+  const file = path.join(dir, "runtime.db");
+  try {
+    const store = new ExpertTaskStore(file);
+    const a1 = store.submit({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "work-a-1",
+      problem: "first task in work a",
+      workItemId: "work-a",
+      workAttemptId: "attempt-a",
+      workflowId: "review-fix-verify",
+      workflowVersion: 1,
+    });
+    const b1 = store.submit({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "work-b-1",
+      problem: "task in work b",
+      workItemId: "work-b",
+      workAttemptId: "attempt-b",
+      workflowId: "review-fix-verify",
+      workflowVersion: 1,
+    });
+    const a2 = store.submit({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "work-a-2",
+      problem: "second task in work a",
+      workItemId: "work-a",
+      workAttemptId: "attempt-a",
+      workflowId: "review-fix-verify",
+      workflowVersion: 1,
+    });
+    const db = new DatabaseSync(file);
+    db.prepare("UPDATE expert_tasks SET created_at=? WHERE task_id=?").run(1_000, a1.taskId);
+    db.prepare("UPDATE expert_tasks SET created_at=? WHERE task_id=?").run(2_000, b1.taskId);
+    db.prepare("UPDATE expert_tasks SET created_at=? WHERE task_id=?").run(3_000, a2.taskId);
+    db.close();
+
+    const rows = store.adminTasks().tasks as Array<{ task_id: string; work_item_id: string | null }>;
+    assert.deepEqual(
+      rows.slice(0, 3).map((row) => [row.task_id, row.work_item_id]),
+      [
+        [a2.taskId, "work-a"],
+        [a1.taskId, "work-a"],
+        [b1.taskId, "work-b"],
+      ],
+    );
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("task event retention keeps the newest 1000 and admin timeline paginates newest-first", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "expert-task-event-retention-"));
   const file = path.join(dir, "runtime.db");

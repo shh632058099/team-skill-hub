@@ -153,6 +153,49 @@ test("selectable workflow catalog exposes latest semantic metadata and preserves
   });
 });
 
+test("admin Work Items are ordered by submission time instead of later status updates", () => {
+  withStore((store, file) => {
+    const older = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "admin-order-older",
+      sourceType: "mcp",
+      title: "Older submission",
+      description: "older work",
+    });
+    const newer = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "admin-order-newer",
+      sourceType: "mcp",
+      title: "Newer submission",
+      description: "newer work",
+    });
+    const db = new DatabaseSync(file);
+    db.prepare("UPDATE work_items SET created_at=?,updated_at=? WHERE work_item_id=?").run(
+      1_000,
+      9_000,
+      older.workItemId,
+    );
+    db.prepare("UPDATE work_items SET created_at=?,updated_at=? WHERE work_item_id=?").run(
+      2_000,
+      3_000,
+      newer.workItemId,
+    );
+    db.close();
+
+    const rows = store.adminListWorkItems().items;
+    assert.deepEqual(
+      rows.slice(0, 2).map((item) => item.workItemId),
+      [newer.workItemId, older.workItemId],
+    );
+    assert.deepEqual(
+      rows.slice(0, 2).map((item) => item.createdAt),
+      [2_000, 1_000],
+    );
+  });
+});
+
 test("every newly created Work binds to dynamic DAG even when the selected Workflow is legacy single-node", () => {
   withStore((store) => {
     const workflow = store.getWorkflow("investigation");

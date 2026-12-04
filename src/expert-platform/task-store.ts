@@ -1505,7 +1505,17 @@ export class ExpertTaskStore {
     );
     const rows = this.db
       .prepare(
-        `SELECT task_id,principal_id,scope,expert_id,repository_id,selection_mode,status,run_id,worker_id,fencing,repository_url,repository_branch,commit_sha,created_at FROM expert_tasks${clause} ORDER BY created_at DESC,rowid DESC LIMIT ? OFFSET ?`,
+        `SELECT task_id,principal_id,scope,expert_id,repository_id,selection_mode,status,run_id,worker_id,fencing,repository_url,repository_branch,commit_sha,work_item_id,created_at
+         FROM expert_tasks${clause}
+         ORDER BY
+           CASE
+             WHEN work_item_id IS NULL THEN created_at
+             ELSE (SELECT MAX(grouped.created_at) FROM expert_tasks grouped WHERE grouped.work_item_id=expert_tasks.work_item_id)
+           END DESC,
+           COALESCE(work_item_id,task_id),
+           created_at DESC,
+           rowid DESC
+         LIMIT ? OFFSET ?`,
       )
       .all(...args, limit, offset);
     return { total, limit, offset, tasks: rows };

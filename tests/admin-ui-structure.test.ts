@@ -431,3 +431,24 @@ test("expert admin presents Workflow as a policy preset and no longer exposes ru
   assert.doesNotMatch(ADMIN_EXPERTS_HTML, /name="requiredRuntimeProfile"/);
   assert.doesNotMatch(ADMIN_EXPERTS_HTML, />Workflows</);
 });
+
+test("expert admin Work Items use submission time, omit Workflow column, and group Tasks by WorkItem", () => {
+  const workItemsSection = ADMIN_EXPERTS_HTML.match(/<section id="workItems"[\s\S]*?<section id="workPage"/)?.[0];
+  assert.ok(workItemsSection);
+  assert.match(workItemsSection, /<th>提交时间<\/th>/);
+  assert.doesNotMatch(workItemsSection, /<th>更新时间<\/th>/);
+  assert.doesNotMatch(workItemsSection, /<th>Workflow<\/th>/);
+  const workListFunction = ADMIN_EXPERTS_HTML.match(
+    /async function loadWorkList\(\)\{[\s\S]*?function workStatusMessage/,
+  )?.[0];
+  assert.ok(workListFunction);
+  assert.match(workListFunction, /new Date\(Number\(item\.createdAt\)\)/);
+  assert.doesNotMatch(workListFunction, /new Date\(Number\(item\.updatedAt\)\)/);
+
+  const tasksSection = ADMIN_EXPERTS_HTML.match(/<section id="tasks"[\s\S]*?<section id="taskPage"/)?.[0];
+  assert.ok(tasksSection);
+  assert.match(tasksSection, /id="taskRows" class="task-groups"/);
+  assert.match(ADMIN_EXPERTS_HTML, /function groupTasksByWorkItem/);
+  assert.match(ADMIN_EXPERTS_HTML, /task-work-group/);
+  assert.match(ADMIN_EXPERTS_HTML, /work_item_id/);
+});
