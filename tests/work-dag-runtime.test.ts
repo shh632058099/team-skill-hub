@@ -2215,6 +2215,32 @@ test("stale verification subject triggers subject_changed replan instead of repa
   }
 });
 
+test("dynamic waiting_review with a current review decision remains reconcilable", () => {
+  const f = fixture([]);
+  try {
+    let work = f.store.getWorkInternal(f.workId);
+    work = f.store.setCurrentSubjectRevision(f.workId, "a", "s", work.stateRevision, "workspace:reviewed", 100);
+    work = f.store.transitionWork(f.workId, "a", "s", work.stateRevision, "waiting_review", 101);
+    f.store.submitReviewDecision(
+      f.workId,
+      "a",
+      "s",
+      {
+        expectedRevision: work.stateRevision,
+        subjectRevision: "workspace:reviewed",
+        decision: "accepted",
+      },
+      102,
+    );
+
+    const candidates = (f.store.listReconciliationWorkIds as any)(103, 100, "dynamic-dag") as string[];
+    assert.equal(candidates.includes(f.workId), true);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test("active reconciliation isolates one failing WorkItem and continues with later work", async () => {
   const f = fixture(["expert_result"]);
   try {

@@ -4494,23 +4494,49 @@ export class WorkOrchestrationStore {
     ).map((row) => String(row.work_item_id));
   }
 
-  listReconciliationWorkIds(now = Date.now(), limit = 100): string[] {
+  listReconciliationWorkIds(
+    now = Date.now(),
+    limit = 100,
+    orchestrationEngine?: WorkOrchestrationEngine,
+  ): string[] {
     const boundedLimit = Math.max(1, Math.min(500, Math.floor(limit)));
     const hasPublicationTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_publications'").get(),
     );
-    const waitingReviewClause = hasPublicationTable ? "OR status='waiting_review'" : "";
+    const waitingReviewProgress = [
+      "work_items.active_work_attempt_id IS NOT NULL",
+      "(work_items.orchestration_engine='dynamic-dag' AND EXISTS (" +
+        "SELECT 1 FROM work_review_decisions review " +
+        "WHERE review.work_item_id=work_items.work_item_id " +
+        "AND review.subject_revision=work_items.current_subject_revision" +
+        "))",
+      ...(hasPublicationTable
+        ? [
+            "EXISTS (" +
+              "SELECT 1 FROM work_publications publication " +
+              "WHERE publication.work_item_id=work_items.work_item_id " +
+              "AND publication.source_subject_revision=work_items.current_subject_revision " +
+              "AND publication.state IN ('preparing','prepared','approved','pushing','pushed','blocked','failed')" +
+              ")",
+          ]
+        : []),
+    ];
+    const engineClause = orchestrationEngine ? "AND work_items.orchestration_engine=?" : "";
+    const params: Array<string | number> = [];
+    if (orchestrationEngine) params.push(orchestrationEngine);
+    params.push(now, now, boundedLimit);
     return (
       this.db
         .prepare(
           [
             "SELECT work_item_id FROM work_items",
             "WHERE status NOT IN ('completed','failed','cancelled')",
+            engineClause,
             "AND (",
             "status IN ('queued','rework')",
             "OR (status='running' AND (next_action_at IS NULL OR next_action_at<=?))",
             "OR (status='blocked' AND next_action_at IS NOT NULL AND next_action_at<=?)",
-            waitingReviewClause,
+            "OR (status='waiting_review' AND (" + waitingReviewProgress.join(" OR ") + "))",
             ")",
             "ORDER BY CASE WHEN next_action_at IS NULL THEN 0 ELSE 1 END, COALESCE(next_action_at,updated_at), updated_at",
             "LIMIT ?",
@@ -4518,7 +4544,7 @@ export class WorkOrchestrationStore {
             .filter(Boolean)
             .join(" "),
         )
-        .all(now, now, boundedLimit) as Row[]
+        .all(...params) as Row[]
     ).map((row) => String(row.work_item_id));
   }
   listPendingSourceObservationIdsForWork(workItemId: string, limit = 100): string[] {

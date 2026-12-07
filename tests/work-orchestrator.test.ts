@@ -1309,6 +1309,62 @@ test("cancelWork cancels the linked task and closes the active WorkAttempt", () 
   }
 });
 
+test("reconciliation candidates skip manual waiting_review without automatic progress", () => {
+  const f = fixture();
+  try {
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "manual-review-not-polled",
+    });
+    const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
+    f.tasks.complete(claim, "done", 2_000, { commitSha: "a".repeat(40) });
+
+    const waiting = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
+    assert.equal(waiting.work.status, "waiting_review");
+    assert.equal(waiting.work.activeWorkAttemptId, null);
+
+    const candidates = f.work.listReconciliationWorkIds(4_000, 100);
+    assert.equal(candidates.includes(detail.work.workItemId), false);
+  } finally {
+    f.close();
+  }
+});
+
+test("reconciliation candidates can be filtered by orchestration engine", () => {
+  const f = fixture();
+  try {
+    const legacy = f.work.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-engine-filter",
+      sourceType: "mcp",
+      title: "legacy",
+      description: "legacy",
+      workflowId: "investigation",
+    });
+    markPreCutoverLegacy(f.db, legacy.workItemId);
+    const dynamic = f.work.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "dynamic-engine-filter",
+      sourceType: "mcp",
+      title: "dynamic",
+      description: "dynamic",
+      workflowId: "investigation",
+    });
+
+    const legacyCandidates = (f.work.listReconciliationWorkIds as any)(100, 100, "legacy-single-node") as string[];
+    const dynamicCandidates = (f.work.listReconciliationWorkIds as any)(100, 100, "dynamic-dag") as string[];
+
+    assert.equal(legacyCandidates.includes(legacy.workItemId), true);
+    assert.equal(legacyCandidates.includes(dynamic.workItemId), false);
+    assert.equal(dynamicCandidates.includes(dynamic.workItemId), true);
+    assert.equal(dynamicCandidates.includes(legacy.workItemId), false);
+  } finally {
+    f.close();
+  }
+});
+
 test("active reconciliation isolates one failing legacy WorkItem and continues with later work", () => {
   const f = fixture();
   try {
@@ -2705,6 +2761,7 @@ test("publication-required workflow automatically prepares, pushes evidence, and
       2200,
     );
     assert.equal(detail.work.status, "waiting_review");
+    assert.equal(f.work.listReconciliationWorkIds(2_201, 100).includes(detail.work.workItemId), true);
     let publication = f.publications.listPublications(detail.work.workItemId).at(-1)!;
     assert.equal(publication.state, "preparing");
     assert.equal(publication.executionSnapshot?.workspacePath, "/srv/workspaces/" + workspace.workspaceKey);
