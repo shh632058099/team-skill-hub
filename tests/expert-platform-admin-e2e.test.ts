@@ -99,6 +99,10 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.match(html, /id="workGateDetails"/);
     assert.match(html, /id="workTechnicalDetails"/);
     assert.match(html, /id="workActionBar"/);
+    assert.match(html, /id="workOpenChangeRequest"[^>]*hidden/);
+    assert.doesNotMatch(html, /class="[^"]*hidden[^"]*" id="workOpenChangeRequest"/);
+    assert.match(html, /id="workChangeRequestDetail"/);
+    assert.match(html, /filter\(type=>type!==['"]expert_result['"]\)/);
     assert.match(html, /id="workGateSummary"/);
     assert.match(html, /id="workExecutionDetails"/);
     assert.match(html, /id="workDagDetails"/);
