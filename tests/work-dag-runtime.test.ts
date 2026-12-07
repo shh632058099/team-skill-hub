@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrationStore, type WorkflowDefinition } from "../src/expert-platform/work-orchestration-store.js";
 import {
   WorkDagPlannerCoordinator,
@@ -85,6 +86,15 @@ function prepareRuntimeEnvironment(
       workerId,
     },
   };
+}
+
+function markLegacyRuntimeWork(dir: string, workItemId: string): void {
+  const db = new DatabaseSync(join(dir, "runtime.db"));
+  try {
+    db.prepare("UPDATE work_items SET orchestration_engine='legacy-single-node' WHERE work_item_id=?").run(workItemId);
+  } finally {
+    db.close();
+  }
 }
 
 function fixture(
@@ -2235,6 +2245,42 @@ test("dynamic waiting_review with a current review decision remains reconcilable
 
     const candidates = (f.store.listReconciliationWorkIds as any)(103, 100, "dynamic-dag") as string[];
     assert.equal(candidates.includes(f.workId), true);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("dynamic active reconciliation does not inspect legacy WorkItems", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    const legacy = f.store.createOrReuseWork({
+      principalId: "a",
+      scope: "s",
+      idempotencyKey: "legacy-candidate-not-inspected",
+      sourceType: "mcp",
+      title: "legacy",
+      description: "legacy",
+      workflowId: "dynamic-runtime",
+    });
+    markLegacyRuntimeWork(f.dir, legacy.workItemId);
+
+    let legacyLookups = 0;
+    const getWorkInternal = f.store.getWorkInternal.bind(f.store);
+    (f.store as any).getWorkInternal = (workItemId: string) => {
+      if (workItemId === legacy.workItemId) legacyLookups += 1;
+      return getWorkInternal(workItemId);
+    };
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, new WorkDagSeedPlanner()),
+      new WorkDagScheduler(f.store, []),
+    );
+    (runtime as any).reconcileWork = async () => false;
+
+    await runtime.reconcileActive(100, 100);
+
+    assert.equal(legacyLookups, 0);
   } finally {
     f.store.close();
     rmSync(f.dir, { recursive: true, force: true });

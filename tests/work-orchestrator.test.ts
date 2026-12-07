@@ -1365,10 +1365,47 @@ test("reconciliation candidates can be filtered by orchestration engine", () => 
   }
 });
 
+test("legacy active reconciliation does not visit dynamic-dag WorkItems", () => {
+  const f = fixture();
+  try {
+    const legacy = f.work.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-runtime-filter",
+      sourceType: "mcp",
+      title: "legacy",
+      description: "legacy",
+      workflowId: "investigation",
+    });
+    markPreCutoverLegacy(f.db, legacy.workItemId);
+    const dynamic = f.work.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "dynamic-runtime-filter",
+      sourceType: "mcp",
+      title: "dynamic",
+      description: "dynamic",
+      workflowId: "investigation",
+    });
+    const visited: string[] = [];
+    (f.dynamicOrchestrator as any).reconcileWork = (workItemId: string) => {
+      visited.push(workItemId);
+      return {};
+    };
+
+    f.dynamicOrchestrator.reconcileActive(100, 100);
+
+    assert.equal(visited.includes(legacy.workItemId), true);
+    assert.equal(visited.includes(dynamic.workItemId), false);
+  } finally {
+    f.close();
+  }
+});
+
 test("active reconciliation isolates one failing legacy WorkItem and continues with later work", () => {
   const f = fixture();
   try {
-    f.work.createOrReuseWork({
+    const first = f.work.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
       idempotencyKey: "legacy-reconcile-isolation-a",
@@ -1377,7 +1414,7 @@ test("active reconciliation isolates one failing legacy WorkItem and continues w
       description: "a",
       workflowId: "investigation",
     });
-    f.work.createOrReuseWork({
+    const second = f.work.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
       idempotencyKey: "legacy-reconcile-isolation-b",
@@ -1386,6 +1423,8 @@ test("active reconciliation isolates one failing legacy WorkItem and continues w
       description: "b",
       workflowId: "investigation",
     });
+    markPreCutoverLegacy(f.db, first.workItemId);
+    markPreCutoverLegacy(f.db, second.workItemId);
     const candidates = f.work.listReconciliationWorkIds(100, 100);
     assert.equal(candidates.length >= 2, true);
     const poison = candidates[0]!;

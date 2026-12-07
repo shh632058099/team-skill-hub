@@ -4494,11 +4494,7 @@ export class WorkOrchestrationStore {
     ).map((row) => String(row.work_item_id));
   }
 
-  listReconciliationWorkIds(
-    now = Date.now(),
-    limit = 100,
-    orchestrationEngine?: WorkOrchestrationEngine,
-  ): string[] {
+  listReconciliationWorkIds(now = Date.now(), limit = 100, orchestrationEngine?: WorkOrchestrationEngine): string[] {
     const boundedLimit = Math.max(1, Math.min(500, Math.floor(limit)));
     const hasPublicationTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_publications'").get(),

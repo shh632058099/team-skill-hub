@@ -706,7 +706,7 @@ export class WorkDagRuntime {
   async reconcileActive(now = Date.now(), limit = 100): Promise<string[]> {
     const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
     const processed: string[] = [];
-    for (const workItemId of this.store.listReconciliationWorkIds(now, bounded)) {
+    for (const workItemId of this.store.listReconciliationWorkIds(now, bounded, "dynamic-dag")) {
       const work = this.store.getWorkInternal(workItemId);
       if (work.orchestrationEngine !== "dynamic-dag") continue;
       try {

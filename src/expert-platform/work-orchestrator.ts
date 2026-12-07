@@ -875,7 +875,7 @@ export class WorkOrchestrator {
     for (const workItemId of this.reconcilePendingSourceObservations(now, boundedLimit)) processed.add(workItemId);
     const remaining = Math.max(0, boundedLimit - processed.size);
     if (remaining > 0) {
-      for (const workItemId of this.workStore.listReconciliationWorkIds(now, remaining)) {
+      for (const workItemId of this.workStore.listReconciliationWorkIds(now, remaining, "legacy-single-node")) {
         const work = this.workStore.getWorkInternal(workItemId);
         try {
           this.reconcileWork(workItemId, work.principalId, work.scope, now);
