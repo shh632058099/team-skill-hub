@@ -115,6 +115,21 @@ export class ExpertDispatchService {
     return [...available.values()].sort((a, b) => a.displayName.localeCompare(b.displayName));
   }
 
+  assertExpertAvailable(principalId: string, expertId: string): void {
+    if (!principalId.trim() || !expertId.trim()) throw new Error("INVALID_REQUEST");
+
+    const definition = this.experts.getDefinition(expertId);
+    if (!definition.active) throw new Error("EXPERT_NOT_FOUND");
+
+    const activeDeployments = this.experts
+      .listDeployments()
+      .filter((deployment) => deployment.expertId === expertId && deployment.active);
+    if (activeDeployments.length === 0) throw new Error("EXPERT_NOT_FOUND");
+    if (!activeDeployments.some((deployment) => deployment.principals.includes(principalId))) {
+      throw new Error("EXPERT_FORBIDDEN");
+    }
+  }
+
   resolve(input: Omit<DispatchInput, "idempotencyKey"> & { idempotencyKey?: string }): ResolvedDispatch {
     const deployments = this.experts.listDeployments();
     const candidates = deployments.flatMap((deployment) => {

@@ -27,7 +27,11 @@ interface McpResponse {
   result?: {
     content?: Array<{ type: string; text?: string }>;
     isError?: boolean;
-    tools?: Array<{ name: string; description?: string }>;
+    tools?: Array<{
+      name: string;
+      description?: string;
+      inputSchema?: { properties?: Record<string, { description?: string }> };
+    }>;
   };
   error?: { message?: string };
 }
@@ -163,7 +167,16 @@ async function submitWorkAndAdvanceWithoutSessionHeader(
   return mergeSubmittedWithAdvanced(submitted, advanced);
 }
 
-async function listMcpTools(url: string, apiKey: string): Promise<Array<{ name: string; description?: string }>> {
+async function listMcpTools(
+  url: string,
+  apiKey: string,
+): Promise<
+  Array<{
+    name: string;
+    description?: string;
+    inputSchema?: { properties?: Record<string, { description?: string }> };
+  }>
+> {
   const response = await fetch(url, {
     method: "POST",
     headers: {
@@ -331,6 +344,25 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
     const mcpUrl = `http://127.0.0.1:${address.port}/mcp`;
 
     observer = new WorkOrchestrationStore(runtimeDb);
+    const controlExperts = new ExpertStore(runtimeDb);
+    controlExperts.putDefinition({
+      id: "noop",
+      displayName: "Noop Control Expert",
+      capabilities: ["analysis"],
+      keywords: [],
+      active: true,
+    });
+    controlExperts.putDeployment({
+      id: "dep",
+      expertId: "noop",
+      repositoryIds: ["repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+    controlExperts.close();
+
     const base = observer.getWorkflow("investigation").definition;
     observer.putWorkflow("mcp-dynamic", 1, {
       ...structuredClone(base),
@@ -972,6 +1004,55 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
     assert.match(waitWorkTool?.description ?? "", /MUST continue calling wait_work/i);
     assert.match(waitWorkTool?.description ?? "", /followUp/i);
 
+    const resolveAgentTool = tools.find((tool) => tool.name === "resolve_agent");
+    const getAgentTool = tools.find((tool) => tool.name === "get_agent");
+    const availableExpertsTool = tools.find((tool) => tool.name === "list_available_experts");
+    assert.match(resolveAgentTool?.description ?? "", /Agent Profile/i);
+    assert.match(resolveAgentTool?.description ?? "", /not an Expert Platform execution expert/i);
+    assert.match(getAgentTool?.description ?? "", /Agent Profile/i);
+    assert.match(getAgentTool?.description ?? "", /not an Expert Platform execution expert/i);
+    assert.match(availableExpertsTool?.description ?? "", /Expert Platform ID/i);
+    assert.match(availableExpertsTool?.description ?? "", /submit_work\.expertId/i);
+    assert.match(availableExpertsTool?.description ?? "", /routingMode=auto/i);
+    assert.match(availableExpertsTool?.description ?? "", /routingMode=explicit/i);
+    assert.match(submitWorkTool?.description ?? "", /Agent Profile ID/i);
+    assert.match(submitWorkTool?.description ?? "", /routingMode=auto/i);
+    const expertIdDescription = submitWorkTool?.inputSchema?.properties?.expertId?.description ?? "";
+    const routingModeDescription = submitWorkTool?.inputSchema?.properties?.routingMode?.description ?? "";
+    assert.match(expertIdDescription, /Expert Platform/i);
+    assert.match(expertIdDescription, /Agent Profile/i);
+    assert.match(routingModeDescription, /only controls.*Deployment.*Repository/i);
+    assert.match(routingModeDescription, /expertId.*auto/i);
+
+    const countWorkItems = () => {
+      const db = new DatabaseSync(runtimeDb);
+      try {
+        const row = db
+          .prepare("SELECT COUNT(*) AS count FROM work_items WHERE principal_id=? AND scope=?")
+          .get("alice", "team-a") as { count: number };
+        return Number(row.count);
+      } finally {
+        db.close();
+      }
+    };
+    const workCountBeforeInvalidExpert = countWorkItems();
+    await assert.rejects(
+      () =>
+        callMcp(mcpUrl, apiKey, 898, "submit_work", {
+          title: "Reject Agent Profile ID as execution Expert",
+          description: "An Agent Profile ID must not create a WorkItem when passed as expertId",
+          idempotencyKey: "reject-agent-profile-as-expert",
+          expertId: "ota-expert",
+          routingMode: "auto",
+        }),
+      /EXPERT_NOT_FOUND/,
+    );
+    assert.equal(
+      countWorkItems(),
+      workCountBeforeInvalidExpert,
+      "invalid Expert ID must be rejected before WorkItem creation",
+    );
+
     const workflowCatalog = await callMcp(mcpUrl, apiKey, 899, "list_workflows", {});
     assert.match(String(workflowCatalog.selectionRule), /primary requested outcome/i);
     assert.match(String(workflowCatalog.selectionRule), /secondary activities/i);
@@ -1051,7 +1132,14 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
     );
 
     const sourceRequestId = "srq_" + "e".repeat(64);
-    const submitWithTurn = async (id: number, key: string, title: string, requestId = sourceRequestId) => {
+    const submitWithTurn = async (
+      id: number,
+      key: string,
+      title: string,
+      requestId = sourceRequestId,
+      expertId = "ota",
+      routingMode: "auto" | "explicit" = "explicit",
+    ) => {
       const at = Date.now();
       const proof = `${at}.${createHmac("sha256", apiKey)
         .update(`team-skill-hub/client-session/v2\n${managedSessionId}\n${requestId}\n${key}\n${at}`)
@@ -1065,10 +1153,9 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
           title,
           description: title + " description",
           idempotencyKey: key,
-          routingMode: "explicit",
-          expertId: "ota",
-          repositoryId: "ota-repo",
-          deploymentId: "__missing_turn_dedup__",
+          routingMode,
+          expertId,
+          ...(routingMode === "explicit" ? { repositoryId: "ota-repo", deploymentId: "__missing_turn_dedup__" } : {}),
           clientSessionId: managedSessionId,
           sourceRequestId: requestId,
           clientSessionProof: proof,
@@ -1085,6 +1172,43 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
 
     const nextTurn = await submitWithTurn(906, "turn-work-third", "Later native user turn", "srq_" + "f".repeat(64));
     assert.notEqual(nextTurn.workItemId, turnFirst.workItemId);
+
+    const autoSourceRequestId = "srq_" + "a".repeat(64);
+    const autoExpertFirst = await submitWithTurn(
+      907,
+      "auto-expert-first",
+      "Auto routing with pinned OTA Expert",
+      autoSourceRequestId,
+      "ota",
+      "auto",
+    );
+    const autoExpertReplay = await submitWithTurn(
+      908,
+      "auto-expert-replay",
+      "Replay same native turn with same pinned OTA Expert",
+      autoSourceRequestId,
+      "ota",
+      "auto",
+    );
+    assert.equal(autoExpertReplay.workItemId, autoExpertFirst.workItemId);
+    assert.equal(autoExpertReplay.work.reusedExistingWork, true);
+    assert.equal(autoExpertReplay.work.deduplicationReason, "same_source_request");
+
+    const autoDifferentExpert = await submitWithTurn(
+      909,
+      "auto-expert-different",
+      "Same native turn but pinned to OTA Write Expert",
+      autoSourceRequestId,
+      "ota-write",
+      "auto",
+    );
+    assert.notEqual(
+      autoDifferentExpert.workItemId,
+      autoExpertFirst.workItemId,
+      "auto routing must not deduplicate different explicitly pinned Experts",
+    );
+    await callMcp(mcpUrl, apiKey, 910, "cancel_work", { workItemId: autoExpertFirst.workItemId });
+    await callMcp(mcpUrl, apiKey, 911, "cancel_work", { workItemId: autoDifferentExpert.workItemId });
 
     const signedSessionId = "11111111-1111-4111-8111-111111111111";
     const signedIdempotencyKey = "mcp-signed-session-work";

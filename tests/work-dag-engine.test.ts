@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import {
+  workDagPolicyContextDigest,
+  workflowOnlyDagPolicyContext,
+} from "../src/expert-platform/work-dag-policy-context.js";
+import {
   DagExternalOutcomeUnknownError,
   WorkDagPlannerCoordinator,
   WorkDagScheduler,
@@ -76,6 +80,55 @@ const single = (id = "agent"): DagGraph => ({
     },
   ],
   edges: [],
+});
+
+test("rejected DAG proposal persists the original routing issue in decision codes", () => {
+  const { dir, store, workId } = setup();
+  try {
+    const work = store.getWorkInternal(workId);
+    const workflow = store.getWorkflow(work.workflowId, work.workflowVersion);
+    const baseContext = workflowOnlyDagPolicyContext(work.workflowId, work.workflowVersion, workflow.definition);
+    const withRoutingIssue = { ...baseContext, routingIssue: "EXPERT_NOT_FOUND" };
+    const policyContext = {
+      ...withRoutingIssue,
+      digest: workDagPolicyContextDigest(withRoutingIssue),
+    };
+    const previousSnapshot = store.getRequirementSnapshot(workId, work.currentRequirementRevision);
+    const bound = store.bindRequirementPolicyContext(
+      workId,
+      "a",
+      "s",
+      work.stateRevision,
+      previousSnapshot.revision,
+      policyContext,
+      101,
+    );
+    const input = store.getDagPlannerInput(workId);
+    const proposal = store.submitDagProposal(
+      {
+        workItemId: workId,
+        principalId: "a",
+        scope: "s",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: 0,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "test-planner",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "initial",
+        graph: single(),
+      },
+      110,
+    );
+
+    assert.equal(bound.snapshot.policyContext?.routingIssue, "EXPERT_NOT_FOUND");
+    assert.equal(proposal.status, "rejected");
+    assert.ok(proposal.decisionCodes.includes("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE"));
+    assert.ok(proposal.decisionCodes.includes("EXPERT_NOT_FOUND"));
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("planner coordinator freezes input, installs proposal and audits planner failure without mutating DAG", async () => {

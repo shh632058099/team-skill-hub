@@ -62,6 +62,7 @@ export type DagPlanValidationCode =
 export interface DagPlanValidation {
   accepted: boolean;
   codes: DagPlanValidationCode[];
+  routingIssue?: string;
 }
 
 export interface DagPlanValidationOptions {
@@ -325,11 +326,22 @@ export function validateDagProposal(
   options: DagPlanValidationOptions = {},
 ): DagPlanValidation {
   const codes = new Set<DagPlanValidationCode>();
+  const routingIssue =
+    Array.isArray(graph?.nodes) &&
+    graph.nodes.some(
+      (node) => node && (node.kind === "agent" || node.kind === "verification" || node.kind === "review"),
+    )
+      ? options.policyContext?.routingIssue
+      : undefined;
   try {
     validateGraph(graph);
   } catch {
     codes.add("PLAN_INVALID_GRAPH");
-    return { accepted: false, codes: [...codes] };
+    return {
+      accepted: false,
+      codes: [...codes],
+      ...(routingIssue ? { routingIssue } : {}),
+    };
   }
 
   if (graph.nodes.some((node) => !ALLOWED_KINDS.has(node.kind))) codes.add("PLAN_FORBIDDEN_NODE_TYPE");
@@ -390,10 +402,7 @@ export function validateDagProposal(
         }
       }
     }
-    if (
-      policyContext.routingIssue &&
-      graph.nodes.some((node) => node.kind === "agent" || node.kind === "verification" || node.kind === "review")
-    ) {
+    if (routingIssue) {
       codes.add("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE");
     }
     if (policyContext.usage.replansUsed >= policyContext.limits.maxReplans) {
@@ -723,7 +732,11 @@ export function validateDagProposal(
     "PLAN_CONTINUATION_LIMIT_REACHED",
   ];
   const result = ordered.filter((code) => codes.has(code));
-  return { accepted: result.length === 0, codes: result };
+  return {
+    accepted: result.length === 0,
+    codes: result,
+    ...(routingIssue ? { routingIssue } : {}),
+  };
 }
 
 export interface PlannerFrozenInput {

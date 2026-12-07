@@ -954,3 +954,133 @@ test("dispatch pins repository publication policy into the task snapshot", () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+function createExpertAvailabilityFixture() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-availability-"));
+  const db = path.join(dir, "runtime.sqlite");
+  const experts = new ExpertStore(db);
+  const tasks = new ExpertTaskStore(db);
+  const dispatch = new ExpertDispatchService(experts, tasks);
+  return {
+    experts,
+    dispatch,
+    close() {
+      experts.close();
+      tasks.close();
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
+test("assertExpertAvailable allows an active expert deployed to the requesting principal", () => {
+  const fixture = createExpertAvailabilityFixture();
+  try {
+    fixture.experts.putDefinition({
+      id: "ota",
+      displayName: "OTA Expert",
+      capabilities: ["ota"],
+      keywords: [],
+      active: true,
+    });
+    fixture.experts.putDeployment({
+      id: "ota-default",
+      expertId: "ota",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+
+    assert.equal(fixture.dispatch.assertExpertAvailable("alice", "ota"), undefined);
+  } finally {
+    fixture.close();
+  }
+});
+
+test("assertExpertAvailable rejects an unknown expert", () => {
+  const fixture = createExpertAvailabilityFixture();
+  try {
+    assert.throws(() => fixture.dispatch.assertExpertAvailable("alice", "ota-expert"), /EXPERT_NOT_FOUND/);
+  } finally {
+    fixture.close();
+  }
+});
+
+test("assertExpertAvailable rejects an inactive expert", () => {
+  const fixture = createExpertAvailabilityFixture();
+  try {
+    fixture.experts.putDefinition({
+      id: "ota",
+      displayName: "OTA Expert",
+      capabilities: ["ota"],
+      keywords: [],
+      active: false,
+    });
+    fixture.experts.putDeployment({
+      id: "ota-default",
+      expertId: "ota",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+
+    assert.throws(() => fixture.dispatch.assertExpertAvailable("alice", "ota"), /EXPERT_NOT_FOUND/);
+  } finally {
+    fixture.close();
+  }
+});
+
+test("assertExpertAvailable rejects an expert without an active deployment", () => {
+  const fixture = createExpertAvailabilityFixture();
+  try {
+    fixture.experts.putDefinition({
+      id: "ota",
+      displayName: "OTA Expert",
+      capabilities: ["ota"],
+      keywords: [],
+      active: true,
+    });
+    fixture.experts.putDeployment({
+      id: "ota-disabled",
+      expertId: "ota",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: false,
+    });
+
+    assert.throws(() => fixture.dispatch.assertExpertAvailable("alice", "ota"), /EXPERT_NOT_FOUND/);
+  } finally {
+    fixture.close();
+  }
+});
+
+test("assertExpertAvailable rejects an expert whose active deployments do not authorize the principal", () => {
+  const fixture = createExpertAvailabilityFixture();
+  try {
+    fixture.experts.putDefinition({
+      id: "ota",
+      displayName: "OTA Expert",
+      capabilities: ["ota"],
+      keywords: [],
+      active: true,
+    });
+    fixture.experts.putDeployment({
+      id: "ota-default",
+      expertId: "ota",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["bob"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+
+    assert.throws(() => fixture.dispatch.assertExpertAvailable("alice", "ota"), /EXPERT_FORBIDDEN/);
+  } finally {
+    fixture.close();
+  }
+});

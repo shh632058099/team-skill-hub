@@ -6003,16 +6003,16 @@ export class WorkOrchestrationStore {
       ) {
         validationCodes.push("PLAN_POLICY_CONTEXT_DRIFT");
       }
-      validationCodes.push(
-        ...validateDagProposal(input.graph, workflow.definition, outstandingObligations, {
-          outstandingOnly: true,
-          policyContext,
-          reasonCode,
-          outputContracts: outputContractSnapshot,
-          runtime: dagContext,
-          executions: dagExecutions,
-        }).codes,
-      );
+      const validation = validateDagProposal(input.graph, workflow.definition, outstandingObligations, {
+        outstandingOnly: true,
+        policyContext,
+        reasonCode,
+        outputContracts: outputContractSnapshot,
+        runtime: dagContext,
+        executions: dagExecutions,
+      });
+      validationCodes.push(...validation.codes);
+      if (validation.routingIssue) validationCodes.push(validation.routingIssue);
       const subjectBoundKinds = new Set(["verification", "review", "publication", "approval", "change_request"]);
       for (const node of input.graph.nodes) {
         if (

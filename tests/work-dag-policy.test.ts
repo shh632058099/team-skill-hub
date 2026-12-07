@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { WorkflowDefinition } from "../src/expert-platform/work-orchestration-store.js";
-import { workflowOnlyDagPolicyContext } from "../src/expert-platform/work-dag-policy-context.js";
+import {
+  workflowOnlyDagPolicyContext,
+  workDagPolicyContextDigest,
+} from "../src/expert-platform/work-dag-policy-context.js";
 import { type DagGraph, type DagNode } from "../src/expert-platform/work-dag.js";
 import { createWorkDagOutputContractSnapshot } from "../src/expert-platform/work-dag-output-contracts.js";
 import {
@@ -81,6 +84,36 @@ test("dynamic validator uses explicit PolicyContext mutation constraint instead 
     }).codes.includes("PLAN_WORKSPACE_WRITE_NOT_ALLOWED"),
     true,
   );
+});
+
+test("validator preserves the concrete routing issue alongside the generic executor capability gate", () => {
+  const wf = workflow("readonly");
+  const baseContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const withRoutingIssue = { ...baseContext, routingIssue: "EXPERT_NOT_FOUND" };
+  const policyContext = {
+    ...withRoutingIssue,
+    digest: workDagPolicyContextDigest(withRoutingIssue),
+  };
+  const graph: DagGraph = {
+    nodes: [node("agent", "agent")],
+    edges: [],
+  };
+
+  const result = validateDagProposal(graph, wf, [], { policyContext });
+
+  assert.equal(result.accepted, false);
+  assert.ok(result.codes.includes("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE"));
+  assert.equal(result.routingIssue, "EXPERT_NOT_FOUND");
+
+  const invalidGraph: DagGraph = {
+    nodes: [node("agent", "agent")],
+    edges: [{ from: "agent", to: "missing-node" }],
+  };
+  const invalidResult = validateDagProposal(invalidGraph, wf, [], { policyContext });
+
+  assert.equal(invalidResult.accepted, false);
+  assert.ok(invalidResult.codes.includes("PLAN_INVALID_GRAPH"));
+  assert.equal(invalidResult.routingIssue, "EXPERT_NOT_FOUND");
 });
 
 test("validator requires reachable contract-authorized producers for node and edge predicates", () => {

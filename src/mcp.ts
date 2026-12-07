@@ -602,7 +602,7 @@ function workSourceRequestSlot(
         workflow,
         requirementsDigest ?? null,
       ])
-    : JSON.stringify(["auto", workflow, requirementsDigest ?? null]);
+    : JSON.stringify(["auto", expertId ?? null, workflow, requirementsDigest ?? null]);
 }
 export function createSkillHubMcpHandler(appService: SkillHubApplicationService, expertRuntime?: McpExpertRuntime) {
   const {
@@ -1209,7 +1209,8 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
     registerTool(
       "resolve_agent",
       {
-        description: "Resolve the best matching team Agent for a task.",
+        description:
+          "Resolve the best matching team Agent Profile (AGENT.yaml) for a task. The returned ID belongs to the Skill Hub Registry and is a reusable knowledge asset profile, NOT an Expert Platform execution Expert ID. Never pass this Agent Profile ID to submit_work.expertId. Use list_available_experts to discover execution Expert IDs.",
         inputSchema: z.object({
           query: z.string().min(1),
           top_k: z.number().int().min(1).max(10).optional(),
@@ -1231,7 +1232,8 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
     registerTool(
       "get_agent",
       {
-        description: "Load one team Agent manifest including its Skill/Prompt/Tool bindings.",
+        description:
+          "Load one team Agent Profile (AGENT.yaml) manifest including its Skill/Prompt/Tool bindings. The returned ID belongs to the Skill Hub Registry and is NOT an Expert Platform execution Expert ID; never pass it to submit_work.expertId. Use list_available_experts to discover execution Expert IDs.",
         inputSchema: z.object({ repository: z.string().min(1), name: z.string().min(1) }),
       },
       async ({ repository, name }) => toolResult(compactAgent(appService.getAgent(repository, name, principal))),
@@ -1540,7 +1542,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
         "list_available_experts",
         {
           description:
-            "List active Expert Platform experts and repositories authorized for the current principal. Use this only when the user explicitly names an Expert, asks to list available experts, or you need exact IDs for submit_work with routingMode=explicit. New work must be submitted with submit_work; submit_expert_task and submit_expert_task_auto are deprecated compatibility tools.",
+            "List active Expert Platform execution Experts and their repositories authorized for the current principal. Each expertId is an exact Expert Platform ID (execution Expert ID) accepted by submit_work.expertId; these are distinct from Skill Hub Agent Profile IDs returned by resolve_agent/get_agent. Use this when the user names an Expert, asks for available experts, or you need to pin an Expert. It applies to both routingMode=auto and routingMode=explicit: routingMode controls Deployment/Repository selection, not Expert selection. New work must be submitted with submit_work; submit_expert_task and submit_expert_task_auto are deprecated compatibility tools.",
           inputSchema: z.object({}),
         },
         async () => toolResult({ experts: expertDispatchService!.listAvailable(principal.id) }),
@@ -1858,7 +1860,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
           "submit_work",
           {
             description:
-              "PRIMARY submission tool for Team Skill Hub execution. Call this only when the current user turn explicitly asks to use Team Skill Hub / TeamSkillHub or a Team Skill Hub expert to execute or delegate engineering work. Domain or project keywords such as OTA, Yocto, repository names, or Expert keywords alone are not authorization to submit Work. If the user explicitly says to use Team Skill Hub to execute/do/review+fix+verify engineering work, you MUST create a durable WorkItem with submit_work instead of running a discovered Skill locally. Team Skill Hub will keep advancing the Work through DAG planning, Expert execution, evidence, review, conditional rework, verification, publication when required, and completion. Use this instead of deprecated submit_expert_task / submit_expert_task_auto for both automatic and explicit routing. After a successful submission, you MUST execute the returned followUp and must not return to the user yet: if followUp.tool=wait_work, call wait_work with followUp.arguments and continue following each response; if followUp.tool=get_work, call get_work with followUp.arguments once before replying.",
+              "PRIMARY submission tool for Team Skill Hub execution. Call this only when the current user turn explicitly asks to use Team Skill Hub / TeamSkillHub or a Team Skill Hub expert to execute or delegate engineering work. Domain or project keywords such as OTA, Yocto, repository names, or Expert keywords alone are not authorization to submit Work. If the user explicitly says to use Team Skill Hub to execute/do/review+fix+verify engineering work, you MUST create a durable WorkItem with submit_work instead of running a discovered Skill locally. Team Skill Hub will keep advancing the Work through DAG planning, Expert execution, evidence, review, conditional rework, verification, publication when required, and completion. When expertId is supplied, it MUST be an exact Expert Platform execution Expert ID returned by list_available_experts; never use an Agent Profile ID returned by resolve_agent/get_agent. If expertId is omitted, the Hub selects the Expert automatically. Expert selection is independent of resource routing: routingMode=auto may still pin a supplied expertId while the Hub automatically selects a compatible Deployment and Repository; routingMode=explicit selects resources by the supplied Deployment/Repository IDs. Use this instead of deprecated submit_expert_task / submit_expert_task_auto for both automatic and explicit routing of resource selection. After a successful submission, you MUST execute the returned followUp and must not return to the user yet: if followUp.tool=wait_work, call wait_work with followUp.arguments and continue following each response; if followUp.tool=get_work, call get_work with followUp.arguments once before replying.",
             inputSchema: z.object({
               title: z.string().trim().min(1).max(500),
               description: z.string().trim().min(1).max(10000),
@@ -1883,9 +1885,17 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 .enum(["auto", "explicit"])
                 .default("auto")
                 .describe(
-                  "Use auto unless the user explicitly supplied exact deployment/repository IDs. Never invent deployment IDs like writable/read-only; Workflow access requirements are routed by the Hub. In auto mode, deploymentId and repositoryId are ignored.",
+                  "The routingMode field only controls Deployment / Repository resource selection, not Expert selection. Use auto unless the user explicitly supplied exact Deployment/Repository IDs. In auto mode, the Hub selects compatible resources and deploymentId/repositoryId are ignored. You may still provide expertId with routingMode=auto to pin that Expert while allowing automatic resource routing. Use explicit only for exact resource IDs; never invent deployment IDs like writable/read-only.",
                 ),
-              expertId: z.string().trim().min(1).max(200).optional(),
+              expertId: z
+                .string()
+                .trim()
+                .min(1)
+                .max(200)
+                .optional()
+                .describe(
+                  "Optional Expert Platform execution Expert ID returned by list_available_experts. Do not use Agent Profile IDs returned by resolve_agent/get_agent. If omitted, the Hub selects an Expert automatically. A supplied Expert ID is validated and fixed even when routingMode=auto.",
+                ),
               repositoryId: z.string().trim().min(1).max(200).optional(),
               deploymentId: z.string().trim().min(1).max(200).optional(),
               priority: z.number().int().optional(),
@@ -1959,6 +1969,10 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               sessionId ??
               (trustedClientSession || trustedSourceRequest ? clientSessionId : undefined);
             assertManagedWorkRequestBinding(client, effectiveSessionId, trustedSourceRequest);
+            if (normalizedExpertId !== undefined) {
+              if (!expertDispatchService) throw new Error("EXPERT_RUNTIME_UNAVAILABLE");
+              expertDispatchService.assertExpertAvailable(principal.id, normalizedExpertId);
+            }
             const adapter = mcpWorkAdapter!;
             let submitted = adapter.submit(
               {
