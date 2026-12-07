@@ -98,6 +98,11 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.match(html, /id="workFlowSummary"/);
     assert.match(html, /id="workGateDetails"/);
     assert.match(html, /id="workTechnicalDetails"/);
+    assert.match(html, /id="workActionBar"/);
+    assert.match(html, /id="workGateSummary"/);
+    assert.match(html, /id="workExecutionDetails"/);
+    assert.match(html, /id="workDagDetails"/);
+    assert.match(html, /id="workAuditDetails"/);
     assert.doesNotMatch(html, /<h2>工作项详情<\/h2>/);
     assert.match(html, /完成条件/);
     assert.match(html, /Verification/);
