@@ -93,7 +93,12 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.equal(workflowDetailBody.workflow.workflowId, "code-fix-default");
     assert.equal(workflowDetailBody.workflow.version, 1);
     assert.match(html, /id="workPage"/);
-    assert.match(html, /工作项详情/);
+    assert.match(html, /id="workPrimarySummary"/);
+    assert.match(html, /id="workResultSummary"/);
+    assert.match(html, /id="workFlowSummary"/);
+    assert.match(html, /id="workGateDetails"/);
+    assert.match(html, /id="workTechnicalDetails"/);
+    assert.doesNotMatch(html, /<h2>工作项详情<\/h2>/);
     assert.match(html, /完成条件/);
     assert.match(html, /Verification/);
     assert.match(html, /执行轮次/);
@@ -102,7 +107,7 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.match(html, /workTurnRows/);
     assert.match(html, /id="workResume"/);
     assert.match(html, /Runtime Profile/);
-    assert.match(html, /完成证据/);
+    assert.match(html, /验证详情/);
     assert.match(html, /人工审核/);
     assert.match(html, /id="workReviewAccept"/);
     assert.match(html, /id="workReviewRework"/);
