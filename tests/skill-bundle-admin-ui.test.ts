@@ -30,6 +30,7 @@ test("Skill Bundle admin page is an import flow that hands review to the unified
 });
 
 test("unified review detail exposes Artifact Bundle state for Skill and Knowledge", () => {
+  assert.match(ADMIN_MODULE_HTML, /\['提交人',value\.actorId\|\|'-'\]/);
   assert.match(ADMIN_MODULE_HTML, /Artifact Bundle ID/);
   assert.match(ADMIN_MODULE_HTML, /Submission Mode/);
   assert.match(ADMIN_MODULE_HTML, /Target Kind/);
