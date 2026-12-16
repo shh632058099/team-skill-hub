@@ -157,6 +157,20 @@ class GitLabIssuePublishOutbox {
     ).map((row) => this.fromRow(row));
   }
 
+  getStats(): { queued: number; processing: number; retrying: number; succeeded: number; failed: number } {
+    const rows = this.db
+      .prepare("SELECT status,COUNT(*) AS count FROM gitlab_issue_publish_outbox GROUP BY status")
+      .all() as Array<{ status: string; count: number }>;
+    const counts = new Map(rows.map((row) => [row.status, Number(row.count)]));
+    return {
+      queued: counts.get("queued") ?? 0,
+      processing: counts.get("processing") ?? 0,
+      retrying: counts.get("retryable") ?? 0,
+      succeeded: counts.get("succeeded") ?? 0,
+      failed: counts.get("failed") ?? 0,
+    };
+  }
+
   close(): void {
     this.db.close();
   }
@@ -294,6 +308,10 @@ export class GitLabIssuePublisher {
 
   listOutbox(limit = 100): GitLabIssueOutboxRecord[] {
     return this.outbox.list(limit);
+  }
+
+  getOutboxStats(): { queued: number; processing: number; retrying: number; succeeded: number; failed: number } {
+    return this.outbox.getStats();
   }
   close(): void {
     this.outbox.close();

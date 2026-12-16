@@ -93,6 +93,7 @@ test("started Note is durable and duplicate retry reconciles a lost create respo
     await f.publisher.publishStarted(makeWork(), attempt);
     assert.equal(f.api.notes.length, 1);
     assert.match(f.api.notes[0]!.body, /skillhub:event:/);
+    assert.deepEqual(f.publisher.getOutboxStats(), { queued: 0, processing: 0, retrying: 0, succeeded: 2, failed: 0 });
   } finally {
     f.close();
   }
