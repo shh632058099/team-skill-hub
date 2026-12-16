@@ -104,10 +104,12 @@ export class GitLabIssueAdapter implements WorkSourceAdapter<
     if (!this.isEligible(input, context)) throw new Error("GITLAB_ISSUE_NOT_ELIGIBLE");
     const identity = gitLabIssueSourceIdentity(input, context);
     const attrs = input.object_attributes;
+    const sourceDescription = attrs.description?.trim() ?? "";
+    if (sourceDescription.length > 20_000) throw new Error("GITLAB_ISSUE_DESCRIPTION_TOO_LONG");
     return {
       idempotencyKey: `gitlab-issue:${identity.sourceScope}:${identity.sourceRef}`,
       title: attrs.title.trim(),
-      description: attrs.description?.trim() ?? "",
+      description: sourceDescription || `GitLab Issue #${attrs.iid} has no description provided.`,
       ...(context.mapping.workflowId ? { workflowId: context.mapping.workflowId } : {}),
       ...(context.mapping.priority === undefined ? {} : { priority: context.mapping.priority }),
       expertId: context.mapping.expertId,

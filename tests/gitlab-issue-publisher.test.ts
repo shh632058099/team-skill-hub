@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { GitLabIssueApiError } from "../src/expert-platform/gitlab-issue-api.js";
 import type {
   GitLabIssueApi,
   GitLabIssueApiIssue,
@@ -41,10 +42,16 @@ function setup() {
   const notes: GitLabIssueApiNote[] = [];
   const calls: Array<{ kind: string; value: unknown }> = [];
   let loseNextNoteResponse = false;
+  let nextGetError: Error | null = null;
   const api = {
     origin: "http://gitlab.example.test",
     async getIssue(projectId: number, iid: number) {
       calls.push({ kind: "get", value: [projectId, iid] });
+      if (nextGetError) {
+        const error = nextGetError;
+        nextGetError = null;
+        throw error;
+      }
       return structuredClone(issue);
     },
     async listNotes() {
@@ -67,6 +74,9 @@ function setup() {
     },
     loseNoteResponse() {
       loseNextNoteResponse = true;
+    },
+    failNextGet(error: Error) {
+      nextGetError = error;
     },
     issue,
     notes,
@@ -187,5 +197,21 @@ test("publisher outbox survives process restart and resumes a retryable event", 
   } finally {
     reopened?.close();
     rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("admin retry replays a failed Outbox event safely after credentials are restored", async () => {
+  const f = setup();
+  try {
+    f.api.failNextGet(new GitLabIssueApiError("authorization", 403));
+    await assert.rejects(f.publisher.publishStatus(makeWork("running"), "running"));
+    const failed = f.publisher.listOutbox(1)[0]!;
+    assert.equal(failed.status, "failed");
+    assert.equal(await f.publisher.retryOutboxEvent(failed.eventId), true);
+    assert.equal(f.publisher.listOutbox(1)[0]?.status, "succeeded");
+    assert.ok(f.api.issue.labels.includes("skillhub-running"));
+    assert.equal(await f.publisher.retryOutboxEvent(failed.eventId), false);
+  } finally {
+    f.close();
   }
 });

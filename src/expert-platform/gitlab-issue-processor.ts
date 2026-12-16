@@ -1,7 +1,7 @@
 import { GitLabIssueApi, GitLabIssueApiError, type GitLabIssueApiIssue } from "./gitlab-issue-api.js";
 import type { GitLabIssueIntegrationConfig } from "./gitlab-issue-config.js";
-import { GitLabIssueInbox } from "./gitlab-issue-inbox.js";
-import { GitLabIssueIngestion } from "./gitlab-issue-ingestion.js";
+import type { GitLabIssueInbox } from "./gitlab-issue-inbox.js";
+import type { GitLabIssueIngestion } from "./gitlab-issue-ingestion.js";
 import type { GitLabIssueAdapterContext, GitLabIssueHookPayload } from "./gitlab-issue-types.js";
 
 function projectPathFromIssueUrl(issueUrl: string): string {

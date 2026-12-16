@@ -149,6 +149,9 @@ export function loadGitLabIssueIntegrationConfig(env: NodeJS.ProcessEnv): GitLab
     seen.add(project.mapping.projectId);
   }
   if (projects.some((project) => !project.apiToken)) warnings.push("api_token_missing");
+  if (projects.some((project) => project.apiToken && project.apiToken === webhookToken)) {
+    warnings.push("webhook_api_token_must_differ");
+  }
   if (projects.length > 0 && !webhookToken) warnings.push("webhook_token_missing");
   if (projects.length > 0 && !instanceUrl) warnings.push("instance_url_missing");
   const unique = [...new Set(warnings)];
@@ -161,7 +164,8 @@ export function loadGitLabIssueIntegrationConfig(env: NodeJS.ProcessEnv): GitLab
       (warning) =>
         warning.startsWith("invalid_") ||
         warning.startsWith("duplicate_") ||
-        warning === "project_mappings_must_be_array",
+        warning === "project_mappings_must_be_array" ||
+        warning === "webhook_api_token_must_differ",
     );
   return {
     enabled,

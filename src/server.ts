@@ -2141,6 +2141,26 @@ export async function startServer(
     };
   });
 
+  app.post<{ Params: { eventId: string } }>(
+    "/admin/api/integrations/gitlab-issues/outbox/:eventId/retry",
+    async (request, reply) => {
+      if (!hasAdminAccess(request)) {
+        reply.code(403);
+        return { error: "admin API access denied" };
+      }
+      for (const publisher of gitLabIssuePublishers.values()) {
+        try {
+          if (await publisher.retryOutboxEvent(request.params.eventId)) return { accepted: true };
+        } catch {
+          reply.code(502);
+          return { error: "GitLab Issue publish retry failed; inspect the Outbox event for details" };
+        }
+      }
+      reply.code(404);
+      return { error: "retryable GitLab Issue Outbox event not found" };
+    },
+  );
+
   app.put<{ Body: AdminEditableConfig }>("/admin/api/config", async (request, reply) => {
     if (!hasAdminAccess(request)) {
       reply.code(403);

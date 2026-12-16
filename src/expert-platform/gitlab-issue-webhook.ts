@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { GitLabIssueHookPayload } from "./gitlab-issue-types.js";
-import { GitLabIssueInbox } from "./gitlab-issue-inbox.js";
+import type { GitLabIssueInbox } from "./gitlab-issue-inbox.js";
 
 export interface GitLabIssueWebhookOptions {
   secret: string;
@@ -15,13 +15,21 @@ function validPayload(value: unknown): value is GitLabIssueHookPayload {
   const attrs = payload.object_attributes as Record<string, unknown> | undefined;
   return (
     payload.object_kind === "issue" &&
-    !!project && Number.isSafeInteger(project.id) && Number(project.id) > 0 &&
-    !!attrs && Number.isSafeInteger(attrs.id) && Number(attrs.id) > 0 &&
-    Number.isSafeInteger(attrs.iid) && Number(attrs.iid) > 0 &&
-    Number.isSafeInteger(attrs.project_id) && Number(attrs.project_id) === Number(project.id) &&
-    typeof attrs.title === "string" && typeof attrs.state === "string" &&
+    !!project &&
+    Number.isSafeInteger(project.id) &&
+    Number(project.id) > 0 &&
+    !!attrs &&
+    Number.isSafeInteger(attrs.id) &&
+    Number(attrs.id) > 0 &&
+    Number.isSafeInteger(attrs.iid) &&
+    Number(attrs.iid) > 0 &&
+    Number.isSafeInteger(attrs.project_id) &&
+    Number(attrs.project_id) === Number(project.id) &&
+    typeof attrs.title === "string" &&
+    typeof attrs.state === "string" &&
     typeof attrs.updated_at === "string" &&
-    (attrs.labels === undefined || (Array.isArray(attrs.labels) && attrs.labels.every((label) => !!label && typeof label.title === "string")))
+    (attrs.labels === undefined ||
+      (Array.isArray(attrs.labels) && attrs.labels.every((label) => !!label && typeof label.title === "string")))
   );
 }
 
@@ -61,24 +69,31 @@ export function registerGitLabIssueWebhookRoute(
       }
       const payload = request.body;
       const attrs = payload.object_attributes;
-      const fingerprint = createHash("sha256").update(JSON.stringify({
-        instanceUrl: new URL(options.instanceUrl).origin.toLowerCase(),
-        projectId: payload.project.id,
-        issueId: attrs.id,
-        action: attrs.action ?? null,
-        updatedAt: attrs.updated_at,
-        payload,
-      })).digest("hex");
-      const result = inbox.enqueue({
-        fingerprint,
-        instanceUrl: new URL(options.instanceUrl).origin.toLowerCase(),
-        projectId: payload.project.id,
-        issueId: attrs.id,
-        issueIid: attrs.iid,
-        action: attrs.action ?? "unknown",
-        updatedAt: attrs.updated_at,
-        payload,
-      }, Date.now());
+      const fingerprint = createHash("sha256")
+        .update(
+          JSON.stringify({
+            instanceUrl: new URL(options.instanceUrl).origin.toLowerCase(),
+            projectId: payload.project.id,
+            issueId: attrs.id,
+            action: attrs.action ?? null,
+            updatedAt: attrs.updated_at,
+            payload,
+          }),
+        )
+        .digest("hex");
+      const result = inbox.enqueue(
+        {
+          fingerprint,
+          instanceUrl: new URL(options.instanceUrl).origin.toLowerCase(),
+          projectId: payload.project.id,
+          issueId: attrs.id,
+          issueIid: attrs.iid,
+          action: attrs.action ?? "unknown",
+          updatedAt: attrs.updated_at,
+          payload,
+        },
+        Date.now(),
+      );
       reply.code(202);
       return { accepted: true, duplicate: !result.inserted };
     },

@@ -15,15 +15,32 @@ test("GitLab Issue Hook route authenticates and durably enqueues without process
   const inbox = new GitLabIssueInbox(path.join(dir, "inbox.sqlite"));
   try {
     registerGitLabIssueWebhookRoute(app, inbox, { secret: "test-secret", instanceUrl: "http://gitlab.example.test" });
-    const invalid = await app.inject({ method: "POST", url: "/api/integrations/gitlab/issues/webhook", headers: { "x-gitlab-token": "bad", "x-gitlab-event": "Issue Hook" }, payload });
+    const invalid = await app.inject({
+      method: "POST",
+      url: "/api/integrations/gitlab/issues/webhook",
+      headers: { "x-gitlab-token": "bad", "x-gitlab-event": "Issue Hook" },
+      payload,
+    });
     assert.equal(invalid.statusCode, 401);
-    const wrongEvent = await app.inject({ method: "POST", url: "/api/integrations/gitlab/issues/webhook", headers: { "x-gitlab-token": "test-secret", "x-gitlab-event": "Push Hook" }, payload });
+    const wrongEvent = await app.inject({
+      method: "POST",
+      url: "/api/integrations/gitlab/issues/webhook",
+      headers: { "x-gitlab-token": "test-secret", "x-gitlab-event": "Push Hook" },
+      payload,
+    });
     assert.equal(wrongEvent.statusCode, 202);
-    const valid = await app.inject({ method: "POST", url: "/api/integrations/gitlab/issues/webhook", headers: { "x-gitlab-token": "test-secret", "x-gitlab-event": "Issue Hook" }, payload });
+    const valid = await app.inject({
+      method: "POST",
+      url: "/api/integrations/gitlab/issues/webhook",
+      headers: { "x-gitlab-token": "test-secret", "x-gitlab-event": "Issue Hook" },
+      payload,
+    });
     assert.equal(valid.statusCode, 202);
     assert.equal(inbox.claimNext(Date.now())?.issueId, 42001);
   } finally {
-    await app.close(); inbox.close(); rmSync(dir, { recursive: true, force: true });
+    await app.close();
+    inbox.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -35,7 +52,11 @@ test("GitLab Issue Hook route rejects missing secret configuration and malformed
     registerGitLabIssueWebhookRoute(app, inbox, { secret: "", instanceUrl: "http://gitlab.example.test" });
     const disabled = await app.inject({ method: "POST", url: "/api/integrations/gitlab/issues/webhook", payload });
     assert.equal(disabled.statusCode, 503);
-  } finally { await app.close(); inbox.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    await app.close();
+    inbox.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("GitLab Issue Hook route rejects malformed payload after authentication", async () => {
@@ -44,8 +65,17 @@ test("GitLab Issue Hook route rejects malformed payload after authentication", a
   const inbox = new GitLabIssueInbox(path.join(dir, "inbox.sqlite"));
   try {
     registerGitLabIssueWebhookRoute(app, inbox, { secret: "test-secret", instanceUrl: "http://gitlab.example.test" });
-    const response = await app.inject({ method: "POST", url: "/api/integrations/gitlab/issues/webhook", headers: { "x-gitlab-token": "test-secret", "x-gitlab-event": "Issue Hook" }, payload: { object_kind: "issue", project: {}, object_attributes: {} } });
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/integrations/gitlab/issues/webhook",
+      headers: { "x-gitlab-token": "test-secret", "x-gitlab-event": "Issue Hook" },
+      payload: { object_kind: "issue", project: {}, object_attributes: {} },
+    });
     assert.equal(response.statusCode, 400);
     assert.equal(inbox.claimNext(Date.now()), null);
-  } finally { await app.close(); inbox.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    await app.close();
+    inbox.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { GitLabIssueApi, GitLabIssueApiError } from "./gitlab-issue-api.js";
+import { GitLabIssueApiError, type GitLabIssueApi } from "./gitlab-issue-api.js";
 import type { WorkAttemptRecord, WorkItemRecord, WorkStatus } from "./work-orchestration-store.js";
 
 export interface GitLabIssuePublishResult {
@@ -147,6 +147,18 @@ class GitLabIssuePublishOutbox {
         "UPDATE gitlab_issue_publish_outbox SET status=?,last_error=?,updated_at=? WHERE event_id=? AND status='processing'",
       )
       .run(status, error?.slice(0, 2000) ?? null, now, eventId);
+  }
+
+  retry(eventId: string, now: number): GitLabIssueOutboxRecord | null {
+    const changed = this.db
+      .prepare(
+        "UPDATE gitlab_issue_publish_outbox SET status='retryable',last_error=NULL,updated_at=? WHERE event_id=? AND status IN ('failed','retryable')",
+      )
+      .run(now, eventId);
+    if (Number(changed.changes) !== 1) return null;
+    const row = this.db.prepare("SELECT * FROM gitlab_issue_publish_outbox WHERE event_id=?").get(eventId) as
+      OutboxRow | undefined;
+    return row ? this.fromRow(row) : null;
   }
 
   list(limit = 100): GitLabIssueOutboxRecord[] {
@@ -312,6 +324,13 @@ export class GitLabIssuePublisher {
 
   getOutboxStats(): { queued: number; processing: number; retrying: number; succeeded: number; failed: number } {
     return this.outbox.getStats();
+  }
+
+  async retryOutboxEvent(eventId: string): Promise<boolean> {
+    const event = this.outbox.retry(eventId, Date.now());
+    if (!event) return false;
+    await this.deliver(event);
+    return true;
   }
   close(): void {
     this.outbox.close();

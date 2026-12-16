@@ -13,6 +13,7 @@ import { GitLabIssueInbox } from "../src/expert-platform/gitlab-issue-inbox.js";
 import { GitLabIssueIngestion } from "../src/expert-platform/gitlab-issue-ingestion.js";
 import { GitLabIssueEventProcessor } from "../src/expert-platform/gitlab-issue-processor.js";
 import { GitLabIssueLifecycleSync } from "../src/expert-platform/gitlab-issue-lifecycle-sync.js";
+import type { GitLabIssueHookPayload } from "../src/expert-platform/gitlab-issue-types.js";
 import type { GitLabIssuePublisher } from "../src/expert-platform/gitlab-issue-publisher.js";
 import { WorkChangeRequestStore } from "../src/expert-platform/work-change-request-store.js";
 import { ExpertDispatchService } from "../src/expert-platform/expert-dispatch-service.js";
@@ -76,6 +77,11 @@ test("disables integration for missing credentials and rejects duplicate or malf
     envFor([{ ...mapping(42), credentialRef: "GITLAB_ISSUE_WEBHOOK_TOKEN" }]),
   );
   assert.equal(sharedSecret.enabled, false);
+  const sameSecretEnv = envFor();
+  sameSecretEnv.GITLAB_ISSUE_API_TOKEN = sameSecretEnv.GITLAB_ISSUE_WEBHOOK_TOKEN;
+  const sameSecret = loadGitLabIssueIntegrationConfig(sameSecretEnv);
+  assert.equal(sameSecret.enabled, false);
+  assert.ok(sameSecret.warnings.includes("webhook_api_token_must_differ"));
 });
 
 function runtimeFixture() {
@@ -102,7 +108,9 @@ function runtimeFixture() {
   const orchestrator = new WorkOrchestrator(work, tasks, new ExpertDispatchService(experts, tasks));
   const ingestion = new GitLabIssueIngestion(work, new WorkSourceIngestion(work, orchestrator));
   const inbox = new GitLabIssueInbox(path.join(dir, "inbox.sqlite"));
-  const payload = JSON.parse(readFileSync("tests/fixtures/gitlab-11.11.8/issue-hook-opened.json", "utf8"));
+  const payload = JSON.parse(
+    readFileSync("tests/fixtures/gitlab-11.11.8/issue-hook-opened.json", "utf8"),
+  ) as GitLabIssueHookPayload;
   return {
     dir,
     work,
@@ -122,7 +130,7 @@ function runtimeFixture() {
   };
 }
 
-function enqueue(f: ReturnType<typeof runtimeFixture>, payload: any, now = 1000) {
+function enqueue(f: ReturnType<typeof runtimeFixture>, payload: GitLabIssueHookPayload, now = 1000) {
   return f.inbox.enqueue(
     {
       fingerprint: `event-${now}-${payload.object_attributes.id}`,
