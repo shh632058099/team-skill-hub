@@ -1,0 +1,26 @@
+{
+  "object_kind": "issue",
+  "user": { "id": 7, "name": "Test User", "username": "test-user" },
+  "project": {
+    "id": 42,
+    "name": "OTA",
+    "path_with_namespace": "firmware/ota",
+    "web_url": "http://gitlab.example.test/firmware/ota",
+    "default_branch": "master"
+  },
+  "object_attributes": {
+    "id": 42001,
+    "iid": 1,
+    "project_id": 42,
+    "title": "Optimize OTA CRC",
+    "description": "Improve CRC performance.\n\nAcceptance: unit tests pass.",
+    "state": "opened",
+    "action": "open",
+    "updated_at": "2019-05-01 10:00:00 UTC",
+    "url": "http://gitlab.example.test/firmware/ota/issues/1",
+    "labels": [
+      { "id": 1, "title": "skillhub-run", "color": "#428BCA", "project_id": 42 },
+      { "id": 2, "title": "performance", "color": "#FF0000", "project_id": 42 }
+    ]
+  }
+}

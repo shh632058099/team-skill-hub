@@ -1,0 +1,23 @@
+{
+  "object_kind": "issue",
+  "user": { "id": 7, "name": "Test User", "username": "test-user" },
+  "project": {
+    "id": 42,
+    "name": "OTA",
+    "path_with_namespace": "renamed/ota",
+    "web_url": "http://gitlab.example.test/renamed/ota",
+    "default_branch": "master"
+  },
+  "object_attributes": {
+    "id": 42001,
+    "iid": 1,
+    "project_id": 42,
+    "title": "Optimize OTA CRC (updated)",
+    "description": "Improve CRC performance and memory use.",
+    "state": "opened",
+    "action": "update",
+    "updated_at": "2019-05-01 10:05:00 UTC",
+    "url": "http://gitlab.example.test/renamed/ota/issues/1",
+    "labels": [ { "id": 1, "title": "skillhub-run", "color": "#428BCA", "project_id": 42 } ]
+  }
+}
