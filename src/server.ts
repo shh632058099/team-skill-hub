@@ -34,6 +34,8 @@ import { ExpertDispatchService, resolveSkillHubAllowedHosts } from "./expert-pla
 import { WorkOrchestrationStore, type WorkStatus } from "./expert-platform/work-orchestration-store.js";
 import { WorkOrchestrator } from "./expert-platform/work-orchestrator.js";
 import { McpWorkAdapter } from "./expert-platform/mcp-work-adapter.js";
+import { GitLabIssueInbox } from "./expert-platform/gitlab-issue-inbox.js";
+import { registerGitLabIssueWebhookRoute } from "./expert-platform/gitlab-issue-webhook.js";
 import { WorkPublicationStore } from "./expert-platform/work-publication-store.js";
 import { WorkChangeRequestStore } from "./expert-platform/work-change-request-store.js";
 import { WorkDagPlannerCoordinator, WorkDagScheduler } from "./expert-platform/work-dag-engine.js";
@@ -172,6 +174,14 @@ export async function startServer(
     host: config.host,
     ...(allowedHosts ? { allowedHosts } : {}),
   });
+  const gitLabIssueInbox = new GitLabIssueInbox(
+    path.join(config.dataDir, "db", "gitlab-issue-inbox.sqlite3"),
+  );
+  registerGitLabIssueWebhookRoute(app, gitLabIssueInbox, {
+    secret: process.env.GITLAB_ISSUE_WEBHOOK_TOKEN ?? process.env.GITLAB_WEBHOOK_TOKEN ?? "",
+    instanceUrl: process.env.GITLAB_INSTANCE_URL ?? "http://localhost",
+  });
+  app.addHook("onClose", async () => gitLabIssueInbox.close());
   const clientIntegrationDir = path.resolve(
     process.env.CLIENT_INTEGRATION_DIR ?? path.join(process.cwd(), "dist", "client-integration"),
   );
