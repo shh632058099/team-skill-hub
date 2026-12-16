@@ -2248,6 +2248,26 @@ export class WorkOrchestrationStore {
     }
   }
 
+  findWorkBySourceIdentity(
+    identity: { sourceType: string; sourceScope: string; sourceRef: string },
+    actor: { principalId: string; scope: string },
+  ): WorkItemRecord | null {
+    const sourceType = requiredText(identity.sourceType, 100);
+    const sourceScope = requiredText(identity.sourceScope, 500);
+    const sourceRef = requiredText(identity.sourceRef, 500);
+    const principalId = requiredText(actor.principalId, 200);
+    const scope = requiredText(actor.scope, 200);
+    if (!sourceType || !sourceScope || !sourceRef || !principalId || !scope) {
+      throw new Error("INVALID_WORK_SOURCE_IDENTITY");
+    }
+    const row = this.db
+      .prepare(
+        "SELECT * FROM work_items WHERE principal_id=? AND scope=? AND source_type=? AND source_scope=? AND source_ref=?",
+      )
+      .get(principalId, scope, sourceType, sourceScope, sourceRef) as Row | undefined;
+    return row ? this.fromWorkRow(row) : null;
+  }
+
   getWork(workItemId: string, principalId: string, scope: string): WorkItemRecord {
     const row = this.db
       .prepare("SELECT * FROM work_items WHERE work_item_id=? AND principal_id=? AND scope=?")

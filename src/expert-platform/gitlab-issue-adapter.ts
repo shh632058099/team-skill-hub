@@ -20,7 +20,8 @@ function normalizedOrigin(value: string): string {
     throw new Error("GITLAB_ISSUE_INVALID_INSTANCE_URL");
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new Error("GITLAB_ISSUE_INVALID_INSTANCE_URL");
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) throw new Error("GITLAB_ISSUE_INVALID_INSTANCE_URL");
+  if (parsed.username || parsed.password || parsed.search || parsed.hash)
+    throw new Error("GITLAB_ISSUE_INVALID_INSTANCE_URL");
   return parsed.origin.toLowerCase();
 }
 
@@ -32,13 +33,25 @@ function assertPayload(payload: GitLabIssueHookPayload, context: GitLabIssueAdap
     throw new Error("GITLAB_ISSUE_INVALID_ID");
   if (!Number.isSafeInteger(attrs.project_id) || attrs.project_id <= 0 || attrs.project_id !== payload.project.id)
     throw new Error("GITLAB_ISSUE_PROJECT_ID_MISMATCH");
-  if (!Number.isSafeInteger(payload.project.id) || payload.project.id <= 0 || payload.project.id !== context.mapping.projectId)
+  if (
+    !Number.isSafeInteger(payload.project.id) ||
+    payload.project.id <= 0 ||
+    payload.project.id !== context.mapping.projectId
+  )
     throw new Error("GITLAB_ISSUE_PROJECT_NOT_MAPPED");
-  if (typeof attrs.title !== "string" || !attrs.title.trim() || typeof attrs.updated_at !== "string" || !attrs.updated_at.trim())
+  if (
+    typeof attrs.title !== "string" ||
+    !attrs.title.trim() ||
+    typeof attrs.updated_at !== "string" ||
+    !attrs.updated_at.trim()
+  )
     throw new Error("GITLAB_ISSUE_INVALID_ATTRIBUTES");
 }
 
-function sourceIdentity(payload: GitLabIssueHookPayload, context: GitLabIssueAdapterContext): WorkSourceIdentity {
+export function gitLabIssueSourceIdentity(
+  payload: GitLabIssueHookPayload,
+  context: GitLabIssueAdapterContext,
+): WorkSourceIdentity {
   const attrs = payload.object_attributes;
   const sourceUrl = attrs.url ?? attrs.web_url;
   return {
@@ -54,7 +67,9 @@ function fingerprint(value: unknown): string {
 }
 
 function labelsOf(payload: GitLabIssueHookPayload): string[] {
-  return (payload.object_attributes.labels ?? []).map((label) => label.title).filter((label) => typeof label === "string");
+  return (payload.object_attributes.labels ?? [])
+    .map((label) => label.title)
+    .filter((label) => typeof label === "string");
 }
 
 function observationFingerprint(payload: GitLabIssueHookPayload, identity: WorkSourceIdentity): string {
@@ -70,9 +85,11 @@ function observationFingerprint(payload: GitLabIssueHookPayload, identity: WorkS
   });
 }
 
-export class GitLabIssueAdapter
-  implements WorkSourceAdapter<GitLabIssueAdapterInput, GitLabIssueAdapterInput, GitLabIssueAdapterContext>
-{
+export class GitLabIssueAdapter implements WorkSourceAdapter<
+  GitLabIssueAdapterInput,
+  GitLabIssueAdapterInput,
+  GitLabIssueAdapterContext
+> {
   isEligible(payload: GitLabIssueHookPayload, context: GitLabIssueAdapterContext): boolean {
     assertPayload(payload, context);
     return payload.object_attributes.state === "opened" && labelsOf(payload).includes(context.mapping.triggerLabel);
@@ -85,7 +102,7 @@ export class GitLabIssueAdapter
   ): NormalizedWorkSourceSubmission {
     assertPayload(input, context);
     if (!this.isEligible(input, context)) throw new Error("GITLAB_ISSUE_NOT_ELIGIBLE");
-    const identity = sourceIdentity(input, context);
+    const identity = gitLabIssueSourceIdentity(input, context);
     const attrs = input.object_attributes;
     return {
       idempotencyKey: `gitlab-issue:${identity.sourceScope}:${identity.sourceRef}`,
@@ -112,7 +129,7 @@ export class GitLabIssueAdapter
     _now: number,
   ): NormalizedWorkSourceSignal {
     assertPayload(input, context);
-    const identity = sourceIdentity(input, context);
+    const identity = gitLabIssueSourceIdentity(input, context);
     if (
       work.sourceType !== identity.sourceType ||
       work.sourceScope !== identity.sourceScope ||
@@ -121,11 +138,12 @@ export class GitLabIssueAdapter
       throw new Error("GITLAB_ISSUE_SOURCE_IDENTITY_MISMATCH");
     }
     const attrs = input.object_attributes;
-    const state = attrs.state === "closed" ? "terminal" : "active";
+    const triggerLabelPresent = labelsOf(input).includes(context.mapping.triggerLabel);
+    const state = attrs.state === "closed" || !triggerLabelPresent ? "terminal" : "active";
     return {
       identity,
       state,
-      detail: `GitLab Issue ${attrs.iid} ${attrs.state}${attrs.action ? ` (${attrs.action})` : ""}.`,
+      detail: `GitLab Issue ${attrs.iid} ${attrs.state}${attrs.action ? ` (${attrs.action})` : ""}${triggerLabelPresent ? "" : `; trigger label ${context.mapping.triggerLabel} removed`}.`,
       fingerprint: observationFingerprint(input, identity),
     };
   }
