@@ -36,6 +36,13 @@ import { WorkOrchestrator } from "./expert-platform/work-orchestrator.js";
 import { McpWorkAdapter } from "./expert-platform/mcp-work-adapter.js";
 import { GitLabIssueInbox } from "./expert-platform/gitlab-issue-inbox.js";
 import { registerGitLabIssueWebhookRoute } from "./expert-platform/gitlab-issue-webhook.js";
+import { loadGitLabIssueIntegrationConfig } from "./expert-platform/gitlab-issue-config.js";
+import { GitLabIssueIngestion } from "./expert-platform/gitlab-issue-ingestion.js";
+import { GitLabIssueEventProcessor } from "./expert-platform/gitlab-issue-processor.js";
+import { GitLabIssueApi } from "./expert-platform/gitlab-issue-api.js";
+import { GitLabIssuePublisher } from "./expert-platform/gitlab-issue-publisher.js";
+import { GitLabIssueLifecycleSync } from "./expert-platform/gitlab-issue-lifecycle-sync.js";
+import { WorkSourceIngestion } from "./expert-platform/work-source-adapter.js";
 import { WorkPublicationStore } from "./expert-platform/work-publication-store.js";
 import { WorkChangeRequestStore } from "./expert-platform/work-change-request-store.js";
 import { WorkDagPlannerCoordinator, WorkDagScheduler } from "./expert-platform/work-dag-engine.js";
@@ -174,14 +181,24 @@ export async function startServer(
     host: config.host,
     ...(allowedHosts ? { allowedHosts } : {}),
   });
-  const gitLabIssueInbox = new GitLabIssueInbox(
-    path.join(config.dataDir, "db", "gitlab-issue-inbox.sqlite3"),
-  );
+  const gitLabIssueInbox = new GitLabIssueInbox(path.join(config.dataDir, "db", "gitlab-issue-inbox.sqlite3"));
+  const gitLabIssueConfig = loadGitLabIssueIntegrationConfig(process.env);
+  const workRuntimeDb = process.env.EXPERT_RUNTIME_DB?.trim();
+  let gitLabIssueProcessor: GitLabIssueEventProcessor | undefined;
+  let gitLabIssueLifecycleSync: GitLabIssueLifecycleSync | undefined;
+  let gitLabIssueProcessTimer: ReturnType<typeof setInterval> | undefined;
+  let gitLabIssueSyncTimer: ReturnType<typeof setInterval> | undefined;
+  const gitLabIssuePublishers = new Map<number, GitLabIssuePublisher>();
   registerGitLabIssueWebhookRoute(app, gitLabIssueInbox, {
-    secret: process.env.GITLAB_ISSUE_WEBHOOK_TOKEN ?? process.env.GITLAB_WEBHOOK_TOKEN ?? "",
-    instanceUrl: process.env.GITLAB_INSTANCE_URL ?? "http://localhost",
+    secret: gitLabIssueConfig.enabled && workRuntimeDb ? gitLabIssueConfig.webhookToken : "",
+    instanceUrl: gitLabIssueConfig.instanceUrl || "http://localhost",
   });
-  app.addHook("onClose", async () => gitLabIssueInbox.close());
+  app.addHook("onClose", async () => {
+    if (gitLabIssueProcessTimer) clearInterval(gitLabIssueProcessTimer);
+    if (gitLabIssueSyncTimer) clearInterval(gitLabIssueSyncTimer);
+    for (const publisher of gitLabIssuePublishers.values()) publisher.close();
+    gitLabIssueInbox.close();
+  });
   const clientIntegrationDir = path.resolve(
     process.env.CLIENT_INTEGRATION_DIR ?? path.join(process.cwd(), "dist", "client-integration"),
   );
@@ -243,7 +260,6 @@ export async function startServer(
     },
   );
 
-  const workRuntimeDb = process.env.EXPERT_RUNTIME_DB?.trim();
   let workReconcileTimer: ReturnType<typeof setInterval> | undefined;
   let mcpExpertRuntime: McpExpertRuntime | undefined;
   let workRuntimeResources:
@@ -313,6 +329,31 @@ export async function startServer(
     );
     mcpExpertRuntime.workDagRuntime = dagRuntime;
     workRuntimeResources = { work, publications, changeRequests, tasks, experts, orchestrator, dagRuntime };
+    if (gitLabIssueConfig.enabled) {
+      const sourceIngestion = new WorkSourceIngestion(work, orchestrator);
+      gitLabIssueProcessor = new GitLabIssueEventProcessor(
+        gitLabIssueInbox,
+        new GitLabIssueIngestion(work, sourceIngestion),
+        gitLabIssueConfig,
+      );
+      for (const project of gitLabIssueConfig.projects) {
+        const api = new GitLabIssueApi({ origin: project.instanceUrl, token: project.apiToken });
+        gitLabIssuePublishers.set(
+          project.mapping.projectId,
+          new GitLabIssuePublisher(
+            api,
+            path.join(config.dataDir, "db", `gitlab-issue-publisher-${project.mapping.projectId}.sqlite3`),
+          ),
+        );
+      }
+      gitLabIssueLifecycleSync = new GitLabIssueLifecycleSync(
+        work,
+        changeRequests,
+        orchestrator,
+        gitLabIssueConfig,
+        gitLabIssuePublishers,
+      );
+    }
     app.addHook("onClose", async () => {
       if (workReconcileTimer) clearInterval(workReconcileTimer);
       work.close();
@@ -2052,6 +2093,50 @@ export async function startServer(
         adminKeyConfigured: Boolean(process.env.ADMIN_API_KEY),
         webhookSecretConfigured: Boolean(process.env.GITLAB_WEBHOOK_TOKEN ?? process.env.WEBHOOK_SECRET),
         gitlabTokenConfigured: Boolean(process.env.GITLAB_TOKEN),
+        gitlabIssueIntegration: gitLabIssueConfig.toPublicConfig(),
+      },
+    };
+  });
+
+  app.get("/admin/api/integrations/gitlab-issues", async (request, reply) => {
+    if (!hasAdminAccess(request)) {
+      reply.code(403);
+      return { error: "admin API access denied" };
+    }
+    const publishers = [...gitLabIssuePublishers.values()];
+    const outbox = publishers.flatMap((publisher) => publisher.listOutbox(100));
+    const outboxStats = publishers.reduce(
+      (total, publisher) => {
+        const stats = publisher.getOutboxStats();
+        total.queued += stats.queued;
+        total.processing += stats.processing;
+        total.retrying += stats.retrying;
+        total.succeeded += stats.succeeded;
+        total.failed += stats.failed;
+        return total;
+      },
+      { queued: 0, processing: 0, retrying: 0, succeeded: 0, failed: 0 },
+    );
+    return {
+      config: gitLabIssueConfig.toPublicConfig(),
+      runtimeAvailable: Boolean(workRuntimeResources),
+      inbox: { stats: gitLabIssueInbox.getStats(), recent: gitLabIssueInbox.listRecent(100) },
+      outbox: {
+        stats: outboxStats,
+        recent: outbox.map(
+          ({ eventId, workItemId, projectId, issueIid, kind, status, attempts, lastError, createdAt, updatedAt }) => ({
+            eventId,
+            workItemId,
+            projectId,
+            issueIid,
+            kind,
+            status,
+            attempts,
+            lastError,
+            createdAt,
+            updatedAt,
+          }),
+        ),
       },
     };
   });
@@ -4220,6 +4305,62 @@ export async function startServer(
   });
 
   await app.listen({ host: config.host, port: config.port });
+  if (gitLabIssueProcessor && workRuntimeResources) {
+    let processingGitLabIssue = false;
+    const processGitLabIssues = async () => {
+      if (processingGitLabIssue) return;
+      processingGitLabIssue = true;
+      try {
+        for (let index = 0; index < 10; index += 1) {
+          if (!(await gitLabIssueProcessor!.processNext(Date.now()))) break;
+        }
+      } finally {
+        processingGitLabIssue = false;
+      }
+    };
+    const reportGitLabIssueProcessorFailure = (error: unknown) => {
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          event: "gitlab_issue.processor_failed",
+          error: error instanceof Error ? error.message : "unknown error",
+        }),
+      );
+    };
+    void processGitLabIssues().catch(reportGitLabIssueProcessorFailure);
+    gitLabIssueProcessTimer = setInterval(
+      () => void processGitLabIssues().catch(reportGitLabIssueProcessorFailure),
+      500,
+    );
+    gitLabIssueProcessTimer.unref?.();
+  }
+  if (gitLabIssueLifecycleSync && workRuntimeResources) {
+    let syncingGitLabIssueLifecycle = false;
+    const syncGitLabIssueLifecycle = async () => {
+      if (syncingGitLabIssueLifecycle) return;
+      syncingGitLabIssueLifecycle = true;
+      try {
+        await gitLabIssueLifecycleSync!.syncRecent(500);
+      } finally {
+        syncingGitLabIssueLifecycle = false;
+      }
+    };
+    const reportGitLabIssueSyncFailure = (error: unknown) => {
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          event: "gitlab_issue.publisher_sync_failed",
+          error: error instanceof Error ? error.message : "unknown error",
+        }),
+      );
+    };
+    void syncGitLabIssueLifecycle().catch(reportGitLabIssueSyncFailure);
+    gitLabIssueSyncTimer = setInterval(
+      () => void syncGitLabIssueLifecycle().catch(reportGitLabIssueSyncFailure),
+      5_000,
+    );
+    gitLabIssueSyncTimer.unref?.();
+  }
   if (workRuntimeResources) {
     const intervalMs = Math.max(
       10,

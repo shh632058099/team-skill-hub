@@ -355,6 +355,31 @@ Skill 仓库访问使用只读 SSH Deploy Key。不要给 Hub 写权限。
 
 绝不要把私钥、GitLab Token、API Key 或生成后的环境配置文件提交到 GitHub。仓库已忽略 `secrets/` 和 `.env`。
 
+### 2.1 GitLab Issues Adapter（可选）
+
+GitLab Issue Hook 与现有仓库同步 Webhook 相互独立。启用后，Hub 接收 Issue Hook，将符合触发标签的 Issue 映射为 WorkItem，并通过现有 WorkSource / Dynamic DAG 执行；执行状态、验证结果、Review 结论和 MR 链接会回写到 Issue。
+
+在 `.env` 中配置同一个 GitLab 实例下的一个或多个项目映射：
+
+```dotenv
+GITLAB_ISSUE_INSTANCE_URL=https://gitlab.example.com
+GITLAB_ISSUE_WEBHOOK_TOKEN=<与仓库Webhook不同的随机密钥>
+GITLAB_ISSUE_API_TOKEN=<具备Issue读取、标签更新和评论权限的服务账号Token>
+GITLAB_ISSUE_PROJECT_MAPPINGS=[{"projectId":42,"triggerLabel":"skillhub-run","principalId":"gitlab-issues-bot","scope":"team","expertId":"ota","workflowId":"dynamic-dag","deploymentId":"ota-default","repositoryId":"ota-repo","credentialRef":"GITLAB_ISSUE_API_TOKEN"}]
+```
+
+映射由 Hub 管理，不接受 Webhook Payload 覆盖 Principal、Expert、Workflow 或 Repository。`credentialRef` 只填写环境变量名，Token 本身不会通过 Admin API 返回。多个项目使用不同 API Token 时，为每个映射指定不同的 `credentialRef`，并在运行环境中设置对应变量。
+
+在 GitLab 项目 Webhooks 中配置：
+
+- URL：`https://<hub-host>/api/integrations/gitlab/issues/webhook`
+- Secret Token：`GITLAB_ISSUE_WEBHOOK_TOKEN`
+- 仅启用 **Issue events**。
+
+给 Issue 添加 `skillhub-run`（或映射中配置的触发标签）后触发执行。Hub 只修改自身管理的 `skillhub-queued/running/review/blocked/completed/failed/cancelled` 状态标签，保留触发标签和其他用户标签，不会自动关闭 GitLab Issue。
+
+管理员可通过 `/admin/api/integrations/gitlab-issues` 查看映射状态、Inbox/Outbox 计数、最近事件和失败原因；响应不包含 Webhook/API Token 或原始 Webhook Payload。
+
 ### 3. 从 GitHub 发布 Hub 镜像
 
 仓库包含：

@@ -2248,6 +2248,17 @@ export class WorkOrchestrationStore {
     }
   }
 
+  listWorkBySourceType(sourceType: string, limit = 100): WorkItemRecord[] {
+    const normalizedType = requiredText(sourceType, 100);
+    const boundedLimit = Math.max(1, Math.min(Math.trunc(limit), 500));
+    if (!normalizedType) throw new Error("INVALID_WORK_SOURCE_IDENTITY");
+    return (
+      this.db
+        .prepare("SELECT * FROM work_items WHERE source_type=? ORDER BY updated_at DESC,rowid DESC LIMIT ?")
+        .all(normalizedType, boundedLimit) as Row[]
+    ).map((row) => this.fromWorkRow(row));
+  }
+
   findWorkBySourceIdentity(
     identity: { sourceType: string; sourceScope: string; sourceRef: string },
     actor: { principalId: string; scope: string },

@@ -124,6 +124,48 @@ export class GitLabIssueInbox {
       .run(error.slice(0, 2000), now, eventId);
   }
 
+  markIgnored(eventId: string, reason: string, now: number): void {
+    this.db.prepare("UPDATE gitlab_issue_webhook_inbox SET status='succeeded',last_error=?,processed_at=? WHERE event_id=? AND status='processing'")
+      .run(`ignored:${reason}`.slice(0, 2000), now, eventId);
+  }
+
+  getStats(): { received: number; queued: number; processing: number; retrying: number; succeeded: number; ignored: number; failed: number } {
+    const rows = this.db.prepare("SELECT status,COUNT(*) AS count FROM gitlab_issue_webhook_inbox GROUP BY status").all() as Array<{ status: string; count: number }>;
+    const counts = new Map(rows.map((row) => [row.status, Number(row.count)]));
+    const ignored = Number(this.db.prepare("SELECT COUNT(*) AS count FROM gitlab_issue_webhook_inbox WHERE status='succeeded' AND last_error LIKE 'ignored:%'").get()?.count ?? 0);
+    return {
+      received: rows.reduce((sum, row) => sum + Number(row.count), 0),
+      queued: counts.get("queued") ?? 0,
+      processing: counts.get("processing") ?? 0,
+      retrying: counts.get("retryable") ?? 0,
+      succeeded: (counts.get("succeeded") ?? 0) - ignored,
+      ignored,
+      failed: counts.get("failed") ?? 0,
+    };
+  }
+
+  listRecent(limit = 100): Array<Omit<GitLabIssueInboxEvent, "payload" | "fingerprint">> {
+    const bounded = Math.max(1, Math.min(Math.trunc(limit), 500));
+    const rows = this.db.prepare(`
+      SELECT event_id,instance_url,project_id,issue_id,issue_iid,action,updated_at,status,attempts,received_at,next_attempt_at,last_error
+      FROM gitlab_issue_webhook_inbox ORDER BY received_at DESC,event_id DESC LIMIT ?
+    `).all(bounded) as Record<string, unknown>[];
+    return rows.map((row) => ({
+      eventId: String(row.event_id),
+      instanceUrl: String(row.instance_url),
+      projectId: Number(row.project_id),
+      issueId: Number(row.issue_id),
+      issueIid: Number(row.issue_iid),
+      action: String(row.action),
+      updatedAt: String(row.updated_at),
+      status: String(row.status) as GitLabIssueInboxEvent["status"],
+      attempts: Number(row.attempts),
+      receivedAt: Number(row.received_at),
+      nextAttemptAt: Number(row.next_attempt_at),
+      lastError: row.last_error === null ? null : String(row.last_error),
+    }));
+  }
+
   close(): void {
     this.db.close();
   }
