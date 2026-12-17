@@ -15,6 +15,7 @@ import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import { startServer } from "../src/server.js";
 import { ADMIN_EXPERTS_HTML } from "../src/expert-admin-ui.js";
+import { WorkDagSeedPlanner } from "../src/expert-platform/work-dag-planners.js";
 
 test("Admin expert configuration UI manages definitions and execution configurations in the runtime database", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "skill-hub-expert-admin-"));
@@ -54,7 +55,7 @@ test("Admin expert configuration UI manages definitions and execution configurat
     new LoggingEventSink(),
   );
   await service.initialize();
-  const app = await startServer(config, service);
+  const app = await startServer(config, service, undefined, undefined, undefined, undefined, { workDagPlanner: new WorkDagSeedPlanner() });
   try {
     const address = app.server.address();
     assert.ok(address && typeof address !== "string");

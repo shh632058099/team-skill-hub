@@ -21,8 +21,7 @@ import {
   WorkDagPolicyContextResolver,
   createWorkDagOrganizationPolicyProviderFromEnv,
 } from "./expert-platform/work-dag-policy-context.js";
-import { WorkDagSeedPlanner } from "./expert-platform/work-dag-planners.js";
-import { createConfiguredWorkDagPlanner } from "./expert-platform/work-dag-model-client.js";
+import { createWorkDagPlannerFactory } from "./expert-platform/work-dag-model-client.js";
 import { WorkDagRuntime } from "./expert-platform/work-dag-runtime-service.js";
 import { createExpertTaskDagAdapters } from "./expert-platform/work-dag-expert-adapters.js";
 import { createControlDagAdapters } from "./expert-platform/work-dag-control-adapters.js";
@@ -86,22 +85,24 @@ function createMcpExpertRuntime(): McpExpertRuntime {
       workOrchestrator,
     ),
   ]);
-  const configuredDagPlanner = createConfiguredWorkDagPlanner(process.env);
-  const dagPlanner = configuredDagPlanner?.planner ?? new WorkDagSeedPlanner();
+  const dagPolicyContextResolver = new WorkDagPolicyContextResolver(
+    workOrchestrationStore,
+    expertDispatchService,
+    expertStore,
+    expertTaskStore,
+    [],
+    createWorkDagOrganizationPolicyProviderFromEnv(process.env),
+  );
+  const dagPlannerFactory = createWorkDagPlannerFactory(process.env, ({ work: plannerWork, policyContext }) =>
+    dagPolicyContextResolver.resolvePlannerModelConfig(plannerWork, policyContext),
+  );
   const workDagRuntime = new WorkDagRuntime(
     workOrchestrationStore,
     new WorkDagPlannerCoordinator(
       workOrchestrationStore,
-      dagPlanner,
-      configuredDagPlanner?.timeoutMs ?? 30_000,
-      new WorkDagPolicyContextResolver(
-        workOrchestrationStore,
-        expertDispatchService,
-        expertStore,
-        expertTaskStore,
-        [],
-        createWorkDagOrganizationPolicyProviderFromEnv(process.env),
-      ),
+      dagPlannerFactory,
+      dagPlannerFactory.timeoutMs,
+      dagPolicyContextResolver,
     ),
     dagScheduler,
   );

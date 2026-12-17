@@ -1,22 +1,14 @@
 import type { ExpertModelConfig } from "./expert-store.js";
 import { createHash } from "node:crypto";
 import { WorkDagJsonPlanner, type WorkDagPlannerModel } from "./work-dag-planners.js";
+import type { WorkDagPlannerFactory } from "./work-dag-engine.js";
+import { parseExpertModelCredentialEnvNames, parseExpertModelEnvNames, resolveExpertModelCredentialEnvName } from "./model-credential-resolver.js";
 
 const FORBIDDEN_ENV = /^(PATH|HOME|CODEX_HOME|LD_PRELOAD|LD_LIBRARY_PATH|NODE_OPTIONS|BASH_ENV|ENV|IFS|SHELLOPTS)$/;
-const PROXY_ENV = new Set([
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "ALL_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "all_proxy",
-  "no_proxy",
-]);
-
 export interface WorkDagPlannerModelClientOptions {
   config: ExpertModelConfig;
   credentialEnvNames?: Readonly<Record<string, string>>;
+  allowedEnvNames?: readonly string[];
   env?: Readonly<Record<string, string | undefined>>;
   fetchImpl?: typeof fetch;
   maxResponseBytes?: number;
@@ -69,22 +61,6 @@ function validModelConfig(value: unknown): value is ExpertModelConfig {
     return false;
   }
   return true;
-}
-
-function validCredentialMap(value: unknown, allowedEnvNames: readonly string[]): value is Record<string, string> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const entries = Object.entries(value as Record<string, unknown>);
-  if (entries.length > 100) return false;
-  const allowed = new Set(allowedEnvNames);
-  return entries.every(
-    ([ref, envName]) =>
-      /^[A-Za-z0-9._:-]{1,100}$/.test(ref) &&
-      typeof envName === "string" &&
-      /^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(envName) &&
-      allowed.has(envName) &&
-      !FORBIDDEN_ENV.test(envName) &&
-      !envName.startsWith("DOCKER_"),
-  );
 }
 
 function endpoint(baseUrl: string, suffix: "responses" | "messages"): string {
@@ -144,12 +120,6 @@ export class HttpWorkDagPlannerModel implements WorkDagPlannerModel {
 
   constructor(private readonly options: WorkDagPlannerModelClientOptions) {
     if (!validModelConfig(options.config)) throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
-    if (
-      options.credentialEnvNames !== undefined &&
-      !validCredentialMap(options.credentialEnvNames, options.config.allowedEnvNames)
-    ) {
-      throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
-    }
     this.env = options.env ?? process.env;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.maxResponseBytes = options.maxResponseBytes ?? 1024 * 1024;
@@ -163,19 +133,15 @@ export class HttpWorkDagPlannerModel implements WorkDagPlannerModel {
   }
 
   private credential(): { envName: string; value: string } {
-    const config = this.options.config;
-    let envName: string | undefined;
-    if (config.credentialRef) {
-      envName = this.options.credentialEnvNames?.[config.credentialRef];
-      if (!envName || !config.allowedEnvNames.includes(envName)) {
-        throw new Error("PLANNER_CREDENTIAL_NOT_CONFIGURED");
-      }
-    } else {
-      envName = config.allowedEnvNames.find((name) => !PROXY_ENV.has(name) && Boolean(this.env[name]?.trim()));
-    }
-    if (!envName || PROXY_ENV.has(envName)) throw new Error("PLANNER_CREDENTIAL_NOT_CONFIGURED");
+    const envName = resolveExpertModelCredentialEnvName(this.options.config, {
+      allowedEnvNames: this.options.allowedEnvNames ?? this.options.config.allowedEnvNames,
+      credentialEnvNames: this.options.credentialEnvNames,
+      environment: this.env as NodeJS.ProcessEnv,
+      requireValue: true,
+    });
+    if (!envName) throw new Error("EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED");
     const value = this.env[envName]?.trim();
-    if (!value) throw new Error("PLANNER_CREDENTIAL_NOT_CONFIGURED");
+    if (!value) throw new Error("EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED");
     return { envName, value };
   }
 
@@ -251,74 +217,65 @@ export class HttpWorkDagPlannerModel implements WorkDagPlannerModel {
   }
 }
 
-export function createConfiguredWorkDagPlanner(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-  fetchImpl: typeof fetch = fetch,
-): { planner: WorkDagJsonPlanner; timeoutMs: number } | null {
-  const loaded = loadWorkDagPlannerConfig(env);
-  if (!loaded) return null;
-  const version = createHash("sha256")
-    .update(
-      JSON.stringify({
-        providerId: loaded.config.providerId,
-        model: loaded.config.model,
-        baseUrl: loaded.config.baseUrl,
-        wireApi: loaded.config.wireApi,
-        credentialRef: loaded.config.credentialRef ?? null,
-        allowedEnvNames: loaded.config.allowedEnvNames,
-      }),
-    )
-    .digest("hex")
-    .slice(0, 16);
-  return {
-    planner: new WorkDagJsonPlanner(
-      new HttpWorkDagPlannerModel({
-        config: loaded.config,
-        credentialEnvNames: loaded.credentialEnvNames,
-        env,
-        fetchImpl,
-      }),
-      "llm:" + loaded.config.providerId + ":" + loaded.config.model,
-      version,
-    ),
-    timeoutMs: loaded.timeoutMs,
-  };
+export interface WorkDagPlannerModelSelection {
+  modelConfig: ExpertModelConfig;
+  deploymentId: string;
+  deploymentConfigVersion: number;
 }
 
-export function loadWorkDagPlannerConfig(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): LoadedWorkDagPlannerConfig | null {
-  const rawConfig = env.EXPERT_WORK_DAG_PLANNER_MODEL_CONFIG_JSON?.trim();
-  if (!rawConfig) return null;
-  let config: unknown;
-  try {
-    config = JSON.parse(rawConfig);
-  } catch {
-    throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
-  }
-  if (!validModelConfig(config)) throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
-
-  let credentialEnvNames: unknown = {};
-  const rawCredentials = env.EXPERT_WORK_DAG_PLANNER_CREDENTIAL_REFS_JSON?.trim();
-  if (rawCredentials) {
-    try {
-      credentialEnvNames = JSON.parse(rawCredentials);
-    } catch {
-      throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
-    }
-  }
-  if (!validCredentialMap(credentialEnvNames, config.allowedEnvNames)) {
-    throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
-  }
-
+export function createWorkDagPlannerFactory(
+  env: Readonly<Record<string, string | undefined>>,
+  resolveModelConfig: (input: Parameters<WorkDagPlannerFactory["create"]>[0]) => WorkDagPlannerModelSelection,
+  fetchImpl: typeof fetch = fetch,
+): WorkDagPlannerFactory & { timeoutMs: number } {
+  const allowedEnvNames = parseExpertModelEnvNames(env.EXPERT_MODEL_ENV_NAMES);
+  const credentialEnvNames = parseExpertModelCredentialEnvNames(
+    env.EXPERT_MODEL_CREDENTIAL_REFS_JSON,
+    allowedEnvNames,
+  );
   const rawTimeout = env.EXPERT_WORK_DAG_PLANNER_TIMEOUT_MS?.trim();
   const timeoutMs = rawTimeout ? Number(rawTimeout) : 30_000;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 10 * 60_000) {
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 10 * 60_000) {
     throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
   }
   return {
-    config: structuredClone(config),
-    credentialEnvNames: { ...(credentialEnvNames as Record<string, string>) },
     timeoutMs,
+    create(input) {
+      const selected = resolveModelConfig(input);
+      if (
+        !selected.deploymentId ||
+        !Number.isSafeInteger(selected.deploymentConfigVersion) ||
+        selected.deploymentConfigVersion < 1 ||
+        !validModelConfig(selected.modelConfig)
+      ) {
+        throw new Error("PLANNER_MODEL_CONFIG_MISSING");
+      }
+      const fingerprint = createHash("sha256")
+        .update(
+          JSON.stringify({
+            deploymentId: selected.deploymentId,
+            deploymentConfigVersion: selected.deploymentConfigVersion,
+            providerId: selected.modelConfig.providerId,
+            model: selected.modelConfig.model,
+            baseUrl: selected.modelConfig.baseUrl,
+            wireApi: selected.modelConfig.wireApi,
+            credentialRef: selected.modelConfig.credentialRef ?? null,
+            allowedEnvNames: selected.modelConfig.allowedEnvNames,
+          }),
+        )
+        .digest("hex")
+        .slice(0, 16);
+      return new WorkDagJsonPlanner(
+        new HttpWorkDagPlannerModel({
+          config: selected.modelConfig,
+          credentialEnvNames,
+          allowedEnvNames,
+          env,
+          fetchImpl,
+        }),
+        "llm:" + selected.modelConfig.providerId + ":" + selected.modelConfig.model,
+        selected.deploymentId + "@" + selected.deploymentConfigVersion + ":" + fingerprint,
+      );
+    },
   };
 }

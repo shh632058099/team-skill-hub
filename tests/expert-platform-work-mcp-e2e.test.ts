@@ -22,6 +22,7 @@ import { SearchRoutingStrategy, SqliteFtsSearchBackend } from "../src/search.js"
 import { ApiKeyAuthenticationProvider, StaticRolePermissionProvider } from "../src/security.js";
 import type { AppConfig } from "../src/types.js";
 import type { startServer as StartServer } from "../src/server.js";
+import { WorkDagSeedPlanner } from "../src/expert-platform/work-dag-planners.js";
 
 interface McpResponse {
   result?: {
@@ -862,7 +863,7 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       new LoggingEventSink(),
     );
     await service.initialize();
-    app = await startServer(config, service);
+    app = await startServer(config, service, undefined, undefined, undefined, undefined, { workDagPlanner: new WorkDagSeedPlanner() });
     const address = app.server.address();
     assert.ok(address && typeof address !== "string");
     const mcpUrl = `http://127.0.0.1:${address.port}/mcp`;

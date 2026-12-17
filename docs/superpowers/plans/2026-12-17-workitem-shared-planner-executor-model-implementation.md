@@ -148,24 +148,24 @@
 - Produces: one shared `createWorkDagPlannerFactory(env, fetchImpl?)` used by both Server and MCP.
 - Consumes: Task 1 shared credential resolver and Task 2 context-aware Planner factory interface.
 
-- [ ] **Step 1: Add failing factory tests**
+- [x] **Step 1: Add failing factory tests**
   - Assert Planner uses `EXPERT_MODEL_CREDENTIAL_REFS_JSON` and `EXPERT_MODEL_ENV_NAMES`, not Planner-specific model/credential JSON variables.
   - Assert Planner endpoint/model/wire API and auth header come from the WorkItem's `ExpertModelConfig`.
   - Assert invalid or missing credential fails closed.
-- [ ] **Step 2: Run focused test and verify expected RED**
+- [x] **Step 2: Run focused test and verify expected RED**
   - Run: `node --import tsx --test tests/work-dag-model-client.test.ts`
   - Expected: FAIL because the per-WorkItem factory and common env contract do not exist.
-- [ ] **Step 3: Implement common Planner factory**
+- [x] **Step 3: Implement common Planner factory**
   - Construct `HttpWorkDagPlannerModel` from the per-WorkItem model config and shared credential resolver. Keep existing endpoint construction, response extraction, size limits, and HTTP error behavior.
   - Include a stable non-secret config fingerprint in Planner identity/version.
-- [ ] **Step 4: Wire identical factory in Server and MCP**
+- [x] **Step 4: Wire identical factory in Server and MCP**
   - Remove imports and implicit construction of `WorkDagSeedPlanner` from production runtime paths.
   - Both entrypoints must pass the same shared factory and common credential configuration to `WorkDagPlannerCoordinator`.
   - Preserve explicit Seed Planner use in tests only.
-- [ ] **Step 5: Run focused runtime and model-client tests**
+- [x] **Step 5: Run focused runtime and model-client tests**
   - Run: `node --import tsx --test tests/work-dag-model-client.test.ts tests/expert-platform-work-mcp-e2e.test.ts tests/expert-platform-mcp-e2e.test.ts`
   - Expected: PASS; both entrypoints use the same factory and no implicit Seed fallback remains.
-- [ ] **Step 6: Commit Task 3 changes only**
+- [x] **Step 6: Commit Task 3 changes only**
 
 ### Task 5: Unify Deployment Environment Wiring and Remove Planner-Only Settings
 

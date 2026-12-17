@@ -50,8 +50,8 @@ import {
   WorkDagPolicyContextResolver,
   createWorkDagOrganizationPolicyProviderFromEnv,
 } from "./expert-platform/work-dag-policy-context.js";
-import { WorkDagSeedPlanner } from "./expert-platform/work-dag-planners.js";
-import { createConfiguredWorkDagPlanner } from "./expert-platform/work-dag-model-client.js";
+import { createWorkDagPlannerFactory } from "./expert-platform/work-dag-model-client.js";
+import type { WorkDagPlanner } from "./expert-platform/work-dag-engine.js";
 import { WorkDagRuntime } from "./expert-platform/work-dag-runtime-service.js";
 import { createExpertTaskDagAdapters } from "./expert-platform/work-dag-expert-adapters.js";
 import { createControlDagAdapters } from "./expert-platform/work-dag-control-adapters.js";
@@ -169,6 +169,7 @@ export async function startServer(
   apiKeyStore?: ManagedApiKeyStore,
   apiKeyAuth?: ApiKeyAuthenticationProvider,
   externalActions: ExternalActionRegistry = new ExternalActionRegistry(),
+  runtimeOverrides: { workDagPlanner?: WorkDagPlanner } = {},
 ) {
   const restApiVersion = "1";
   const adminPrincipal = {
@@ -307,23 +308,26 @@ export async function startServer(
       ...createDeliveryDagAdapters(work, publications, changeRequests, orchestrator),
       ...createExternalActionDagAdapters(externalActions),
     ]);
-    const configuredDagPlanner = createConfiguredWorkDagPlanner(process.env);
-    const dagPlanner = configuredDagPlanner?.planner ?? new WorkDagSeedPlanner();
-    const dagPlannerTimeoutMs = configuredDagPlanner?.timeoutMs ?? 30_000;
+    const dagPolicyContextResolver = new WorkDagPolicyContextResolver(
+      work,
+      dispatch,
+      experts,
+      tasks,
+      externalActions.listPolicies(),
+      createWorkDagOrganizationPolicyProviderFromEnv(process.env),
+    );
+    const dagPlannerFactory = runtimeOverrides.workDagPlanner
+      ? null
+      : createWorkDagPlannerFactory(process.env, ({ work: plannerWork, policyContext }) =>
+          dagPolicyContextResolver.resolvePlannerModelConfig(plannerWork, policyContext),
+        );
     const dagRuntime = new WorkDagRuntime(
       work,
       new WorkDagPlannerCoordinator(
         work,
-        dagPlanner,
-        dagPlannerTimeoutMs,
-        new WorkDagPolicyContextResolver(
-          work,
-          dispatch,
-          experts,
-          tasks,
-          externalActions.listPolicies(),
-          createWorkDagOrganizationPolicyProviderFromEnv(process.env),
-        ),
+        runtimeOverrides.workDagPlanner ?? dagPlannerFactory!,
+        dagPlannerFactory?.timeoutMs ?? 30_000,
+        dagPolicyContextResolver,
       ),
       dagScheduler,
     );
