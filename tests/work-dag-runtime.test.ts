@@ -10,7 +10,7 @@ import {
   WorkDagScheduler,
   type WorkDagExecutorAdapter,
 } from "../src/expert-platform/work-dag-engine.js";
-import { WorkDagSeedPlanner } from "../src/expert-platform/work-dag-planners.js";
+import { WorkDagPlannerOutputError, WorkDagSeedPlanner } from "../src/expert-platform/work-dag-planners.js";
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 import { WorkDagRuntime } from "../src/expert-platform/work-dag-runtime-service.js";
 import {
@@ -1976,6 +1976,10 @@ test("external outcome unknown blocks instead of replaying or completing", async
     assert.equal(work.status, "blocked");
     assert.equal(work.blockedReason, "DAG_EXTERNAL_OUTCOME_UNKNOWN");
     assert.equal(f.store.listDagExecutions(f.workId).length, 1);
+    assert.throws(
+      () => runtime.requestRerun(f.workId, "a", "s", work.stateRevision, "retry", 199),
+      /WORK_RERUN_UNSAFE_EXECUTION/,
+    );
     const request = f.store.requestDagReplan(
       f.workId,
       "a",
@@ -2362,6 +2366,186 @@ test("validator rejection or exhausted replan budget becomes diagnosable blocked
     assert.equal(work.status, "blocked");
     assert.equal(work.blockedReason, "DAG_PLAN_REJECTED");
     assert.match(work.blockedContext ?? "", /PLAN_WORKSPACE_WRITE_NOT_ALLOWED/);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit rerun reuses the same WorkItem and starts a fresh Planner retry budget without deleting history", async () => {
+  const f = fixture(["expert_result"], 2);
+  try {
+    let plannerCalls = 0;
+    const planner = {
+      identity: "test-planner",
+      version: "1",
+      async propose() {
+        plannerCalls += 1;
+        throw new Error("PLANNER_OUTPUT_INVALID");
+      },
+    };
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, planner),
+      new WorkDagScheduler(f.store, []),
+    );
+
+    await runtime.reconcileWork(f.workId, "a", "s", 100);
+    await runtime.reconcileWork(f.workId, "a", "s", 101);
+    assert.equal(plannerCalls, 2);
+    assert.equal(f.store.getWorkInternal(f.workId).status, "blocked");
+    const before = f.store.listDagDecisions(f.workId).filter((decision) => decision.action === "planner.failed");
+    assert.equal(before.length, 2);
+
+    const workBeforeRerun = f.store.getWorkInternal(f.workId);
+    const request = runtime.requestRerun(
+      f.workId,
+      "a",
+      "s",
+      workBeforeRerun.stateRevision,
+      "BST Router network recovered",
+      102,
+    );
+    assert.match(request.reason, /^rerun@\d+: BST Router network recovered$/);
+    assert.equal(f.store.getWorkInternal(f.workId).workItemId, f.workId);
+    assert.equal(
+      f.store.listDagDecisions(f.workId).filter((decision) => decision.action === "planner.failed").length,
+      2,
+    );
+    assert.ok(f.store.listEvents(f.workId, 0, 100).events.some((event) => event.eventType === "work.rerun_requested"));
+
+    await runtime.reconcileWork(f.workId, "a", "s", 103);
+    assert.equal(plannerCalls, 3);
+    assert.equal(
+      f.store.listDagDecisions(f.workId).filter((decision) => decision.action === "planner.failed").length,
+      3,
+    );
+    assert.equal(
+      f.store.listDagReplanRequests(f.workId).find((item) => item.requestId === request.requestId)?.state,
+      "pending",
+    );
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit rerun rejects an active orchestration lease and a pending replan request", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, new WorkDagSeedPlanner()),
+      new WorkDagScheduler(f.store, []),
+    );
+    const current = f.store.getWorkInternal(f.workId);
+    f.store.claimWorkForOrchestration(f.workId, "active-owner", 100, 10_000);
+    assert.throws(
+      () => runtime.requestRerun(f.workId, "a", "s", current.stateRevision, "try again", 101),
+      /WORK_ORCHESTRATION_BUSY/,
+    );
+    assert.throws(
+      () =>
+        f.store.requestDagReplan(
+          f.workId,
+          "a",
+          "s",
+          current.stateRevision,
+          `rerun@${current.stateRevision + 1}: race retry`,
+          101,
+        ),
+      /WORK_ORCHESTRATION_BUSY/,
+    );
+    f.store.releaseWorkOrchestrationClaim(
+      f.workId,
+      "active-owner",
+      f.store.getWorkInternal(f.workId).orchestrationEpoch,
+      102,
+    );
+
+    const afterLease = f.store.getWorkInternal(f.workId);
+    f.store.requestDagReplan(f.workId, "a", "s", afterLease.stateRevision, "existing manual replan", 103);
+    assert.throws(
+      () => runtime.requestRerun(f.workId, "a", "s", afterLease.stateRevision, "try again", 104),
+      /WORK_RERUN_ALREADY_PENDING/,
+    );
+    assert.throws(
+      () =>
+        f.store.requestDagReplan(
+          f.workId,
+          "a",
+          "s",
+          afterLease.stateRevision,
+          `rerun@${afterLease.stateRevision + 1}: race retry`,
+          104,
+        ),
+      /WORK_RERUN_ALREADY_PENDING/,
+    );
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("Planner output failure diagnostics survive coordinator persistence without storing the full response", async () => {
+  const f = fixture(["expert_result"], 2);
+  try {
+    const output = '{"nodes":[],"edges":[],"token":"sensitive-token-value"}';
+    const planner = {
+      identity: "diagnostic-planner",
+      version: "1",
+      async propose() {
+        throw new WorkDagPlannerOutputError("graph_shape", output);
+      },
+    };
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, planner),
+      new WorkDagScheduler(f.store, []),
+    );
+    await runtime.reconcileWork(f.workId, "a", "s", 100);
+    const detail = f.store.listDagFacts(f.workId).find((fact) => fact.key === "planner.failure_detail");
+    assert.equal((detail?.value as any)?.stage, "graph_shape");
+    assert.match((detail?.value as any)?.outputDigest, /^[a-f0-9]{64}$/);
+    assert.doesNotMatch((detail?.value as any)?.outputPreview, /sensitive-token-value/);
+    assert.equal(Buffer.byteLength((detail?.value as any)?.outputPreview ?? "", "utf8") <= 500, true);
+    assert.equal(
+      f.store.listDagFacts(f.workId).some((fact) => fact.key === "planner.failure"),
+      true,
+    );
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit rerun rejects a WorkItem with an active WorkAttempt", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    const work = f.store.getWorkInternal(f.workId);
+    f.store.createWorkAttempt(
+      f.workId,
+      "a",
+      "s",
+      work.stateRevision,
+      {
+        reason: "initial",
+        expertId: "test-expert",
+        deploymentId: "test-deployment",
+        deploymentConfigVersion: 1,
+      },
+      100,
+    );
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, new WorkDagSeedPlanner()),
+      new WorkDagScheduler(f.store, []),
+    );
+    const current = f.store.getWorkInternal(f.workId);
+    assert.throws(
+      () => runtime.requestRerun(f.workId, "a", "s", current.stateRevision, "try again", 101),
+      /WORK_RERUN_ACTIVE_ATTEMPT/,
+    );
   } finally {
     f.store.close();
     rmSync(f.dir, { recursive: true, force: true });

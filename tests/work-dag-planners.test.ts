@@ -1022,3 +1022,59 @@ test("json planner parses strict graph output and rejects non-graph model output
   );
   await assert.rejects(() => bad.propose(context(), "manual"), /PLANNER_OUTPUT_INVALID/);
 });
+
+test("json planner reports JSON parse failure stage with bounded sanitized output diagnostics", async () => {
+  const planner = new WorkDagJsonPlanner(
+    {
+      complete: async () => "not-json token=super-secret-value Authorization: Bearer bearer-secret " + "x".repeat(900),
+    },
+    "model",
+    "1",
+  );
+  await assert.rejects(
+    () => planner.propose(context(), "manual"),
+    (error: any) => {
+      assert.equal(error.message, "PLANNER_OUTPUT_INVALID");
+      assert.equal(error.stage, "json_parse");
+      assert.match(error.outputDigest, /^[a-f0-9]{64}$/);
+      assert.ok(Buffer.byteLength(error.outputPreview, "utf8") <= 500);
+      assert.match(error.outputPreview, /token=\[REDACTED\]/);
+      assert.doesNotMatch(error.outputPreview, /super-secret-value/);
+      assert.doesNotMatch(error.outputPreview, /bearer-secret/);
+      return true;
+    },
+  );
+});
+
+test("json planner distinguishes strict graph shape failures from JSON parse failures", async () => {
+  const planner = new WorkDagJsonPlanner(
+    { complete: async () => JSON.stringify({ nodes: [], edges: [], unexpected: true }) },
+    "model",
+    "1",
+  );
+  await assert.rejects(
+    () => planner.propose(context(), "manual"),
+    (error: any) => {
+      assert.equal(error.message, "PLANNER_OUTPUT_INVALID");
+      assert.equal(error.stage, "graph_shape");
+      assert.match(error.outputDigest, /^[a-f0-9]{64}$/);
+      return true;
+    },
+  );
+});
+
+test("json planner distinguishes graph validation failures from graph shape failures", async () => {
+  const planner = new WorkDagJsonPlanner(
+    { complete: async () => JSON.stringify({ nodes: [], edges: [{ from: "missing", to: "also-missing" }] }) },
+    "model",
+    "1",
+  );
+  await assert.rejects(
+    () => planner.propose(context(), "manual"),
+    (error: any) => {
+      assert.equal(error.message, "PLANNER_OUTPUT_INVALID");
+      assert.equal(error.stage, "graph_validation");
+      return true;
+    },
+  );
+});

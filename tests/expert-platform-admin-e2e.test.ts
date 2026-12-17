@@ -93,6 +93,7 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.equal(workflowDetailBody.workflow.workflowId, "code-fix-default");
     assert.equal(workflowDetailBody.workflow.version, 1);
     assert.match(html, /id="workPage"/);
+    assert.match(html, /id="workRerun"/);
     assert.match(html, /id="workPrimarySummary"/);
     assert.match(html, /id="workResultSummary"/);
     assert.match(html, /id="workFlowSummary"/);
@@ -822,6 +823,17 @@ test("Admin expert configuration UI manages definitions and execution configurat
       deploymentId: "ota-from-url",
       repositoryId: urlDeploymentBody.deployment.repositoryIds[0],
     });
+    const rerunWork = workStore.createOrReuseWork({
+      principalId: "team-a",
+      scope: "org",
+      idempotencyKey: "admin-work-rerun",
+      sourceType: "admin-test",
+      title: "Admin WorkItem rerun",
+      description: "rerun planner on the same work item",
+      expertId: "ota",
+      deploymentId: "ota-from-url",
+      repositoryId: urlDeploymentBody.deployment.repositoryIds[0],
+    });
     workStore.close();
 
     const workListResponse = await fetch(base + "/admin/api/work-items?q=" + encodeURIComponent(adminWork.workItemId));
@@ -836,6 +848,27 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.ok(["queued", "running"].includes(workDetailBeforeBody.work.status));
     assert.equal(workDetailBeforeBody.work.orchestrationEngine, "dynamic-dag");
     assert.ok(workDetailBeforeBody.attempts.length <= 1);
+    const rerunDetail = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId);
+    assert.equal(rerunDetail.status, 200);
+    const rerunDetailBody = await rerunDetail.json();
+    const rerunResponse = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId + "/rerun", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expectedRevision: rerunDetailBody.work.stateRevision, reason: "test rerun" }),
+    });
+    assert.equal(rerunResponse.status, 200);
+    const rerunResponseBody = await rerunResponse.json();
+    assert.equal(rerunResponseBody.work.workItemId, rerunWork.workItemId);
+    assert.ok(
+      rerunResponseBody.events.some((event: { eventType: string }) => event.eventType === "work.rerun_requested"),
+    );
+    const staleRerun = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId + "/rerun", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expectedRevision: rerunDetailBody.work.stateRevision, reason: "stale retry" }),
+    });
+    assert.equal(staleRerun.status, 409);
+
     const workReconcile = await fetch(base + "/admin/api/work-items/" + adminWork.workItemId + "/reconcile", {
       method: "POST",
     });

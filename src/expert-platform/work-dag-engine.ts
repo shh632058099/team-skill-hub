@@ -2,6 +2,7 @@ import type { WorkItemRecord, WorkOrchestrationStore } from "./work-orchestratio
 import { sourceEventResourceIdentity, type DagGraph, type DagKind, type DagNode } from "./work-dag.js";
 import { workflowOnlyDagPolicyContext, type WorkDagPolicyContext } from "./work-dag-policy-context.js";
 import type { DagNodeResult, WorkDagNodeExecutionRecord, WorkDagProposalRecord } from "./work-dag-runtime.js";
+import { WorkDagPlannerOutputError } from "./work-dag-planners.js";
 
 export interface WorkDagPlannerContext {
   work: Pick<
@@ -146,6 +147,9 @@ export class WorkDagPlannerCoordinator {
         input.digest,
         boundedErrorCode(error),
         now,
+        error instanceof WorkDagPlannerOutputError
+          ? { stage: error.stage, outputDigest: error.outputDigest, outputPreview: error.outputPreview }
+          : undefined,
       );
       return null;
     }

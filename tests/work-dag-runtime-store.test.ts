@@ -719,7 +719,21 @@ test("subject-bound DAG facts become stale after subject changes while control f
     assert.equal(evaluatePredicate({ kind: "fact", key: "verification.stale", equals: true }, context), "unknown");
     assert.equal(Object.hasOwn(context.facts, "verification.stale"), false);
 
-    store.recordDagPlannerFailure(workId, "planner", "1", "manual", "digest", "PLANNER_FAILED", 121);
+    store.recordDagPlannerFailure(workId, "planner", "1", "manual", "digest", "PLANNER_OUTPUT_INVALID", 121, {
+      stage: "graph_shape",
+      outputDigest: "a".repeat(64),
+      outputPreview: '{"nodes":[],"edges":[],"token":"[REDACTED]"}',
+    });
+    const failureDetail = store.listDagFacts(workId).find((fact) => fact.key === "planner.failure_detail");
+    assert.deepEqual(failureDetail?.value, {
+      stage: "graph_shape",
+      outputDigest: "a".repeat(64),
+      outputPreview: '{"nodes":[],"edges":[],"token":"[REDACTED]"}',
+    });
+    const failureEvent = store
+      .listEvents(workId, 0, 100)
+      .events.find((event) => event.eventType === "dag.planner_failed");
+    assert.equal((failureEvent?.details as any)?.diagnostics?.stage, "graph_shape");
     work = store.getWorkInternal(workId);
     store.setCurrentSubjectRevision(workId, "a", "s", work.stateRevision, "subject-v3", 122);
     context = store.getDagContext(workId);

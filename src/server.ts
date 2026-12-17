@@ -1021,7 +1021,17 @@ export async function startServer(
         ? 503
         : message === "WORK_NOT_FOUND"
           ? 404
-          : ["WORK_ALREADY_TERMINAL", "STALE_WORK_REVISION", "STALE_WORK_ATTEMPT"].includes(message)
+          : [
+                "WORK_ALREADY_TERMINAL",
+                "STALE_WORK_REVISION",
+                "STALE_WORK_ATTEMPT",
+                "WORK_RERUN_REQUIRES_DYNAMIC_DAG",
+                "WORK_RERUN_UNSUPPORTED_STATUS",
+                "WORK_RERUN_ACTIVE_ATTEMPT",
+                "WORK_ORCHESTRATION_BUSY",
+                "WORK_RERUN_ALREADY_PENDING",
+                "WORK_RERUN_UNSAFE_EXECUTION",
+              ].includes(message)
             ? 409
             : 400;
     return reply.code(status).send({ error: message });
@@ -1223,6 +1233,38 @@ export async function startServer(
       } else {
         runtime.orchestrator.reconcileWork(request.params.id, owner.principalId, owner.scope);
       }
+      return adminWorkDetail(request.params.id);
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { expectedRevision: number; reason?: string };
+  }>("/admin/api/work-items/:id/rerun", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    if (!/^[a-f0-9-]{36}$/i.test(request.params.id)) return reply.code(400).send({ error: "invalid WorkItem ID" });
+    const body = request.body;
+    if (
+      !body ||
+      !Number.isSafeInteger(body.expectedRevision) ||
+      body.expectedRevision < 0 ||
+      (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 1_000))
+    ) {
+      return reply.code(400).send({ error: "INVALID_WORK_RERUN_REQUEST" });
+    }
+    try {
+      const runtime = requireWorkRuntime();
+      const owner = runtime.work.getWorkInternal(request.params.id);
+      runtime.dagRuntime.requestRerun(
+        request.params.id,
+        owner.principalId,
+        owner.scope,
+        body.expectedRevision,
+        body.reason,
+      );
+      await runtime.dagRuntime.reconcileUntilBoundary(request.params.id, owner.principalId, owner.scope);
       return adminWorkDetail(request.params.id);
     } catch (error) {
       return adminWorkError(error, reply);

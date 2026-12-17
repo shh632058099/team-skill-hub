@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { obligationState, validateGraph, type DagExecution, type DagGraph, type DagNode } from "./work-dag.js";
 import type { WorkDagPlanner, WorkDagPlannerContext } from "./work-dag-engine.js";
 import { parseApprovalRequirementFactKey } from "./work-dag-requirements.js";
@@ -270,17 +271,58 @@ export interface WorkDagPlannerModel {
   ): Promise<string | unknown>;
 }
 
-function assertStrictGraphShape(value: unknown): asserts value is DagGraph {
+export type WorkDagPlannerOutputFailureStage = "json_parse" | "graph_shape" | "graph_validation";
+
+function safePlannerOutputPreview(output: string): string {
+  let preview = "";
+  for (const character of output) {
+    if (Buffer.byteLength(preview + character, "utf8") > 500) break;
+    preview += character;
+  }
+  const redacted = preview
+    .replace(/(["']?authorization["']?\s*[=:]\s*["']?(?:Bearer|Basic)\s+)[^,\s"'}`]+/gi, "$1[REDACTED]")
+    .replace(
+      /(["']?(?:x-api-key|api[_-]?key|authorization|access[_-]?token|token|secret|password)["']?\s*[=:]\s*["']?)[^,\s;"'}`]+/gi,
+      "$1[REDACTED]",
+    );
+  return Array.from(redacted, (character) => {
+    const codePoint = character.codePointAt(0) ?? 0;
+    return codePoint <= 8 ||
+      codePoint === 11 ||
+      codePoint === 12 ||
+      (codePoint >= 14 && codePoint <= 31) ||
+      codePoint === 127
+      ? " "
+      : character;
+  }).join("");
+}
+
+export class WorkDagPlannerOutputError extends Error {
+  readonly outputDigest: string;
+  readonly outputPreview: string;
+
+  constructor(
+    readonly stage: WorkDagPlannerOutputFailureStage,
+    output: string,
+  ) {
+    super("PLANNER_OUTPUT_INVALID");
+    this.name = "WorkDagPlannerOutputError";
+    this.outputDigest = createHash("sha256").update(output, "utf8").digest("hex");
+    this.outputPreview = safePlannerOutputPreview(output);
+  }
+}
+
+function assertStrictGraphShape(value: unknown, output: string): asserts value is DagGraph {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("PLANNER_OUTPUT_INVALID");
+    throw new WorkDagPlannerOutputError("graph_shape", output);
   }
   const keys = Object.keys(value as Record<string, unknown>).sort();
   if (keys.length !== 2 || keys[0] !== "edges" || keys[1] !== "nodes") {
-    throw new Error("PLANNER_OUTPUT_INVALID");
+    throw new WorkDagPlannerOutputError("graph_shape", output);
   }
   const graph = value as { nodes?: unknown; edges?: unknown };
   if (!Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
-    throw new Error("PLANNER_OUTPUT_INVALID");
+    throw new WorkDagPlannerOutputError("graph_shape", output);
   }
   const allowedNodeKeys = new Set([
     "id",
@@ -293,18 +335,26 @@ function assertStrictGraphShape(value: unknown): asserts value is DagGraph {
     "timeoutMs",
   ]);
   for (const node of graph.nodes) {
-    if (!node || typeof node !== "object" || Array.isArray(node)) throw new Error("PLANNER_OUTPUT_INVALID");
-    if (Object.keys(node).some((key) => !allowedNodeKeys.has(key))) throw new Error("PLANNER_OUTPUT_INVALID");
+    if (!node || typeof node !== "object" || Array.isArray(node)) {
+      throw new WorkDagPlannerOutputError("graph_shape", output);
+    }
+    if (Object.keys(node).some((key) => !allowedNodeKeys.has(key))) {
+      throw new WorkDagPlannerOutputError("graph_shape", output);
+    }
   }
   const allowedEdgeKeys = new Set(["from", "to", "predicate"]);
   for (const edge of graph.edges) {
-    if (!edge || typeof edge !== "object" || Array.isArray(edge)) throw new Error("PLANNER_OUTPUT_INVALID");
-    if (Object.keys(edge).some((key) => !allowedEdgeKeys.has(key))) throw new Error("PLANNER_OUTPUT_INVALID");
+    if (!edge || typeof edge !== "object" || Array.isArray(edge)) {
+      throw new WorkDagPlannerOutputError("graph_shape", output);
+    }
+    if (Object.keys(edge).some((key) => !allowedEdgeKeys.has(key))) {
+      throw new WorkDagPlannerOutputError("graph_shape", output);
+    }
   }
   try {
     validateGraph(value as DagGraph);
   } catch {
-    throw new Error("PLANNER_OUTPUT_INVALID");
+    throw new WorkDagPlannerOutputError("graph_validation", output);
   }
 }
 
@@ -363,15 +413,16 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
       },
       signal,
     );
+    const output = typeof response === "string" ? response : (JSON.stringify(response) ?? String(response));
     let parsed: unknown = response;
     if (typeof response === "string") {
       try {
         parsed = JSON.parse(response);
       } catch {
-        throw new Error("PLANNER_OUTPUT_INVALID");
+        throw new WorkDagPlannerOutputError("json_parse", output);
       }
     }
-    assertStrictGraphShape(parsed);
+    assertStrictGraphShape(parsed, output);
     return structuredClone(parsed);
   }
 }

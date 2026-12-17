@@ -5107,6 +5107,7 @@ export class WorkOrchestrationStore {
   ): WorkDagReplanRequestRecord {
     const normalizedReason = requiredText(reason, 2_000);
     if (!normalizedReason) throw new Error("INVALID_DAG_REPLAN_REQUEST");
+    const rerunRevision = /^rerun@(\d+):/.exec(normalizedReason);
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const work = this.getWork(workItemId, principalId, scope);
@@ -5115,12 +5116,32 @@ export class WorkOrchestrationStore {
       if (work.orchestrationEngine !== "dynamic-dag") {
         throw new Error("WORK_REPLAN_REQUIRES_DYNAMIC_DAG");
       }
+      if (rerunRevision) {
+        if (
+          (work.status !== "queued" && work.status !== "blocked") ||
+          (work.status === "queued" && work.currentDagRevision > 0)
+        ) {
+          throw new Error("WORK_RERUN_UNSUPPORTED_STATUS");
+        }
+        if (work.activeWorkAttemptId) throw new Error("WORK_RERUN_ACTIVE_ATTEMPT");
+        if (work.orchestrationLeaseUntil !== null && work.orchestrationLeaseUntil > now) {
+          throw new Error("WORK_ORCHESTRATION_BUSY");
+        }
+        const unsafeExecution = this.db
+          .prepare(
+            "SELECT node_execution_id FROM work_dag_executions WHERE work_item_id=? AND state IN ('claimed','running','external_outcome_unknown') LIMIT 1",
+          )
+          .get(workItemId) as Row | undefined;
+        if (unsafeExecution) throw new Error("WORK_RERUN_UNSAFE_EXECUTION");
+        if (Number(rerunRevision[1]) !== work.stateRevision + 1) throw new Error("INVALID_WORK_RERUN_REVISION");
+      }
       const existing = this.db
         .prepare(
           "SELECT * FROM work_dag_replan_requests WHERE work_item_id=? AND state='pending' ORDER BY created_at,request_id LIMIT 1",
         )
         .get(workItemId) as Row | undefined;
       if (existing) {
+        if (rerunRevision) throw new Error("WORK_RERUN_ALREADY_PENDING");
         this.db.exec("COMMIT");
         return this.fromDagReplanRequestRow(existing);
       }
@@ -5137,6 +5158,28 @@ export class WorkOrchestrationStore {
         JSON.stringify({ requestId, requestedBy: principalId, reason: normalizedReason }),
         now,
       );
+      if (rerunRevision) {
+        const startingStateRevision = Number(rerunRevision[1]);
+        if (startingStateRevision !== work.stateRevision + 1) throw new Error("INVALID_WORK_RERUN_REVISION");
+        const changed = this.db
+          .prepare(
+            "UPDATE work_items SET status='queued',blocked_reason=NULL,blocked_context=NULL,blocked_at=NULL,resume_condition=NULL,blocked_by_type=NULL,blocked_by_ref=NULL,state_revision=?,updated_at=? WHERE work_item_id=? AND state_revision=?",
+          )
+          .run(startingStateRevision, now, workItemId, work.stateRevision);
+        if (changed.changes !== 1) throw new Error("STALE_WORK_REVISION");
+        this.event(
+          workItemId,
+          null,
+          "work.rerun_requested",
+          JSON.stringify({
+            requestId,
+            requestedBy: principalId,
+            reason: normalizedReason.replace(/^rerun@\d+:\s*/, ""),
+            startingStateRevision,
+          }),
+          now,
+        );
+      }
       const row = this.db.prepare("SELECT * FROM work_dag_replan_requests WHERE request_id=?").get(requestId) as Row;
       this.db.exec("COMMIT");
       return this.fromDagReplanRequestRow(row);
@@ -7183,12 +7226,31 @@ export class WorkOrchestrationStore {
     inputDigest: string,
     errorCode: string,
     now = Date.now(),
+    diagnostics?: { stage: string; outputDigest: string; outputPreview: string },
   ): void {
     const identity = requiredText(plannerIdentity, 200);
     const version = requiredText(plannerVersion, 200);
     const reason = requiredText(reasonCode, 200);
     const error = requiredText(errorCode, 100);
     if (!identity || !version || !reason || !error) throw new Error("INVALID_PLANNER_FAILURE");
+    const diagnosticStage = diagnostics?.stage;
+    const normalizedDiagnostics = diagnostics
+      ? {
+          stage: diagnosticStage,
+          outputDigest: diagnostics.outputDigest,
+          outputPreview: diagnostics.outputPreview,
+        }
+      : undefined;
+    if (
+      normalizedDiagnostics &&
+      (!(["json_parse", "graph_shape", "graph_validation"] as const).includes(
+        normalizedDiagnostics.stage as "json_parse" | "graph_shape" | "graph_validation",
+      ) ||
+        !/^[a-f0-9]{64}$/.test(normalizedDiagnostics.outputDigest) ||
+        Buffer.byteLength(normalizedDiagnostics.outputPreview, "utf8") > 500)
+    ) {
+      throw new Error("INVALID_PLANNER_FAILURE_DIAGNOSTICS");
+    }
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const work = this.getWorkInternal(workItemId);
@@ -7217,6 +7279,26 @@ export class WorkOrchestrationStore {
           "",
           now,
         );
+      if (normalizedDiagnostics) {
+        this.db
+          .prepare(
+            "INSERT INTO work_dag_facts(fact_id,work_item_id,fact_key,value_json,subject_revision,resource_identity,source_execution_id,contract_version,contract_digest,requirement_semantics_digest,relevant_policy_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+          )
+          .run(
+            randomUUID(),
+            workItemId,
+            "planner.failure_detail",
+            JSON.stringify(normalizedDiagnostics),
+            null,
+            null,
+            "planner:" + factId,
+            "",
+            "",
+            "",
+            "",
+            now,
+          );
+      }
       const changed = this.db
         .prepare(
           "UPDATE work_items SET state_revision=state_revision+1,updated_at=? WHERE work_item_id=? AND state_revision=?",
@@ -7242,7 +7324,13 @@ export class WorkOrchestrationStore {
         workItemId,
         work.activeWorkAttemptId,
         "dag.planner_failed",
-        JSON.stringify({ plannerIdentity: identity, plannerVersion: version, reasonCode: reason, errorCode: error }),
+        JSON.stringify({
+          plannerIdentity: identity,
+          plannerVersion: version,
+          reasonCode: reason,
+          errorCode: error,
+          ...(normalizedDiagnostics ? { diagnostics: normalizedDiagnostics } : {}),
+        }),
         now,
       );
       this.db.exec("COMMIT");

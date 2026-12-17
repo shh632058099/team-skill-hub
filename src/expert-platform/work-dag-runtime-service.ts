@@ -127,11 +127,64 @@ export class WorkDagRuntime {
   }
 
   private planningAttempts(workItemId: string): number {
-    const proposals = this.store.listDagProposals(workItemId).length;
+    const runStartRevision = this.store.listDagReplanRequests(workItemId).reduce(
+      (latest, request) => {
+        const match = /^rerun@(\d+):/.exec(request.reason);
+        const revision = match ? Number(match[1]) : null;
+        return revision !== null && Number.isSafeInteger(revision) ? Math.max(latest ?? 0, revision) : latest;
+      },
+      null as number | null,
+    );
+    const proposals = this.store
+      .listDagProposals(workItemId)
+      .filter((proposal) => runStartRevision === null || proposal.expectedWorkRevision >= runStartRevision).length;
     const failures = this.store
       .listDagDecisions(workItemId)
-      .filter((decision) => decision.action === "planner.failed").length;
+      .filter(
+        (decision) =>
+          decision.action === "planner.failed" &&
+          (runStartRevision === null || decision.workStateRevision >= runStartRevision),
+      ).length;
     return proposals + failures;
+  }
+
+  requestRerun(
+    workItemId: string,
+    principalId: string,
+    scope: string,
+    expectedRevision: number,
+    reason = "Manual rerun",
+    now = Date.now(),
+  ) {
+    const work = this.store.getWork(workItemId, principalId, scope);
+    if (work.stateRevision !== expectedRevision) throw new Error("STALE_WORK_REVISION");
+    if (work.orchestrationEngine !== "dynamic-dag") throw new Error("WORK_RERUN_REQUIRES_DYNAMIC_DAG");
+    if (work.activeWorkAttemptId) throw new Error("WORK_RERUN_ACTIVE_ATTEMPT");
+    if (
+      (work.status !== "queued" && work.status !== "blocked") ||
+      (work.status === "queued" && work.currentDagRevision > 0)
+    ) {
+      throw new Error("WORK_RERUN_UNSUPPORTED_STATUS");
+    }
+    if (work.orchestrationLeaseUntil !== null && work.orchestrationLeaseUntil > now) {
+      throw new Error("WORK_ORCHESTRATION_BUSY");
+    }
+    if (this.store.listDagReplanRequests(workItemId).some((request) => request.state === "pending")) {
+      throw new Error("WORK_RERUN_ALREADY_PENDING");
+    }
+    const unsafeExecution = this.store
+      .listDagExecutions(workItemId)
+      .find((execution) => ["claimed", "running", "external_outcome_unknown"].includes(execution.state));
+    if (unsafeExecution) throw new Error("WORK_RERUN_UNSAFE_EXECUTION");
+    const normalizedReason = reason.trim().slice(0, 1_000) || "Manual rerun";
+    return this.store.requestDagReplan(
+      workItemId,
+      principalId,
+      scope,
+      expectedRevision,
+      `rerun@${work.stateRevision + 1}: ${normalizedReason}`,
+      now,
+    );
   }
 
   private block(
