@@ -39,6 +39,14 @@ export interface WorkDagPlanner {
   propose(input: WorkDagPlannerContext, reasonCode: string, signal?: AbortSignal): Promise<DagGraph>;
 }
 
+export interface WorkDagPlannerFactory {
+  create(input: {
+    work: WorkItemRecord;
+    workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>;
+    policyContext: WorkDagPolicyContext;
+  }): WorkDagPlanner;
+}
+
 function boundedErrorCode(error: unknown): string {
   if (!(error instanceof Error)) return "PLANNER_FAILED";
   const code = error.message.trim().split(/[:\s]/, 1)[0] ?? "";
@@ -52,7 +60,7 @@ export interface WorkDagPolicyContextProvider {
 export class WorkDagPlannerCoordinator {
   constructor(
     private readonly store: WorkOrchestrationStore,
-    private readonly planner: WorkDagPlanner,
+    private readonly planner: WorkDagPlanner | WorkDagPlannerFactory,
     private readonly plannerTimeoutMs = 30_000,
     private readonly policyContextProvider?: WorkDagPolicyContextProvider,
   ) {
@@ -127,22 +135,26 @@ export class WorkDagPlannerCoordinator {
     };
 
     let graph: DagGraph;
+    let planner: WorkDagPlanner | undefined;
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
     try {
+      planner = "create" in this.planner
+        ? this.planner.create({ work, workflow, policyContext })
+        : this.planner;
       const timedOut = new Promise<never>((_resolve, reject) => {
         timeout = setTimeout(() => {
           reject(new Error("PLANNER_TIMEOUT"));
           controller.abort();
         }, this.plannerTimeoutMs);
       });
-      graph = await Promise.race([this.planner.propose(context, reasonCode, controller.signal), timedOut]);
+      graph = await Promise.race([planner.propose(context, reasonCode, controller.signal), timedOut]);
     } catch (error) {
       if (timeout) clearTimeout(timeout);
       this.store.recordDagPlannerFailure(
         workItemId,
-        this.planner.identity,
-        this.planner.version,
+        planner?.identity ?? "unresolved",
+        planner?.version ?? "unresolved",
         reasonCode,
         input.digest,
         boundedErrorCode(error),
@@ -163,8 +175,8 @@ export class WorkDagPlannerCoordinator {
         expectedDagRevision: input.frozen.dagRevision,
         expectedRequirementRevision: input.frozen.requirementRevision,
         attemptId: work.activeWorkAttemptId,
-        plannerIdentity: this.planner.identity,
-        plannerVersion: this.planner.version,
+        plannerIdentity: planner!.identity,
+        plannerVersion: planner!.version,
         plannerInputDigest: input.digest,
         reasonCode,
         graph,

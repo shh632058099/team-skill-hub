@@ -311,11 +311,13 @@ class ExpertTaskDagAdapterBase {
     const pendingRerun = this.workStore
       .listDagReplanRequests(work.workItemId)
       .find((request) => request.state === "pending" && /^rerun@\d+:/.test(request.reason));
-    const selectedDeploymentId = pendingRerun?.deploymentId ?? attempt?.deploymentId ?? work.requestedDeploymentId;
+    const selectedDeploymentId =
+      pendingRerun?.deploymentId ??
+      attempt?.deploymentId ??
+      requirementSnapshot?.policyContext?.deployment?.deploymentId ??
+      work.requestedDeploymentId;
     const selectedExpertId =
-      attempt?.expertId ??
-      work.requestedExpertId ??
-      (pendingRerun?.deploymentId ? requirementSnapshot?.policyContext?.deployment?.expertId : undefined);
+      attempt?.expertId ?? work.requestedExpertId ?? requirementSnapshot?.policyContext?.deployment?.expertId ?? undefined;
     const resolveForProblem = (problem: string) =>
       this.dispatch.resolve({
         principalId: work.principalId,
@@ -381,6 +383,17 @@ class ExpertTaskDagAdapterBase {
       requirementRevision,
       nodeWorkspaceAccess(context),
     );
+    const selectedPolicyDeployment =
+      requirementRevision > 0
+        ? this.workStore.getRequirementSnapshot(currentWork.workItemId, requirementRevision).policyContext?.deployment
+        : null;
+    if (
+      selectedPolicyDeployment &&
+      (resolved.deploymentId !== selectedPolicyDeployment.deploymentId ||
+        resolved.deploymentConfigVersion !== selectedPolicyDeployment.configVersion)
+    ) {
+      throw new Error("PLANNER_EXECUTOR_DEPLOYMENT_MISMATCH");
+    }
     const attempts = this.workStore.listAttempts(context.work.workItemId);
     const pending = pendingAttemptContext(currentWork);
     const reason = attempts.length === 0 ? "initial" : (pending?.reason ?? "policy_replan");

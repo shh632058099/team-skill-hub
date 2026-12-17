@@ -1,5 +1,6 @@
 import path from "node:path";
 import { loadGitCredentialConfigs, type GitCredentialConfig } from "./repository-workspace.js";
+import { parseExpertModelCredentialEnvNames, parseExpertModelEnvNames } from "./model-credential-resolver.js";
 
 export interface ExpertWorkerRuntimeConfig {
   hubAddress: string;
@@ -32,50 +33,6 @@ export interface ExpertWorkerRuntimeConfig {
   tlsCaPath?: string;
   tlsCertPath?: string;
   tlsKeyPath?: string;
-}
-
-function parseModelCredentialEnvNames(
-  value: string | undefined,
-  allowedEnvNames: readonly string[],
-): Record<string, string> {
-  if (!value?.trim()) return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    throw new Error("INVALID_WORKER_CONFIG");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("INVALID_WORKER_CONFIG");
-  const entries = Object.entries(parsed as Record<string, unknown>);
-  if (entries.length > 100) throw new Error("INVALID_WORKER_CONFIG");
-  const result: Record<string, string> = {};
-  const forbidden = new Set([
-    "PATH",
-    "HOME",
-    "CODEX_HOME",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "NODE_OPTIONS",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "SHELLOPTS",
-  ]);
-  for (const [ref, envName] of entries) {
-    if (
-      !ref.trim() ||
-      ref.length > 100 ||
-      typeof envName !== "string" ||
-      !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(envName) ||
-      forbidden.has(envName) ||
-      envName.startsWith("DOCKER_") ||
-      !allowedEnvNames.includes(envName)
-    ) {
-      throw new Error("INVALID_WORKER_CONFIG");
-    }
-    result[ref] = envName;
-  }
-  return result;
 }
 
 function parseMcpCredentialFiles(raw: string | undefined): Record<string, string> {
@@ -184,12 +141,15 @@ export function parseExpertWorkerConfig(env: Record<string, string | undefined>)
   const dockerSeccompProfile = env.EXPERT_DOCKER_SECCOMP_PROFILE?.trim() || "default";
   const codexAuthFilePath = env.EXPERT_CODEX_AUTH_FILE?.trim() || undefined;
   const codexConfigFilePath = env.EXPERT_CODEX_CONFIG_FILE?.trim() || undefined;
-  const modelEnvNames = (
-    env.EXPERT_MODEL_ENV_NAMES ?? (executorBackend === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY")
-  )
-    .split(",")
-    .map((value) => value.trim())
-    .filter(Boolean);
+  let modelEnvNames: string[];
+  try {
+    modelEnvNames = parseExpertModelEnvNames(
+      env.EXPERT_MODEL_ENV_NAMES,
+      [executorBackend === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"],
+    );
+  } catch {
+    throw new Error("INVALID_WORKER_CONFIG");
+  }
 
   const gitCredentialTokenEnvNames = new Set(
     Object.values(gitCredentialConfigs)
@@ -202,7 +162,12 @@ export function parseExpertWorkerConfig(env: Record<string, string | undefined>)
   if (modelEnvNames.some((name) => gitCredentialTokenEnvNames.has(name))) {
     throw new Error("INVALID_WORKER_CONFIG");
   }
-  const modelCredentialEnvNames = parseModelCredentialEnvNames(env.EXPERT_MODEL_CREDENTIAL_REFS_JSON, modelEnvNames);
+  let modelCredentialEnvNames: Record<string, string>;
+  try {
+    modelCredentialEnvNames = parseExpertModelCredentialEnvNames(env.EXPERT_MODEL_CREDENTIAL_REFS_JSON, modelEnvNames);
+  } catch {
+    throw new Error("INVALID_WORKER_CONFIG");
+  }
   const mcpCredentialFiles = parseMcpCredentialFiles(env.EXPERT_MCP_CREDENTIAL_FILES_JSON);
   const mcpDefaultUrl = env.EXPERT_MCP_URL?.trim() || undefined;
   if (mcpDefaultUrl) {

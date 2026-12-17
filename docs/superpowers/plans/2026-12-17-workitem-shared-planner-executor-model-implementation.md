@@ -114,25 +114,25 @@
 - Produces: a context-aware Planner factory interface that resolves `{ planner, timeoutMs }` from a `WorkDagPlannerContext` carrying the selected non-secret `ExpertModelConfig`.
 - Consumes: `WorkAttemptRecord.dispatchBinding.deploymentSnapshot.executor.modelConfig`, `WorkDagPolicyContext.deployment`, and Task 1's credential resolver.
 
-- [ ] **Step 1: Add failing tests for snapshot selection**
+- [x] **Step 1: Add failing tests for snapshot selection**
   - Active attempt test: model config comes from persisted `dispatchBinding.deploymentSnapshot.executor.modelConfig`, even if the live Expert deployment has changed.
   - Initial planning test: when no attempt exists, model config comes from the deployment identified by the already-resolved `policyContext.deployment`; assert deployment ID and config version match.
   - Missing snapshot/model config and deployment-version mismatch fail with explicit bounded error codes.
-- [ ] **Step 2: Run focused tests and verify expected RED**
+- [x] **Step 2: Run focused tests and verify expected RED**
   - Run: `node --import tsx --test tests/work-dag-policy-context.test.ts tests/work-dag-engine.test.ts`
   - Expected: FAIL because model selection is not exposed to the Planner context yet.
-- [ ] **Step 3: Implement snapshot selection without changing persisted policy snapshots**
+- [x] **Step 3: Implement snapshot selection without changing persisted policy snapshots**
   - Add the resolver method to `WorkDagPolicyContextResolver`. For active attempts, read only the pinned dispatch binding. For first planning, use the deployment already named by the resolved policy context and verify its config version; do not call dispatch routing a second time.
   - Keep `ExpertModelConfig` ephemeral in the in-memory `WorkDagPlannerContext`; do not add raw deployment configuration or secrets to `WorkDagPolicyContext` or requirement snapshot JSON.
-- [ ] **Step 4: Add Planner factory support to the Coordinator**
+- [x] **Step 4: Add Planner factory support to the Coordinator**
   - Resolve one Planner instance per invocation from the context's model config. Use that instance's identity/version for failure records, proposal records, and revision audit metadata. Keep static Planner injection available for deterministic unit tests.
   - Ensure timeout handling and abort behavior remain unchanged.
-- [ ] **Step 5: Enforce first-attempt snapshot parity**
+- [x] **Step 5: Enforce first-attempt snapshot parity**
   - Add a non-secret model-config fingerprint to Planner identity/version. In `WorkDagExpertAdapter.ensureAttempt`, compare the newly pinned attempt's deployment ID, config version, and model-config fingerprint with the Planner selection that produced the current DAG revision. Reject a mismatch before dispatching an Executor task.
-- [ ] **Step 6: Run focused policy, engine, adapter, and model-client tests**
+- [x] **Step 6: Run focused policy, engine, adapter, and model-client tests**
   - Run: `node --import tsx --test tests/work-dag-policy-context.test.ts tests/work-dag-engine.test.ts tests/work-dag-expert-adapters.test.ts tests/work-dag-model-client.test.ts`
   - Expected: PASS; active-attempt, initial-planning, and first-attempt parity cases are covered.
-- [ ] **Step 7: Commit Task 2 changes only**
+- [x] **Step 7: Commit Task 2 changes only**
 
 ### Task 4: Replace Global Planner Configuration and Seed Fallback in Both Runtime Entrypoints
 

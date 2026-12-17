@@ -1,5 +1,5 @@
 import type { ExpertDispatchService, ResolvedDispatch } from "./expert-dispatch-service.js";
-import type { ExpertStore } from "./expert-store.js";
+import type { ExpertModelConfig, ExpertStore } from "./expert-store.js";
 import type { ExpertTaskStore } from "./task-store.js";
 import type { WorkItemRecord, WorkOrchestrationStore, WorkflowDefinition } from "./work-orchestration-store.js";
 import { canonicalResourceIdentity, stableDigest, type DagKind, type DagObligation } from "./work-dag.js";
@@ -467,6 +467,52 @@ export class WorkDagPolicyContextResolver {
     private readonly externalActionPolicies: readonly WorkDagExternalActionPolicyContext[] = [],
     private readonly organizationPolicyProvider: WorkDagOrganizationPolicyProvider = DEFAULT_ORGANIZATION_POLICY_PROVIDER,
   ) {}
+  resolvePlannerModelConfig(
+    work: WorkItemRecord,
+    policyContext: WorkDagPolicyContext,
+  ): { modelConfig: ExpertModelConfig; deploymentId: string; deploymentConfigVersion: number } {
+    const activeAttempt = this.workStore.getActiveAttempt(work.workItemId);
+    if (activeAttempt) {
+      const binding = activeAttempt.dispatchBinding as
+        | { deploymentSnapshot?: { executor?: { modelConfig?: unknown } } }
+        | null;
+      const modelConfig = binding?.deploymentSnapshot?.executor?.modelConfig;
+      if (!modelConfig || typeof modelConfig !== "object" || Array.isArray(modelConfig)) {
+        throw new Error("PLANNER_MODEL_CONFIG_MISSING");
+      }
+      return {
+        modelConfig: structuredClone(modelConfig) as ExpertModelConfig,
+        deploymentId: activeAttempt.deploymentId,
+        deploymentConfigVersion: activeAttempt.deploymentConfigVersion,
+      };
+    }
+
+    const deploymentId = policyContext.deployment?.deploymentId ?? work.requestedDeploymentId;
+    if (!deploymentId) throw new Error("PLANNER_DEPLOYMENT_NOT_SELECTED");
+    let deployment: ReturnType<ExpertStore["getDeployment"]>;
+    try {
+      deployment = this.experts.getDeployment(deploymentId);
+    } catch {
+      throw new Error("PLANNER_DEPLOYMENT_NOT_AVAILABLE");
+    }
+    if (
+      !deployment.active ||
+      (policyContext.deployment &&
+        (policyContext.deployment.deploymentId !== deployment.id ||
+          policyContext.deployment.configVersion !== deployment.configVersion ||
+          policyContext.deployment.expertId !== deployment.expertId)) ||
+      (work.requestedExpertId && work.requestedExpertId !== deployment.expertId)
+    ) {
+      throw new Error("PLANNER_DEPLOYMENT_CONFIG_STALE");
+    }
+    const modelConfig = deployment.executor?.modelConfig;
+    if (!modelConfig) throw new Error("PLANNER_MODEL_CONFIG_MISSING");
+    return {
+      modelConfig: structuredClone(modelConfig),
+      deploymentId: deployment.id,
+      deploymentConfigVersion: deployment.configVersion ?? 1,
+    };
+  }
   resolve(
     work: WorkItemRecord,
     workflow: { workflowId: string; version: number; definition: WorkflowDefinition },

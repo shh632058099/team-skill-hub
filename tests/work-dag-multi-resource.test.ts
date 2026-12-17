@@ -1525,6 +1525,24 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
     });
     store.ensureRequirementSnapshot(work.workItemId);
     const { policyContext } = bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 12);
+    policyContext.deployment = {
+      deploymentId: "multi-write",
+      configVersion: 1,
+      expertId: "multi",
+      runtimeProfile: "codex-workspace-write",
+      digest: "multi-write-deployment-policy",
+    };
+    policyContext.digest = workDagPolicyContextDigest(policyContext);
+    const currentWork = store.getWorkInternal(work.workItemId);
+    store.bindRequirementPolicyContext(
+      work.workItemId,
+      currentWork.principalId,
+      currentWork.scope,
+      currentWork.stateRevision,
+      currentWork.currentRequirementRevision,
+      policyContext,
+      13,
+    );
 
     const graph: DagGraph = {
       nodes: [
@@ -1582,6 +1600,9 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
     assert.equal(bTask.repositoryId, "repo-b");
     assert.notEqual(aTask.workspaceKey, bTask.workspaceKey);
     assert.equal(aTask.workAttemptId, bTask.workAttemptId);
+    const pinnedAttempt = store.getWorkAttempt(aTask.workAttemptId!);
+    assert.equal(pinnedAttempt.deploymentId, "multi-write", "first Attempt must pin the Deployment used by the Planner context");
+    assert.equal(pinnedAttempt.dispatchBinding?.deploymentSnapshot && (pinnedAttempt.dispatchBinding.deploymentSnapshot as any).executor.modelConfig.model, "test");
     const usageContext = new WorkDagPolicyContextResolver(
       store,
       new ExpertDispatchService(experts, tasks),

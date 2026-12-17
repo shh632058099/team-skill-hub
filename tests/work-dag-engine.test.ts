@@ -40,6 +40,48 @@ function setup() {
   return { dir, store, workId: work.workItemId };
 }
 
+
+test("Planner coordinator resolves a per-WorkItem Planner factory and audits the actual Planner identity", async () => {
+  const { dir, store, workId } = setup();
+  try {
+    let factoryCalls = 0;
+    const factory = {
+      create() {
+        factoryCalls += 1;
+        return {
+          identity: "llm:bst:gpt-6-luna",
+          version: "deployment-v1-fingerprint",
+          async propose() { return single("factory-agent"); },
+        };
+      },
+    };
+    const coordinator = new WorkDagPlannerCoordinator(store, factory);
+    const result = await coordinator.replan(workId, "a", "s", "initial", 100);
+    assert.equal(result?.status, "accepted");
+    assert.equal(factoryCalls, 1);
+    const revision = store.getDagRevision(workId, 1);
+    assert.equal(revision?.plannerIdentity, "llm:bst:gpt-6-luna");
+    assert.equal(revision?.plannerVersion, "deployment-v1-fingerprint");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Planner factory resolution failure is durably recorded and never falls back to a seed planner", async () => {
+  const { dir, store, workId } = setup();
+  try {
+    const coordinator = new WorkDagPlannerCoordinator(store, { create() { throw new Error("PLANNER_MODEL_CONFIG_MISSING"); } });
+    const result = await coordinator.replan(workId, "a", "s", "initial", 100);
+    assert.equal(result, null);
+    const failure = store.listDagDecisions(workId).find((item) => item.action === "planner.failed");
+    assert.equal(failure?.reasonCode, "PLANNER_MODEL_CONFIG_MISSING");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("planner timeout is audited and leaves the accepted DAG unchanged", async () => {
   const { dir, store, workId } = setup();
   try {

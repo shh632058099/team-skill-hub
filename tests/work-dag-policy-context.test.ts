@@ -151,6 +151,9 @@ test("policy context is derived from pinned deployment and repository capabiliti
     const rerunContext = resolver.resolve(rerunWork, workflow);
     assert.equal(rerunContext.routingIssue, undefined);
     assert.equal(rerunContext.deployment?.deploymentId, "ota-bst");
+    const rerunModel = resolver.resolvePlannerModelConfig(rerunWork, rerunContext);
+    assert.equal(rerunModel.deploymentId, "ota-bst");
+    assert.equal(rerunModel.modelConfig.model, "gpt-6-luna");
     assert.equal(rerunWork.requestedDeploymentId, "ota-ro", "Rerun must not mutate the original WorkItem routing intent");
 
     const baseA = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition, {
@@ -164,6 +167,90 @@ test("policy context is derived from pinned deployment and repository capabiliti
       continuationTurns: 5,
     });
     assert.equal(baseA.digest, baseB.digest, "dynamic usage must not change pinned policy identity");
+  } finally {
+    workStore.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+test("Planner model config resolves from the selected Deployment and then the immutable active Attempt snapshot", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-planner-model-snapshot-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const workStore = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: ["ota"], active: true });
+    const deployment = {
+      id: "ota-model",
+      expertId: "ota",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: {
+        backend: "codex" as const,
+        modelConfig: {
+          providerId: "bst",
+          model: "gpt-6-luna",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses" as const,
+          credentialRef: "bst-router",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    };
+    experts.putDeployment(deployment);
+    const work = workStore.createOrReuseWork({
+      principalId: "alice", scope: "team", idempotencyKey: "planner-model-snapshot", sourceType: "mcp",
+      title: "Inspect OTA", description: "Inspect OTA", workflowId: "investigation", expertId: "ota",
+      repositoryId: "repo", deploymentId: "ota-model",
+    });
+    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
+    const dispatch = new ExpertDispatchService(experts, tasks);
+    const resolver = new WorkDagPolicyContextResolver(workStore, dispatch, experts, tasks);
+    const initialContext = resolver.resolve(work, workflow);
+    const initial = resolver.resolvePlannerModelConfig(work, initialContext);
+    assert.equal(initial.deploymentId, "ota-model");
+    assert.equal(initial.deploymentConfigVersion, 1);
+    assert.equal(initial.modelConfig.model, "gpt-6-luna");
+
+    experts.putDeployment({ ...deployment, id: "ota-model-stale" });
+    const staleWork = workStore.createOrReuseWork({
+      principalId: "alice", scope: "team", idempotencyKey: "planner-model-stale", sourceType: "mcp",
+      title: "Inspect OTA stale", description: "Inspect OTA stale", workflowId: "investigation", expertId: "ota",
+      repositoryId: "repo", deploymentId: "ota-model-stale",
+    });
+    const staleContext = resolver.resolve(staleWork, workflow);
+    experts.putDeployment({
+      ...deployment,
+      id: "ota-model-stale",
+      executor: { ...deployment.executor, modelConfig: { ...deployment.executor.modelConfig, model: "changed-before-attempt" } },
+    });
+    assert.throws(
+      () => resolver.resolvePlannerModelConfig(staleWork, staleContext),
+      /PLANNER_DEPLOYMENT_CONFIG_STALE/,
+    );
+
+    const binding = dispatch.resolve({
+      principalId: "alice", scope: "team", problem: "Inspect OTA", expertId: "ota", selectionMode: "explicit",
+      repositoryId: "repo", deploymentId: "ota-model",
+    });
+    workStore.createWorkAttempt(work.workItemId, "alice", "team", work.stateRevision, {
+      reason: "initial", expertId: binding.expertId, deploymentId: binding.deploymentId,
+      deploymentConfigVersion: binding.deploymentConfigVersion, createdBy: "test",
+      dispatchBinding: binding as unknown as Record<string, unknown>,
+    });
+    experts.putDeployment({ ...deployment, executor: { ...deployment.executor, modelConfig: { ...deployment.executor.modelConfig, model: "live-model-v2" } } });
+    const activeWork = workStore.getWorkInternal(work.workItemId);
+    const activeContext = resolver.resolve(activeWork, workflow);
+    const pinned = resolver.resolvePlannerModelConfig(activeWork, activeContext);
+    assert.equal(pinned.modelConfig.model, "gpt-6-luna", "active Attempt must ignore live Deployment changes");
+    assert.equal(pinned.deploymentConfigVersion, 1);
   } finally {
     workStore.close();
     tasks.close();
