@@ -306,22 +306,32 @@ class ExpertTaskDagAdapterBase {
   ): ResolvedDispatch {
     const binding = attempt?.dispatchBinding ? asResolved(attempt.dispatchBinding) : null;
     if (binding && (!repositoryIdOverride || binding.repositoryId === repositoryIdOverride)) return binding;
+    const requirementSnapshot =
+      requirementRevision > 0 ? this.workStore.getRequirementSnapshot(work.workItemId, requirementRevision) : null;
+    const pendingRerun = this.workStore
+      .listDagReplanRequests(work.workItemId)
+      .find((request) => request.state === "pending" && /^rerun@\d+:/.test(request.reason));
+    const selectedDeploymentId = pendingRerun?.deploymentId ?? attempt?.deploymentId ?? work.requestedDeploymentId;
+    const selectedExpertId =
+      attempt?.expertId ??
+      work.requestedExpertId ??
+      (pendingRerun?.deploymentId ? requirementSnapshot?.policyContext?.deployment?.expertId : undefined);
     const resolveForProblem = (problem: string) =>
       this.dispatch.resolve({
         principalId: work.principalId,
         scope: work.scope,
         problem,
-        expertId: attempt?.expertId ?? work.requestedExpertId ?? undefined,
-        selectionMode: attempt?.expertId || work.requestedExpertId ? "explicit" : "auto",
+        expertId: selectedExpertId,
+        selectionMode: selectedExpertId ? "explicit" : "auto",
         repositoryId: repositoryIdOverride ?? work.repositoryId ?? undefined,
-        deploymentId: attempt?.deploymentId ?? work.requestedDeploymentId ?? undefined,
+        deploymentId: selectedDeploymentId ?? undefined,
         ...(requiredWorkspaceAccess ? { requiredWorkspaceAccess } : {}),
         preferredBackend: preferredBackend(work),
       });
     const resolved =
       requirementRevision > 0
         ? resolveRequirementRouting(
-            this.workStore.getRequirementSnapshot(work.workItemId, requirementRevision),
+            requirementSnapshot!,
             resolveForProblem,
           )
         : resolveForProblem(work.description);

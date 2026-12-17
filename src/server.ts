@@ -1019,7 +1019,7 @@ export async function startServer(
     const status =
       message === "EXPERT_RUNTIME_DB_NOT_CONFIGURED"
         ? 503
-        : message === "WORK_NOT_FOUND"
+        : message === "WORK_NOT_FOUND" || message === "EXPERT_DEPLOYMENT_NOT_FOUND"
           ? 404
           : [
                 "WORK_ALREADY_TERMINAL",
@@ -1031,6 +1031,8 @@ export async function startServer(
                 "WORK_ORCHESTRATION_BUSY",
                 "WORK_RERUN_ALREADY_PENDING",
                 "WORK_RERUN_UNSAFE_EXECUTION",
+                "RERUN_DEPLOYMENT_FORBIDDEN",
+                "RERUN_DEPLOYMENT_EXPERT_MISMATCH",
               ].includes(message)
             ? 409
             : 400;
@@ -1241,7 +1243,7 @@ export async function startServer(
 
   app.post<{
     Params: { id: string };
-    Body: { expectedRevision: number; reason?: string };
+    Body: { expectedRevision: number; reason?: string; deploymentId?: string };
   }>("/admin/api/work-items/:id/rerun", async (request, reply) => {
     if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
     if (!/^[a-f0-9-]{36}$/i.test(request.params.id)) return reply.code(400).send({ error: "invalid WorkItem ID" });
@@ -1250,19 +1252,40 @@ export async function startServer(
       !body ||
       !Number.isSafeInteger(body.expectedRevision) ||
       body.expectedRevision < 0 ||
-      (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 1_000))
+      (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 1_000)) ||
+      (body.deploymentId !== undefined && (typeof body.deploymentId !== "string" || !body.deploymentId.trim() || body.deploymentId.length > 100))
     ) {
       return reply.code(400).send({ error: "INVALID_WORK_RERUN_REQUEST" });
     }
     try {
       const runtime = requireWorkRuntime();
       const owner = runtime.work.getWorkInternal(request.params.id);
+      if (body.deploymentId) {
+        const selected = runtime.experts.getDeployment(body.deploymentId);
+        const previousAttempt = runtime.work.listAttempts(request.params.id).at(-1);
+        const expectedExpertId =
+          owner.requestedExpertId ??
+          (owner.requestedDeploymentId ? runtime.experts.getDeployment(owner.requestedDeploymentId).expertId : undefined) ??
+          previousAttempt?.expertId;
+        if (
+          !selected.active ||
+          !selected.principals.includes(owner.principalId) ||
+          (owner.repositoryId && !selected.repositoryIds.includes(owner.repositoryId))
+        ) {
+          throw new Error("RERUN_DEPLOYMENT_FORBIDDEN");
+        }
+        if (expectedExpertId && selected.expertId !== expectedExpertId) {
+          throw new Error("RERUN_DEPLOYMENT_EXPERT_MISMATCH");
+        }
+      }
       runtime.dagRuntime.requestRerun(
         request.params.id,
         owner.principalId,
         owner.scope,
         body.expectedRevision,
         body.reason,
+        undefined,
+        body.deploymentId ? { deploymentId: body.deploymentId } : {},
       );
       await runtime.dagRuntime.reconcileUntilBoundary(request.params.id, owner.principalId, owner.scope);
       return adminWorkDetail(request.params.id);

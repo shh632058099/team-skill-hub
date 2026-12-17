@@ -118,6 +118,41 @@ test("policy context is derived from pinned deployment and repository capabiliti
     );
     assert.ok(context.digest.length > 20);
 
+    experts.putDeployment({
+      id: "ota-bst",
+      expertId: "ota",
+      repositoryIds: ["repo", "repo-b"],
+      repositories: [{ id: "repo", url: "https://example.test/repo.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "bst",
+          model: "gpt-6-luna",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses",
+          credentialRef: "bst-router",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    workStore.requestDagReplan(
+      work.workItemId,
+      "alice",
+      "team",
+      work.stateRevision,
+      `rerun@${work.stateRevision + 1}: switch deployment`,
+      100,
+      { deploymentId: "ota-bst" },
+    );
+    const rerunWork = workStore.getWorkInternal(work.workItemId);
+    const rerunContext = resolver.resolve(rerunWork, workflow);
+    assert.equal(rerunContext.routingIssue, undefined);
+    assert.equal(rerunContext.deployment?.deploymentId, "ota-bst");
+    assert.equal(rerunWork.requestedDeploymentId, "ota-ro", "Rerun must not mutate the original WorkItem routing intent");
+
     const baseA = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition, {
       replansUsed: 0,
       reworksUsed: 0,

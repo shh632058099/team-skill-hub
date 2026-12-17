@@ -2405,8 +2405,10 @@ test("explicit rerun reuses the same WorkItem and starts a fresh Planner retry b
       workBeforeRerun.stateRevision,
       "BST Router network recovered",
       102,
+      { deploymentId: "ota-bst-router" },
     );
     assert.match(request.reason, /^rerun@\d+: BST Router network recovered$/);
+    assert.equal(request.deploymentId, "ota-bst-router");
     assert.equal(f.store.getWorkInternal(f.workId).workItemId, f.workId);
     assert.equal(
       f.store.listDagDecisions(f.workId).filter((decision) => decision.action === "planner.failed").length,

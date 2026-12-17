@@ -183,6 +183,7 @@ export interface WorkDagReplanRequestRecord {
   workItemId: string;
   requestedBy: string;
   reason: string;
+  deploymentId: string | null;
   state: "pending" | "consumed";
   proposalId: string | null;
   createdAt: number;

@@ -94,6 +94,7 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.equal(workflowDetailBody.workflow.version, 1);
     assert.match(html, /id="workPage"/);
     assert.match(html, /id="workRerun"/);
+    assert.match(html, /id="workRerunDeployment"/);
     assert.match(html, /id="workPrimarySummary"/);
     assert.match(html, /id="workResultSummary"/);
     assert.match(html, /id="workFlowSummary"/);
@@ -408,6 +409,30 @@ test("Admin expert configuration UI manages definitions and execution configurat
       urlDeploymentBody.deployment.repositories[0]?.verificationPolicy?.required.map((step) => step.evidenceType),
       ["build", "unit_test"],
     );
+    const alternateRerunDeployment = await fetch(base + "/admin/api/expert-config/deployments", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "ota-from-url-alt",
+        expertId: "ota",
+        repositories: [{ url: "https://github.com/example/ota-firmware.git", branch: "main" }],
+        principals: ["team-a"],
+        runtimeProfile: "claude-workspace-write",
+        active: true,
+        executor: {
+          backend: "claude",
+          modelConfig: {
+            providerId: "router",
+            model: "rerun-test-model",
+            baseUrl: "https://router.example/v1",
+            wireApi: "anthropic-messages",
+            credentialRef: "bst-router",
+            allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"],
+          },
+        },
+      }),
+    });
+    assert.equal(alternateRerunDeployment.status, 201);
     const templatedDeployment = await fetch(base + "/admin/api/expert-config/deployments", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -851,14 +876,21 @@ test("Admin expert configuration UI manages definitions and execution configurat
     const rerunDetail = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId);
     assert.equal(rerunDetail.status, 200);
     const rerunDetailBody = await rerunDetail.json();
+    const invalidDeploymentRerun = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId + "/rerun", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ expectedRevision: rerunDetailBody.work.stateRevision, reason: "test rerun", deploymentId: "missing-deployment" }),
+    });
+    assert.equal(invalidDeploymentRerun.status, 404);
     const rerunResponse = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId + "/rerun", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ expectedRevision: rerunDetailBody.work.stateRevision, reason: "test rerun" }),
+      body: JSON.stringify({ expectedRevision: rerunDetailBody.work.stateRevision, reason: "test rerun", deploymentId: "ota-from-url-alt" }),
     });
     assert.equal(rerunResponse.status, 200);
     const rerunResponseBody = await rerunResponse.json();
     assert.equal(rerunResponseBody.work.workItemId, rerunWork.workItemId);
+    assert.ok(rerunResponseBody.dag.replanRequests.some((request: { deploymentId: string | null }) => request.deploymentId === "ota-from-url-alt"));
     assert.ok(
       rerunResponseBody.events.some((event: { eventType: string }) => event.eventType === "work.rerun_requested"),
     );
@@ -1062,6 +1094,10 @@ test("Admin expert configuration UI manages definitions and execution configurat
       method: "DELETE",
     });
     assert.equal(deletedUrlDeployment.status, 200);
+    const deletedAlternateRerunDeployment = await fetch(base + "/admin/api/expert-config/deployments/ota-from-url-alt", {
+      method: "DELETE",
+    });
+    assert.equal(deletedAlternateRerunDeployment.status, 200);
     const deletedMigratedLegacyDeployment = await fetch(base + "/admin/api/expert-config/deployments/msgbx-worker-01", {
       method: "DELETE",
     });

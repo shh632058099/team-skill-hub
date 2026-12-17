@@ -155,6 +155,7 @@ export class WorkDagRuntime {
     expectedRevision: number,
     reason = "Manual rerun",
     now = Date.now(),
+    options: { deploymentId?: string } = {},
   ) {
     const work = this.store.getWork(workItemId, principalId, scope);
     if (work.stateRevision !== expectedRevision) throw new Error("STALE_WORK_REVISION");
@@ -184,6 +185,7 @@ export class WorkDagRuntime {
       expectedRevision,
       `rerun@${work.stateRevision + 1}: ${normalizedReason}`,
       now,
+      options,
     );
   }
 

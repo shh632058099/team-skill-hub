@@ -508,16 +508,43 @@ export class WorkDagPolicyContextResolver {
       work.currentRequirementRevision > 0
         ? this.workStore.getRequirementSnapshot(work.workItemId, work.currentRequirementRevision)
         : null;
+    const pendingRerun = this.workStore
+      .listDagReplanRequests(work.workItemId)
+      .find((request) => request.state === "pending" && /^rerun@\d+:/.test(request.reason));
+    const rerunDeploymentId = pendingRerun?.deploymentId ?? undefined;
+    let rerunDeployment: ReturnType<ExpertStore["getDeployment"]> | undefined;
+    if (rerunDeploymentId) {
+      try {
+        rerunDeployment = this.experts.getDeployment(rerunDeploymentId);
+        const previousExpertId =
+          work.requestedExpertId ??
+          (work.requestedDeploymentId ? this.experts.getDeployment(work.requestedDeploymentId).expertId : undefined) ??
+          attempts.at(-1)?.expertId;
+        if (
+          !rerunDeployment.active ||
+          !rerunDeployment.principals.includes(work.principalId) ||
+          (previousExpertId && rerunDeployment.expertId !== previousExpertId) ||
+          (work.repositoryId && !rerunDeployment.repositoryIds.includes(work.repositoryId))
+        ) {
+          return finalize({ ...base, routingIssue: "RERUN_DEPLOYMENT_FORBIDDEN" });
+        }
+      } catch {
+        return finalize({ ...base, routingIssue: "RERUN_DEPLOYMENT_FORBIDDEN" });
+      }
+    }
+    const selectedExpertId = rerunDeployment?.expertId ?? work.requestedExpertId;
     const resolveForProblem = (problem: string) =>
       this.dispatch.resolve({
         principalId: work.principalId,
         scope: work.scope,
         problem,
-        ...(work.requestedExpertId
-          ? { expertId: work.requestedExpertId, selectionMode: "explicit" as const }
+        ...(selectedExpertId
+          ? { expertId: selectedExpertId, selectionMode: "explicit" as const }
           : { selectionMode: "auto" as const }),
         ...(work.repositoryId ? { repositoryId: work.repositoryId } : {}),
-        ...(work.requestedDeploymentId ? { deploymentId: work.requestedDeploymentId } : {}),
+        ...((rerunDeploymentId ?? work.requestedDeploymentId)
+          ? { deploymentId: rerunDeploymentId ?? work.requestedDeploymentId! }
+          : {}),
         ...(preferredBackend(work) ? { preferredBackend: preferredBackend(work) } : {}),
         ...(requiredWorkspaceAccess(workflow.definition)
           ? { requiredWorkspaceAccess: requiredWorkspaceAccess(workflow.definition) }

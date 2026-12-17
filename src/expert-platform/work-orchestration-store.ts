@@ -1114,7 +1114,7 @@ export class WorkOrchestrationStore {
         "CREATE INDEX IF NOT EXISTS idx_work_dag_proposal_item ON work_dag_proposals(work_item_id,created_at);",
         "CREATE TABLE IF NOT EXISTS work_dag_replan_requests (",
         "  request_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
-        "  requested_by TEXT NOT NULL, reason TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('pending','consumed')),",
+        "  requested_by TEXT NOT NULL, reason TEXT NOT NULL, deployment_id TEXT, state TEXT NOT NULL CHECK(state IN ('pending','consumed')),",
         "  proposal_id TEXT, created_at INTEGER NOT NULL, consumed_at INTEGER",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_work_dag_replan_request_item ON work_dag_replan_requests(work_item_id,state,created_at);",
@@ -1185,6 +1185,14 @@ export class WorkOrchestrationStore {
         ");",
       ].join("\n"),
     );
+    const replanRequestColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_dag_replan_requests)").all() as Array<{ name: string }>).map(
+        (column) => column.name,
+      ),
+    );
+    if (!replanRequestColumns.has("deployment_id")) {
+      this.db.exec("ALTER TABLE work_dag_replan_requests ADD COLUMN deployment_id TEXT");
+    }
     this.ensureDefaultWorkflow();
     this.db.exec(
       "INSERT OR IGNORE INTO work_source_control_tokens(token_hash,work_item_id,created_at,expires_at) " +
@@ -5090,6 +5098,7 @@ export class WorkOrchestrationStore {
       workItemId: String(row.work_item_id),
       requestedBy: String(row.requested_by),
       reason: String(row.reason),
+      deploymentId: row.deployment_id == null ? null : String(row.deployment_id),
       state: String(row.state) as WorkDagReplanRequestRecord["state"],
       proposalId: row.proposal_id == null ? null : String(row.proposal_id),
       createdAt: Number(row.created_at),
@@ -5104,8 +5113,11 @@ export class WorkOrchestrationStore {
     expectedWorkRevision: number,
     reason: string,
     now = Date.now(),
+    options: { deploymentId?: string } = {},
   ): WorkDagReplanRequestRecord {
     const normalizedReason = requiredText(reason, 2_000);
+    const deploymentId = options.deploymentId === undefined ? null : requiredText(options.deploymentId, 100);
+    if (options.deploymentId !== undefined && !deploymentId) throw new Error("INVALID_RERUN_DEPLOYMENT_ID");
     if (!normalizedReason) throw new Error("INVALID_DAG_REPLAN_REQUEST");
     const rerunRevision = /^rerun@(\d+):/.exec(normalizedReason);
     this.db.exec("BEGIN IMMEDIATE");
@@ -5148,14 +5160,14 @@ export class WorkOrchestrationStore {
       const requestId = randomUUID();
       this.db
         .prepare(
-          "INSERT INTO work_dag_replan_requests(request_id,work_item_id,requested_by,reason,state,proposal_id,created_at,consumed_at) VALUES(?,?,?,?,'pending',NULL,?,NULL)",
+          "INSERT INTO work_dag_replan_requests(request_id,work_item_id,requested_by,reason,deployment_id,state,proposal_id,created_at,consumed_at) VALUES(?,?,?,?,?,'pending',NULL,?,NULL)",
         )
-        .run(requestId, workItemId, principalId, normalizedReason, now);
+        .run(requestId, workItemId, principalId, normalizedReason, deploymentId, now);
       this.event(
         workItemId,
         work.activeWorkAttemptId,
         "dag.replan_requested",
-        JSON.stringify({ requestId, requestedBy: principalId, reason: normalizedReason }),
+        JSON.stringify({ requestId, requestedBy: principalId, reason: normalizedReason, ...(deploymentId ? { deploymentId } : {}) }),
         now,
       );
       if (rerunRevision) {
@@ -5175,6 +5187,7 @@ export class WorkOrchestrationStore {
             requestId,
             requestedBy: principalId,
             reason: normalizedReason.replace(/^rerun@\d+:\s*/, ""),
+            ...(deploymentId ? { deploymentId } : {}),
             startingStateRevision,
           }),
           now,
@@ -7887,6 +7900,7 @@ export class WorkOrchestrationStore {
       workItemId: String(row.work_item_id),
       requestedBy: String(row.requested_by),
       reason: String(row.reason),
+      deploymentId: row.deployment_id == null ? null : String(row.deployment_id),
       state: String(row.state) as WorkDagReplanRequestRecord["state"],
       proposalId: row.proposal_id == null ? null : String(row.proposal_id),
       createdAt: Number(row.created_at),
