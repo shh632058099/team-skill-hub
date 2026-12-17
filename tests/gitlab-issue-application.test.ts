@@ -8,7 +8,10 @@ import {
   type GitLabIssueApi,
   type GitLabIssueApiIssue,
 } from "../src/expert-platform/gitlab-issue-api.js";
-import { loadGitLabIssueIntegrationConfig } from "../src/expert-platform/gitlab-issue-config.js";
+import {
+  loadGitLabIssueIntegrationConfig,
+  resolveGitLabIssueRepositoryUrl,
+} from "../src/expert-platform/gitlab-issue-config.js";
 import { GitLabIssueInbox } from "../src/expert-platform/gitlab-issue-inbox.js";
 import { GitLabIssueIngestion } from "../src/expert-platform/gitlab-issue-ingestion.js";
 import { GitLabIssueEventProcessor } from "../src/expert-platform/gitlab-issue-processor.js";
@@ -32,56 +35,92 @@ const mapping = (projectId: number) => ({
   workflowId: "gitlab-issues",
   deploymentId: "ota-default",
   repositoryId: "ota-repo",
-  credentialRef: "GITLAB_ISSUE_API_TOKEN",
 });
 const envFor = (mappings: unknown[] = [mapping(42)]): NodeJS.ProcessEnv => ({
-  GITLAB_ISSUE_INSTANCE_URL: "http://gitlab.example.test",
   GITLAB_ISSUE_WEBHOOK_TOKEN: "webhook-secret-do-not-expose",
-  GITLAB_ISSUE_API_TOKEN: "api-secret-do-not-expose",
+  GITLAB_TOKEN: "api-secret-do-not-expose",
   GITLAB_ISSUE_PROJECT_MAPPINGS: JSON.stringify(mappings),
 });
+const repositoryUrl = (value: { expertId: string; repositoryId?: string }) =>
+  `http://gitlab.example.test/${value.expertId}/${value.repositoryId ?? "missing"}.git`;
+const loadConfig = (env: NodeJS.ProcessEnv) => loadGitLabIssueIntegrationConfig(env, repositoryUrl);
 
 test("loads multiple project mappings from Hub config and exposes only redacted connection status", () => {
-  const config = loadGitLabIssueIntegrationConfig(envFor([mapping(42), mapping(43)]));
+  const config = loadConfig(envFor([mapping(42), mapping(43)]));
   assert.equal(config.enabled, true);
+  assert.equal(config.instanceUrl, "http://gitlab.example.test");
   assert.equal(config.projects.length, 2);
+  assert.equal(config.toPublicConfig().instanceUrl, "http://gitlab.example.test");
   const publicConfig = config.toPublicConfig();
   assert.equal(publicConfig.projects[0]?.credentialConfigured, true);
   const encoded = JSON.stringify(publicConfig);
   assert.equal(encoded.includes("api-secret-do-not-expose"), false);
   assert.equal(encoded.includes("webhook-secret-do-not-expose"), false);
-  assert.equal(encoded.includes("GITLAB_ISSUE_API_TOKEN"), false);
+  assert.equal(encoded.includes("GITLAB_TOKEN"), false);
 });
 
 test("disables integration for missing credentials and rejects duplicate or malformed mappings", () => {
-  const missing = loadGitLabIssueIntegrationConfig({
-    GITLAB_INSTANCE_URL: "http://gitlab.example.test",
+  const missing = loadConfig({
     GITLAB_WEBHOOK_TOKEN: "repository-webhook-token",
-    GITLAB_TOKEN: "repository-api-token",
     GITLAB_ISSUE_PROJECT_MAPPINGS: JSON.stringify([mapping(42)]),
   });
   assert.equal(missing.enabled, false);
   assert.ok(missing.warnings.includes("api_token_missing"));
   assert.ok(missing.warnings.includes("webhook_token_missing"));
-  const duplicate = loadGitLabIssueIntegrationConfig(envFor([mapping(42), mapping(42)]));
+  const duplicate = loadConfig(envFor([mapping(42), mapping(42)]));
   assert.equal(duplicate.enabled, false);
   assert.ok(duplicate.warnings.includes("duplicate_project_mapping"));
-  const invalid = loadGitLabIssueIntegrationConfig(envFor([{ projectId: "42", expertId: "attacker" }]));
+  const invalid = loadConfig(envFor([{ ...mapping(42), projectId: "42" }]));
   assert.equal(invalid.enabled, false);
   assert.ok(invalid.warnings.includes("invalid_project_mapping"));
-  const reservedTrigger = loadGitLabIssueIntegrationConfig(
-    envFor([{ ...mapping(42), triggerLabel: "skillhub-running" }]),
-  );
+  const reservedTrigger = loadConfig(envFor([{ ...mapping(42), triggerLabel: "skillhub-running" }]));
   assert.equal(reservedTrigger.enabled, false);
-  const sharedSecret = loadGitLabIssueIntegrationConfig(
-    envFor([{ ...mapping(42), credentialRef: "GITLAB_ISSUE_WEBHOOK_TOKEN" }]),
-  );
-  assert.equal(sharedSecret.enabled, false);
   const sameSecretEnv = envFor();
-  sameSecretEnv.GITLAB_ISSUE_API_TOKEN = sameSecretEnv.GITLAB_ISSUE_WEBHOOK_TOKEN;
-  const sameSecret = loadGitLabIssueIntegrationConfig(sameSecretEnv);
+  sameSecretEnv.GITLAB_TOKEN = sameSecretEnv.GITLAB_ISSUE_WEBHOOK_TOKEN;
+  const sameSecret = loadConfig(sameSecretEnv);
   assert.equal(sameSecret.enabled, false);
   assert.ok(sameSecret.warnings.includes("webhook_api_token_must_differ"));
+});
+
+test("derives the GitLab origin from repository mappings and ignores legacy URL overrides", () => {
+  const env = envFor();
+  env.GITLAB_ISSUE_INSTANCE_URL = "https://attacker.example.test";
+  env.GITLAB_INSTANCE_URL = "https://another.example.test";
+  const config = loadConfig(env);
+  assert.equal(config.enabled, true);
+  assert.equal(config.instanceUrl, "http://gitlab.example.test");
+  assert.equal(config.projects[0]?.instanceUrl, "http://gitlab.example.test");
+});
+
+test("fails closed when repository mapping references cannot resolve to one GitLab origin", () => {
+  const missingDeployment = loadConfig(envFor([{ ...mapping(42), deploymentId: undefined }]));
+  assert.equal(missingDeployment.enabled, false);
+  assert.ok(missingDeployment.warnings.includes("repository_mapping_missing"));
+
+  const missingRepository = loadConfig(envFor([{ ...mapping(42), repositoryId: undefined }]));
+  assert.equal(missingRepository.enabled, false);
+  assert.ok(missingRepository.warnings.includes("repository_mapping_missing"));
+
+  const unresolved = loadGitLabIssueIntegrationConfig(envFor(), () => {
+    throw new Error("repository deployment unavailable");
+  });
+  assert.equal(unresolved.enabled, false);
+  assert.ok(unresolved.warnings.includes("repository_mapping_unresolved"));
+
+  const nonGitLab = loadGitLabIssueIntegrationConfig(envFor(), () => "https://github.com/org/repo.git");
+  assert.equal(nonGitLab.enabled, false);
+  assert.ok(nonGitLab.warnings.includes("repository_url_not_gitlab"));
+
+  const malformed = loadGitLabIssueIntegrationConfig(envFor(), () => "http://gitlab.example.test");
+  assert.equal(malformed.enabled, false);
+  assert.ok(malformed.warnings.includes("repository_url_invalid"));
+
+  const mixedOrigins = loadGitLabIssueIntegrationConfig(
+    envFor([mapping(42), mapping(43)]),
+    (value) => `https://${value.projectId === 42 ? "gitlab-a" : "gitlab-b"}.example.test/group/repo.git`,
+  );
+  assert.equal(mixedOrigins.enabled, false);
+  assert.ok(mixedOrigins.warnings.includes("multiple_gitlab_instance_origins"));
 });
 
 function runtimeFixture() {
@@ -96,7 +135,7 @@ function runtimeFixture() {
     id: "ota-default",
     expertId: "ota",
     repositoryIds: ["ota-repo"],
-    repositories: [],
+    repositories: [{ id: "ota-repo", url: "http://gitlab.example.test/firmware/ota.git", branch: "main" }],
     principals: ["alice"],
     runtimeProfile: "codex-readonly",
     active: true,
@@ -113,6 +152,7 @@ function runtimeFixture() {
   ) as GitLabIssueHookPayload;
   return {
     dir,
+    experts,
     work,
     changeRequests,
     orchestrator,
@@ -159,10 +199,38 @@ const currentIssue = (overrides: Partial<GitLabIssueApiIssue> = {}): GitLabIssue
   ...overrides,
 });
 
+test("resolves GitLab repository URLs only from active matching deployments and repository records", () => {
+  const f = runtimeFixture();
+  try {
+    assert.equal(
+      resolveGitLabIssueRepositoryUrl(f.experts, mapping(42)),
+      "http://gitlab.example.test/firmware/ota.git",
+    );
+    assert.throws(() => resolveGitLabIssueRepositoryUrl(f.experts, { ...mapping(42), deploymentId: "missing" }), {
+      message: "repository_deployment_missing",
+    });
+    const deployment = f.experts.getDeployment("ota-default");
+    f.experts.putDeployment({ ...deployment, active: false });
+    assert.throws(() => resolveGitLabIssueRepositoryUrl(f.experts, mapping(42)), {
+      message: "repository_deployment_inactive",
+    });
+    f.experts.putDeployment(deployment);
+    assert.throws(() => resolveGitLabIssueRepositoryUrl(f.experts, { ...mapping(42), expertId: "other" }), {
+      message: "repository_deployment_expert_mismatch",
+    });
+    f.experts.putDeployment({ ...deployment, repositories: [] });
+    assert.throws(() => resolveGitLabIssueRepositoryUrl(f.experts, mapping(42)), {
+      message: "repository_mapping_repository_missing",
+    });
+  } finally {
+    f.close();
+  }
+});
+
 function processor(
   f: ReturnType<typeof runtimeFixture>,
   apiResult: GitLabIssueApiIssue | Error,
-  config = loadGitLabIssueIntegrationConfig(envFor()),
+  config = loadConfig(envFor()),
 ) {
   const fakeApi = {
     async getIssue() {
@@ -198,7 +266,7 @@ test("processor records ignored unmapped or unlabelled Issues without creating W
   const f = runtimeFixture();
   try {
     enqueue(f, f.payload);
-    const unmappedConfig = loadGitLabIssueIntegrationConfig(envFor([mapping(99)]));
+    const unmappedConfig = loadConfig(envFor([mapping(99)]));
     assert.equal(await processor(f, currentIssue(), unmappedConfig).processNext(2000), true);
     assert.equal(f.inbox.getStats().ignored, 1);
     const unlabelled = currentIssue({ labels: [] });
@@ -253,7 +321,7 @@ test("admin-safe inbox summaries omit raw webhook payload and fingerprint", () =
 test("lifecycle sync publishes only mapped GitLab WorkItems and is idempotent through publisher outbox", async () => {
   const f = runtimeFixture();
   try {
-    const config = loadGitLabIssueIntegrationConfig(envFor());
+    const config = loadConfig(envFor());
     const context = { instanceUrl: config.projects[0]!.instanceUrl, mapping: config.projects[0]!.mapping };
     f.ingestion.handleEligibleIssue(f.payload, context, 1000);
     const calls: string[] = [];

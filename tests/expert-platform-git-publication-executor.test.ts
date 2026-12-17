@@ -358,3 +358,64 @@ test("publication push credential stays out of argv, result, and error text", as
     else process.env.PUBLICATION_TEST_TOKEN = previous;
   }
 });
+
+test("publication push permits HTTP token auth only for .localhost self-hosted GitLab", async () => {
+  const previous = process.env.PUBLICATION_TEST_TOKEN;
+  process.env.PUBLICATION_TEST_TOKEN = "local-gitlab-token";
+  try {
+    const commitSha = "a".repeat(40);
+    const branchName = "tsh/work/http-a1";
+    let lsRemoteCalls = 0;
+    let sawToken = false;
+    const result = await pushGitPublication({
+      workspacePath: "/tmp/repo",
+      repositoryUrl: "http://gitlab.localhost:8929/root/project.git",
+      branchName,
+      branchPrefix: "tsh/",
+      defaultBranch: "main",
+      protectedBranches: ["main"],
+      commitSha,
+      allowedPushRemote: "origin",
+      credentialRef: "publish-token",
+      credentials: { "publish-token": { type: "https-token", tokenEnv: "PUBLICATION_TEST_TOKEN" } },
+      runGit: async (_cwd, args, env) => {
+        sawToken ||= env.EXPERT_GIT_HTTP_TOKEN === "local-gitlab-token";
+        if (args.includes("ls-remote")) {
+          lsRemoteCalls += 1;
+          return {
+            stdout: lsRemoteCalls === 1 ? "" : `${commitSha} refs/heads/${branchName}`,
+            stderr: "",
+            code: 0,
+          };
+        }
+        if (args.includes("push")) return { stdout: "", stderr: "", code: 0 };
+        throw new Error("unexpected git command");
+      },
+      skipLocalRepositoryValidationForTest: true,
+    });
+    assert.equal(result.status, "pushed");
+    assert.equal(sawToken, true);
+    assert.equal(lsRemoteCalls, 2);
+    await assert.rejects(
+      () =>
+        pushGitPublication({
+          workspacePath: "/tmp/repo",
+          repositoryUrl: "http://example.com/root/project.git",
+          branchName,
+          branchPrefix: "tsh/",
+          defaultBranch: "main",
+          protectedBranches: ["main"],
+          commitSha,
+          allowedPushRemote: "origin",
+          credentialRef: "publish-token",
+          credentials: { "publish-token": { type: "https-token", tokenEnv: "PUBLICATION_TEST_TOKEN" } },
+          runGit: async () => ({ stdout: "", stderr: "", code: 0 }),
+          skipLocalRepositoryValidationForTest: true,
+        }),
+      /PUBLICATION_CREDENTIAL_UNAVAILABLE/,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.PUBLICATION_TEST_TOKEN;
+    else process.env.PUBLICATION_TEST_TOKEN = previous;
+  }
+});

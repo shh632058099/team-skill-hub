@@ -1,79 +1,111 @@
 # GitLab CE 11.11.8 Issues Adapter — Live Acceptance
 
-**Status: BLOCKED — live acceptance has not been run.**
+**Status: PARTIAL PASS — live Issue ingestion, REST API publishing, source lifecycle, and Hub-owned MR API creation verified against GitLab CE 11.11.8. Full Worker-driven execution through branch push and MR publication remains blocked by the sandbox model backend.**
 
-The implementation has deterministic mocked-API coverage. It has not been connected to a GitLab CE 11.11.8 sandbox, and the checked-in webhook fixtures are provisional historical-shape fixtures rather than captures from a live 11.11.8 instance. Do not treat the mock suite as proof of compatibility with that exact release.
+## Isolated test environment
 
-## Required sandbox prerequisites
+- Image: `gitlab/gitlab-ce:11.11.8-ce.0`
+- Container: `skillhub-gitlab-11118`
+- Version API: `{"version":"11.11.8","revision":"1d18d065069"}`
+- Local GitLab URL: `http://localhost:8929`
+- Test project: `root/skillhub-issue-adapter-test` (project ID `1`, private)
+- Dedicated service account: `skillhub-issues-bot` (non-admin, project Maintainer)
+- Hub test process: source branch build on port `8082`, isolated runtime DB and data directory under `/tmp/skillhub-gitlab-11118`
+- GitLab Hook destination: `http://172.17.0.1:8082/api/integrations/gitlab/issues/webhook`
 
-Use a dedicated, disposable GitLab Community Edition instance reporting exactly `11.11.8`, a dedicated test project, and a dedicated integration service account. Do not point this acceptance at production projects or reuse the repository-sync `GITLAB_TOKEN` / `GITLAB_WEBHOOK_TOKEN` credentials.
+The GitLab container publishes only on `127.0.0.1`. GitLab data uses three dedicated Docker volumes. No production GitLab project or repository-sync credential was used. The API token and Hook secret are separate; credentials are stored in mode-0600 files under `/tmp/skillhub-gitlab-11118` and are intentionally not recorded here.
 
-Required Hub-side configuration:
+Since the original Issue acceptance run, GitLab MR REST operations have been moved to a Hub-side executor using the same `GITLAB_TOKEN` as Issue REST operations. Worker-side Change Request claims now exclude GitLab; Worker retains only Git branch push with the existing repository Git credential. A Worker was subsequently registered for the live sandbox, but the Issue-triggered WorkItem could not complete agent execution: its DAG exhausted retries with `MODEL_REQUEST_FAILED`. The Hub MR executor was therefore verified separately using a prepared sandbox branch; this proves Hub token/origin/API handling and durable MR recording, but not the complete Worker-driven branch-push-to-MR path.
 
-- `EXPERT_RUNTIME_DB` configured and available to the Hub.
-- `GITLAB_ISSUE_INSTANCE_URL` set to the sandbox origin (scheme + host + optional port; no path prefix).
-- `GITLAB_ISSUE_WEBHOOK_TOKEN` set to a new random secret used only by the Issue Hook.
-- `GITLAB_ISSUE_API_TOKEN` set to the dedicated service-account token with permission to read project Issues, list/create Issue Notes, and update Issue labels.
-- `GITLAB_ISSUE_PROJECT_MAPPINGS` containing exactly the sandbox project ID and the intended service principal, scope, Expert, workflow, deployment, and repository mapping.
+The Hub MR executor is now configured independently of the optional Issues Adapter. Its allowlisted origin is derived from active Expert Deployment repositories whose publication policy grants `create-change-request`; it no longer requires an Issue project mapping or webhook secret. This is a code-level configuration change and has automated coverage, but the Docker-container network path and a fresh live Worker-driven end-to-end run remain unverified.
 
-Never paste credentials into this document, test fixtures, command history, logs, or screenshots. The Admin status endpoint must only expose configured/not-configured state, never credential values. Failed Outbox events may be retried only through the existing Admin-authenticated retry endpoint; retries re-read the Issue and reconcile Note markers / labels before applying side effects.
+## Hub-owned Merge Request API smoke test (Task 8)
 
-## Live compatibility checks
+A live smoke test exercised the Hub executor against the same GitLab CE 11.11.8 project after the Task 8 ownership change:
 
-1. Confirm the instance version from the GitLab UI and, where available, `GET /api/v4/version`. Record the returned version and revision in the acceptance result below.
-2. Configure the project Webhook URL as `https://<hub-host>/api/integrations/gitlab/issues/webhook`, use the dedicated `GITLAB_ISSUE_WEBHOOK_TOKEN`, and enable **Issue events** only.
-3. Capture sanitized Issue Hook payloads for `open`, `update`, `close`, and `reopen`. Preserve the actual 11.11.8 field names and header set; redact user identity and project-specific content. Replace the provisional fixtures only with captures from this exact server version.
-4. Verify API v4 requests and responses against the same server:
-   - `GET /api/v4/projects/:project_id/issues/:issue_iid`
-   - `GET /api/v4/projects/:project_id/issues/:issue_iid/notes`
-   - `POST /api/v4/projects/:project_id/issues/:issue_iid/notes`
-   - `PUT /api/v4/projects/:project_id/issues/:issue_iid` with the complete comma-separated `labels` value.
-5. Confirm response fields used by the adapter: global Issue `id`, project-local `iid`, `project_id`, `title`, `description`, `state`, `updated_at`, `web_url`, and `labels` as strings.
-6. Verify that `PRIVATE-TOKEN` is accepted by this exact server release and that the configured token can perform all four operations without administrator privileges.
+- Prepared branch: `tsh/hub-api-mr-smoke-4`, based on `main`, with commit `58768ae4959a784460ac011c28a90e03c4d99ad4`.
+- Hub executor used the configured `GITLAB_TOKEN` and created MR `!1` targeting `main`.
+- GitLab returned `http://localhost:8929/root/skillhub-issue-adapter-test/merge_requests/1`; the durable `work_change_requests` row reached `created`, provider `gitlab`, external ID `1`, and stored the same URL.
+- This exposed a GitLab 11.11.8 compatibility difference: its MR URL omits the modern `/-/` path segment. The repository/commit validation now accepts both the modern path and the legacy 11.x path, while still requiring the exact repository path and MR ID. A regression test covers the legacy URL.
+- The API smoke test proves Hub-side token use and durable MR creation. It does not prove a full WorkItem's Worker branch push and subsequent Hub MR creation, because the live agent task failed before code execution with `MODEL_REQUEST_FAILED`.
 
-## End-to-end scenario
+## Live 11.11.8 payload findings
 
-1. Create a sandbox Issue with ordinary user labels and the configured trigger label (default `skillhub-run`).
-2. Confirm one Issue Hook is durably accepted and exactly one WorkItem is created with the mapped principal, scope, Expert, workflow, deployment, and repository.
-3. Redeliver the same Hook and confirm no second WorkItem or attempt is created.
-4. Edit title/description and labels while the WorkItem exists; confirm the same WorkItem receives a new source observation.
-5. Observe lifecycle status labels and Notes. Confirm the trigger label and every unrelated user label remain present.
-6. Complete a sandbox task that produces at least two MRs, then confirm the final Note includes all MR URLs, verification results, and the current Review outcome.
-7. Remove the trigger label and separately close/reopen Issues during execution. Confirm source reconciliation is delegated to WorkOrchestrator and no direct WorkItem status mutation occurs in the adapter.
-8. Confirm no operation automatically closes the GitLab Issue.
+The actual 11.11.8 Issue Hook body contains top-level `event_type`, `labels`, `changes`, and `repository`. The Issue fields are in `object_attributes`, but `labels` is top-level in the captured 11.11.8 payload (not `object_attributes.labels`). This differs from the original provisional fixtures.
 
-## Failure and recovery matrix
+The adapter now accepts both top-level and nested `labels`. The processor still fetches the current Issue through REST before applying observations, then normalizes the API response into the internal adapter shape. The checked-in fixtures `issue-hook-opened.json`, `issue-hook-updated.json`, `issue-hook-closed.json`, and `issue-hook-reopened.json` are sanitized captures based on this live 11.11.8 payload structure.
 
-- Invalid `X-Gitlab-Token` → HTTP 401; no Inbox row.
-- Non-Issue event → acknowledged as ignored; no WorkItem.
-- Unmapped project or missing trigger label → ignored; no WorkItem.
-- Revoked API token (401/403) → terminal failed Inbox event with redacted diagnostics.
-- 429, 5xx, network timeout → retryable Inbox/Outbox event with bounded backoff.
-- Duplicate and out-of-order Hook deliveries → one WorkItem; processor re-fetches the current Issue before recording an observation.
-- Label removal / Issue closure → terminal source observation and WorkOrchestrator reconciliation.
-- Process restart with Inbox/Outbox work in flight → recover and retry without duplicate Notes.
-- Admin status response → no API token, webhook secret, raw webhook payload, or fingerprint disclosure.
+## Live API and webhook results
+
+Verified against this instance:
+
+- `GET /api/v4/version` returned version `11.11.8`, revision `1d18d065069`.
+- `POST /api/v4/projects/1/hooks` created the Issue Hook successfully.
+- `GET /api/v4/projects/1/issues/:iid` and `GET .../notes` succeeded with the dedicated bot's `PRIVATE-TOKEN`.
+- `POST .../notes` successfully created SkillHub Notes.
+- `PUT .../issues/:iid` successfully updated the complete comma-separated label set and Issue state (`state_event=close` / `reopen`).
+- Captured 13 webhook deliveries: the first `open` delivery returned HTTP 403 because the isolated Hub test listener initially did not allow the Docker bridge Host; after adding `SKILL_HUB_ALLOWED_HOSTS=172.17.0.1`, all 12 subsequent deliveries returned HTTP 202.
+- A request with a missing/invalid `X-Gitlab-Token` returned HTTP 401 and was not enqueued.
+
+## WorkSource lifecycle results
+
+### Issue 1 — open, update, close, reopen
+
+- Added ordinary labels `bug`, `customer-label` and trigger label `skillhub-run`.
+- Hub created exactly one WorkItem using the configured bot principal, scope, Expert `ota`, workflow `gitlab-issues`, deployment `ota-default`, and repository `gitlab-issue-test-repo`.
+- Dynamic DAG initialization created the first WorkAttempt and task. The task did not execute because no Worker was registered for this isolated test deployment.
+- Hub published `skillhub-running` and an execution-start Note.
+- Closing the Issue generated a terminal source observation; WorkOrchestrator cancelled the WorkItem. Hub published `skillhub-cancelled` and a result Note. The GitLab Issue itself remained closed only because the test explicitly closed it; Hub did not close it.
+- Hub's own status-label update generated a follow-up Issue Hook. Before the fix this exposed `WORK_ALREADY_TERMINAL` and left one historical failed Inbox event. Task 7 fixed this at the WorkSource update boundary and WorkOrchestrator's source-observation pre-claim guard. The pending observation was reconciled as `noop`; subsequent post-terminal update events succeeded without changing the cancelled WorkItem.
+- Reopening the GitLab Issue generated an accepted `reopen` Hook. In v1, a terminal WorkItem remains terminal: the reopen observation is recorded as `noop`, and `skillhub-cancelled` remains. Reopening does **not** automatically restart a cancelled WorkItem. This is an explicit lifecycle limitation requiring a separate product decision if automatic restart is desired.
+
+### Issue 2 — trigger-label removal
+
+- Created a second Issue with `bug`, `customer-label`, and `skillhub-run`; Hub created a second WorkItem.
+- Removed only `skillhub-run` through the GitLab API.
+- The WorkItem was cancelled through WorkSource / WorkOrchestrator reconciliation.
+- Hub added `skillhub-cancelled`; the user labels `bug` and `customer-label` remained, and the removed trigger label was not re-added.
+- The Hook generated by Hub's own cancellation-label update was accepted and reconciled as a no-op after the terminal-source fix.
+
+## Failure and recovery observations
+
+| Scenario                                                            | Result                                                                                                                             |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| Invalid Hook token                                                  | Live HTTP 401                                                                                                                      |
+| Docker bridge Host not allowlisted                                  | Initial live HTTP 403; fixed in isolated Hub config                                                                                |
+| Issue open/update/close/reopen Hooks                                | Live HTTP 202 after Host allowlist fix                                                                                             |
+| Issue API read / create Note / update labels                        | Live API success                                                                                                                   |
+| Duplicate and out-of-order delivery                                 | Deterministic tests pass; exact live redelivery not separately exercised                                                           |
+| Terminal status-label feedback Hook                                 | Initially exposed `WORK_ALREADY_TERMINAL`; fixed and re-tested live                                                                |
+| Trigger-label removal                                               | Live cancellation and label preservation verified                                                                                  |
+| Reopen after terminal cancellation                                  | Live Hook succeeds; WorkItem deliberately remains cancelled                                                                        |
+| Revoked API token, 429/5xx, process restart with in-flight delivery | Not live-tested                                                                                                                    |
+| Worker registration                                                 | Live Worker registered and reported online                                                                                         |
+| Agent execution / build / test / Review                             | Not completed; Issue-triggered WorkItem blocked after `MODEL_REQUEST_FAILED` and `DAG_RETRY_LIMIT_REACHED`                         |
+| Hub-owned MR REST creation                                          | Live MR `!1` created and durably recorded using Hub `GITLAB_TOKEN`; Worker-driven end-to-end branch publication remains unverified |
+
+One failed Inbox row is retained as historical evidence of the pre-fix live failure. All new events after the fix succeeded. No test data or historical failure was rewritten to make the counters appear clean.
 
 ## Deterministic local regression
 
-Run the dedicated end-to-end test and then the repository check suite:
-
 ```bash
-node --import tsx --test tests/gitlab-issue-e2e.test.ts
+node --import tsx --test tests/gitlab-issue-adapter.test.ts tests/gitlab-issue-webhook.test.ts tests/gitlab-issue-ingestion.test.ts tests/gitlab-issue-e2e.test.ts tests/work-source-adapter.test.ts tests/expert-platform-gitlab-change-request-executor.test.ts
 npm run check
 ```
 
-The end-to-end test uses a mocked GitLab API. It verifies the full Hook → Inbox → WorkSource → WorkOrchestrator → Note/label publishing path, but does not replace the live checks above.
+The E2E test uses a mocked GitLab API for deterministic CI. The fixture payloads are now based on sanitized captures from the live 11.11.8 instance.
 
 ## Acceptance result
 
-| Field | Result |
-|---|---|
-| GitLab version | Not available — sandbox not supplied |
-| GitLab revision | Not available |
-| Sandbox project ID | Not available |
-| Live webhook captures | Not captured |
-| Live REST API checks | Not run |
-| Full lifecycle / multiple MR links | Mocked E2E only |
-| Failure / restart cases | Deterministic tests only |
-| Overall | **BLOCKED pending dedicated GitLab CE 11.11.8 sandbox and credentials** |
+| Field                                             | Result                                                                                                                                              |
+| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| GitLab version / revision                         | `11.11.8` / `1d18d065069`                                                                                                                           |
+| Sandbox project                                   | `root/skillhub-issue-adapter-test` / ID `1`                                                                                                         |
+| Live webhook actions                              | `open`, `update`, `close`, `reopen`                                                                                                                 |
+| Live webhook delivery                             | 12/12 post-fix deliveries returned HTTP 202; one initial 403 resolved                                                                               |
+| REST API / Note / Label publishing                | Verified live                                                                                                                                       |
+| WorkItem creation / Dynamic DAG initialization    | Verified live, one WorkItem per Issue                                                                                                               |
+| Close / trigger-label removal / terminal feedback | Verified live, including no-op reconciliation after fix                                                                                             |
+| Reopen semantics                                  | Hook accepted; cancelled WorkItem stays terminal (v1 limitation)                                                                                    |
+| Worker execution / MR links                       | Worker registered; full WorkItem execution blocked by `MODEL_REQUEST_FAILED`; Hub API smoke created MR `!1`                                         |
+| Overall                                           | **PARTIAL PASS — Issue adapter/lifecycle and Hub MR API verified; full Worker-driven execution/publication remains pending model-backend recovery** |

@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
+import { isLocalHttpGitRepositoryUrl } from "./source-repository.js";
 import os from "node:os";
 
 export type GitCredentialConfig =
@@ -283,7 +284,10 @@ export async function prepareRepositoryWorkspace(
         if (!input.url.startsWith("git@")) throw new Error("SOURCE_REPOSITORY_CREDENTIAL_TYPE_MISMATCH");
         env.GIT_SSH_COMMAND = sshCommand(credential.path);
       } else {
-        if (!input.url.startsWith("https://") || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(credential.tokenEnv)) {
+        if (
+          (!input.url.startsWith("https://") && !isLocalHttpGitRepositoryUrl(input.url)) ||
+          !/^[A-Za-z_][A-Za-z0-9_]*$/.test(credential.tokenEnv)
+        ) {
           throw new Error("SOURCE_REPOSITORY_CREDENTIAL_TYPE_MISMATCH");
         }
         const token = process.env[credential.tokenEnv];

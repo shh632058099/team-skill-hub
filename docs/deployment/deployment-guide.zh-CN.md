@@ -2,7 +2,6 @@
 
 面向管理员和运维人员的中文主文档，覆盖首次部署、GitHub/GitLab 配置、升级、备份恢复和灾备。
 
-
 ## Team Skill Hub 管理员部署指南
 
 本文给平台管理员一条从“拿到源码”到“团队成员可用”的最短部署路径。完整 GitHub/GitLab、安全、Knowledge、Webhook 和运维细节请继续参考 `deployment-guide.zh-CN.md`。
@@ -323,7 +322,6 @@ v0.1.0 -> 当前发布
 - Release / Registry 验收：`release-guide.md`
 - 备份、恢复和生产验收以本部署主文档为准；仍待实现事项见 `../repository/project-plan.md`。
 
-
 ## GitHub Hub + 公司内部 GitLab Skills 部署指南
 
 ### 1. 目标拓扑
@@ -372,20 +370,25 @@ Skill 仓库访问使用只读 SSH Deploy Key。不要给 Hub 写权限。
 
 绝不要把私钥、GitLab Token、API Key 或生成后的环境配置文件提交到 GitHub。仓库已忽略 `secrets/` 和 `.env`。
 
-### 2.1 GitLab Issues Adapter（可选）
+### 2.1 GitLab Merge Request 创建（独立于 Issues Adapter）
+
+GitLab MR 创建是 Hub 的通用代码交付能力，不依赖 GitLab Issues Adapter 是否启用。Hub 会扫描**启用中的 Expert Deployment**，仅将其仓库 `publicationPolicy.permissions` 明确包含 `create-change-request` 的 GitLab 仓库作为 MR API 目标，并从仓库 URL 推导 API Origin。
+
+配置 Hub 环境变量 `GITLAB_TOKEN`（具备目标仓库 MR API 权限）。Worker 仍只使用仓库自身的 Git 凭据推送分支；GitLab REST API Token 只保留在 Hub，不会进入 Worker。当前单 Token 模型只允许一个 GitLab Origin：如果具有 MR 权限的启用仓库分属多个 GitLab 实例，Hub 会 fail-closed，不会向多个实例尝试发送同一个 Token。若 Issues Adapter 同时启用，其映射 Origin 也必须与 MR Origin 一致；不一致时仅禁用 MR Executor，Issue 集成不受影响。
+
+### 2.2 GitLab Issues Adapter（可选）
 
 GitLab Issue Hook 与现有仓库同步 Webhook 相互独立。启用后，Hub 接收 Issue Hook，将符合触发标签的 Issue 映射为 WorkItem，并通过现有 WorkSource / Dynamic DAG 执行；执行状态、验证结果、Review 结论和 MR 链接会回写到 Issue。
 
-在 `.env` 中配置同一个 GitLab 实例下的一个或多个项目映射：
+在 `.env` 中配置项目映射。Hub 会根据每条映射的 `deploymentId`、`repositoryId`，从对应 Expert Deployment 的仓库 URL 自动推导 Issue API 地址，无需再单独配置实例 URL：
 
 ```dotenv
-GITLAB_ISSUE_INSTANCE_URL=https://gitlab.example.com
 GITLAB_ISSUE_WEBHOOK_TOKEN=<与仓库Webhook不同的随机密钥>
-GITLAB_ISSUE_API_TOKEN=<具备Issue读取、标签更新和评论权限的服务账号Token>
-GITLAB_ISSUE_PROJECT_MAPPINGS=[{"projectId":42,"triggerLabel":"skillhub-run","principalId":"gitlab-issues-bot","scope":"team","expertId":"ota","workflowId":"dynamic-dag","deploymentId":"ota-default","repositoryId":"ota-repo","credentialRef":"GITLAB_ISSUE_API_TOKEN"}]
+GITLAB_TOKEN=<Hub 使用的 GitLab API 服务账号 Token>
+GITLAB_ISSUE_PROJECT_MAPPINGS=[{"projectId":42,"triggerLabel":"skillhub-run","principalId":"gitlab-issues-bot","scope":"team","expertId":"ota","workflowId":"dynamic-dag","deploymentId":"ota-default","repositoryId":"ota-repo"}]
 ```
 
-映射由 Hub 管理，不接受 Webhook Payload 覆盖 Principal、Expert、Workflow 或 Repository。`credentialRef` 只填写环境变量名，Token 本身不会通过 Admin API 返回。多个项目使用不同 API Token 时，为每个映射指定不同的 `credentialRef`，并在运行环境中设置对应变量。
+映射由 Hub 管理，不接受 Webhook Payload 覆盖 Principal、Expert、Workflow 或 Repository。所有项目共用 Hub 环境变量 `GITLAB_TOKEN`，Token 本身不会通过 Admin API 返回。Issue API 与 MR API 共用该 Token；MR 创建即使在未启用 Issues Adapter 时也可独立工作。Webhook 验证密钥仍独立配置，且不得与 `GITLAB_TOKEN` 相同。
 
 在 GitLab 项目 Webhooks 中配置：
 
@@ -839,7 +842,6 @@ External transport  HTTPS reverse proxy
 
 这种方式可以让 Hub 软件生命周期与公司内部 Skill 内容和凭据完全解耦。
 
-
 ## Upgrade Guide
 
 ### Server upgrade
@@ -861,15 +863,15 @@ SessionStart 时客户端可能提示存在新版本。检查带缓存并且 fai
 
 Linux/macOS/WSL：
 
-~~~bash
+```bash
 ~/.team-skill-hub/bin/team-skill-hub-client upgrade
-~~~
+```
 
 Windows PowerShell：
 
-~~~powershell
+```powershell
 & "$HOME\.team-skill-hub\bin\team-skill-hub-client.ps1" upgrade
-~~~
+```
 
 如果是 required update，升级成功后需要重启 Codex/Claude Code，再继续依赖新版 Client Integration 的操作。升级会保留 Hub URL、server name、API Key 环境变量名称、实际解析后的 `CODEX_HOME` / `CLAUDE_CONFIG_DIR`、managed guidance、生命周期 hooks 和自动 Knowledge 偏好。
 
@@ -885,10 +887,10 @@ Admin Sessions 会显示 Hook Runtime 状态：
 
 Client Event schema discovery:
 
-~~~tex
+```tex
 GET /client-events/schema
 GET /api/v1/client-events/schema
-~~~
+```
 
 Unknown explicit schema versions are rejected rather than silently reinterpreted.
 
@@ -910,13 +912,12 @@ Client rollback：
 
 Before production upgrade:
 
-~~~bash
+```bash
 npm run check
 npm run ci:evaluate -- --path <critical-repository>
-~~~
+```
 
 Also parse/visit Admin UI and run a representative MCP call.
-
 
 ## Backup and Restore
 
@@ -928,11 +929,11 @@ Backups include a schema-versioned manifest containing file path, size, and SHA-
 
 ### Create a backup
 
-~~~bash
+```bash
 npm run backup:data -- \
   --out /backup/team-skill-hub/2026-09-30 \
   --data-dir ./data
-~~~
+```
 
 If `--data-dir` is omitted, `DATA_DIR` or `./data` is used.
 
@@ -946,12 +947,12 @@ The destination:
 
 Always verify first:
 
-~~~bash
+```bash
 npm run restore:data -- \
   --backup /backup/team-skill-hub/2026-09-30 \
   --data-dir ./data \
   --verify-only
-~~~
+```
 
 Verification checks the manifest and SHA-256 integrity without replacing data.
 
@@ -959,12 +960,12 @@ Verification checks the manifest and SHA-256 integrity without replacing data.
 
 Stop the Hub before a real restore.
 
-~~~bash
+```bash
 npm run restore:data -- \
   --backup /backup/team-skill-hub/2026-09-30 \
   --data-dir ./data \
   --force
-~~~
+```
 
 The restore implementation stages data and preserves the previous data directory when replacement is required. The CLI reports `previousDataDir` when available.
 
@@ -980,7 +981,6 @@ The restore implementation stages data and preserves the previous data directory
 ### Scheduling
 
 For production, schedule backups outside `DATA_DIR` and copy them to independent storage. Retention of backups should be longer than ordinary JSONL observability retention.
-
 
 ## Disaster Recovery
 
@@ -1013,7 +1013,7 @@ Read/search operations can continue from the last validated active revision. Pub
 
 ### Recovery order
 
-~~~tex
+```tex
 configuration + secrets
  -> service runtime
  -> DATA_DIR restore
@@ -1022,7 +1022,7 @@ configuration + secrets
  -> health checks
  -> Evaluation
  -> client traffic
-~~~
+```
 
 ### Required verification
 

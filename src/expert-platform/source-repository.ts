@@ -17,6 +17,22 @@ export function sourceRepositoryId(url: string, branch: string): string {
   return `repo-${createHash("sha256").update(`${url.trim()}\n${branch.trim()}`).digest("hex").slice(0, 20)}`;
 }
 
+export function isLocalHttpGitRepositoryUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "http:" &&
+      url.hostname.toLowerCase().endsWith(".localhost") &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeSourceRepository(input: SourceRepositoryInput): ExpertSourceRepository {
   const url = input.url.trim();
   const branch = input.branch.trim();
@@ -25,11 +41,20 @@ export function normalizeSourceRepository(input: SourceRepositoryInput): ExpertS
   }
   const httpsUrl = /^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[A-Za-z0-9._/-]+(?:\.git)?$/i.test(url);
   const sshUrl = /^git@[A-Za-z0-9.-]+:[A-Za-z0-9._/-]+(?:\.git)?$/i.test(url);
-  if (!httpsUrl && !sshUrl) throw new Error("INVALID_SOURCE_REPOSITORY_URL");
+  const localHttpUrl =
+    isLocalHttpGitRepositoryUrl(url) &&
+    /^http:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?\/[A-Za-z0-9._/-]+(?:\.git)?$/i.test(url);
+  if (!httpsUrl && !sshUrl && !localHttpUrl) throw new Error("INVALID_SOURCE_REPOSITORY_URL");
   const host = httpsUrl
     ? url.slice("https://".length).split("/")[0]?.split(":")[0]
-    : url.slice("git@".length).split(":")[0];
-  if (!host || host.toLowerCase() === "localhost" || host.toLowerCase().endsWith(".localhost") || isIP(host) !== 0) {
+    : localHttpUrl
+      ? new URL(url).hostname
+      : url.slice("git@".length).split(":")[0];
+  if (
+    !host ||
+    (!localHttpUrl &&
+      (host.toLowerCase() === "localhost" || host.toLowerCase().endsWith(".localhost") || isIP(host) !== 0))
+  ) {
     throw new Error("INVALID_SOURCE_REPOSITORY_URL");
   }
   if (url.includes("..") || /(^|\/)\.(?:\/|$)/.test(url)) throw new Error("INVALID_SOURCE_REPOSITORY_URL");

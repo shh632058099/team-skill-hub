@@ -53,7 +53,7 @@ function parseRepositoryTarget(repositoryUrl: string): RepositoryTarget {
       throw new Error("CHANGE_REQUEST_REPOSITORY_INVALID");
     }
     host = parsed.hostname;
-    origin = `https://${parsed.host}`;
+    origin = `${parsed.protocol === "http:" ? "http" : "https"}://${parsed.host}`;
     projectPath = parsed.pathname.replace(/^\/+/, "");
   } else {
     const ssh = /^git@([^:]+):(.+)$/.exec(value);
@@ -77,6 +77,35 @@ function providerForTarget(target: RepositoryTarget): "github" | "gitlab" {
   throw new Error("CHANGE_REQUEST_PROVIDER_UNSUPPORTED");
 }
 
+export function isEquivalentGitLabOrigin(configuredOrigin: string, advertisedUrl: string): boolean {
+  try {
+    const configured = new URL(configuredOrigin);
+    const advertised = new URL(advertisedUrl);
+    if (
+      (configured.protocol !== "http:" && configured.protocol !== "https:") ||
+      (advertised.protocol !== "http:" && advertised.protocol !== "https:") ||
+      configured.username ||
+      configured.password ||
+      advertised.username ||
+      advertised.password ||
+      configured.pathname !== "/" ||
+      configured.search ||
+      configured.hash
+    ) {
+      return false;
+    }
+    if (configured.origin === advertised.origin) return true;
+    return (
+      configured.hostname.toLowerCase().endsWith(".localhost") &&
+      advertised.hostname.toLowerCase() === "localhost" &&
+      configured.protocol === advertised.protocol &&
+      configured.port === advertised.port
+    );
+  } catch {
+    return false;
+  }
+}
+
 function assertChangeRequestResultMatchesTarget(
   target: RepositoryTarget,
   result: Pick<ChangeRequestResult, "provider" | "externalId" | "url">,
@@ -91,17 +120,29 @@ function assertChangeRequestResultMatchesTarget(
   } catch {
     throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
   }
-  if (url.hostname.toLowerCase() !== target.host) throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+  const originMatches =
+    expectedProvider === "gitlab"
+      ? isEquivalentGitLabOrigin(target.origin, url.origin)
+      : url.hostname.toLowerCase() === target.host;
+  if (!originMatches) throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
   const actualPath = decodeURIComponent(url.pathname).replace(/\/+$/, "");
-  const expectedPath =
+  const expectedPaths =
     expectedProvider === "github"
-      ? `/${target.projectPath}/pull/${externalId}`
-      : `/${target.projectPath}/-/merge_requests/${externalId}`;
-  if (actualPath !== expectedPath) throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+      ? [`/${target.projectPath}/pull/${externalId}`]
+      : [
+          `/${target.projectPath}/-/merge_requests/${externalId}`,
+          // GitLab 11.x predates the /-/ route prefix used by newer GitLab releases.
+          `/${target.projectPath}/merge_requests/${externalId}`,
+        ];
+  if (!expectedPaths.includes(actualPath)) throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
 }
 
 export function changeRequestProviderIdForRepositoryUrl(repositoryUrl: string): "github" | "gitlab" {
   return providerForTarget(parseRepositoryTarget(repositoryUrl));
+}
+
+export function changeRequestRepositoryOriginForUrl(repositoryUrl: string): string {
+  return parseRepositoryTarget(repositoryUrl).origin;
 }
 
 export function assertChangeRequestResultMatchesRepository(
@@ -244,13 +285,15 @@ export class GitHubChangeRequestProvider implements ChangeRequestProvider {
 
 export class GitLabChangeRequestProvider implements ChangeRequestProvider {
   private readonly target: RepositoryTarget;
+  private readonly apiToken: string;
 
   constructor(
     repositoryUrl: string,
-    private readonly credentials: CredentialMap,
+    apiToken: string,
     private readonly fetchImpl: FetchLike = fetch,
   ) {
     this.target = parseRepositoryTarget(repositoryUrl);
+    this.apiToken = required(apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
   }
 
   private async request(url: string, token: string, init: RequestInit): Promise<Response> {
@@ -280,7 +323,7 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
   }
 
   async create(input: CreateChangeRequestInput): Promise<ChangeRequestResult> {
-    const token = resolveToken(this.credentials, input.credentialGrantRef);
+    const token = this.apiToken;
     const project = encodeURIComponent(this.target.projectPath);
     const mrUrl = `${this.target.origin}/api/v4/projects/${project}/merge_requests`;
     let response = await requestWithUnknownOutcome(() =>
@@ -339,13 +382,36 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
   }
 }
 
+export function createHubGitLabChangeRequestProvider(
+  repositoryUrl: string,
+  instanceOrigin: string,
+  apiToken: string,
+  fetchImpl: FetchLike = fetch,
+): ChangeRequestProvider {
+  const allowedOrigin = new URL(required(instanceOrigin, "GITLAB_INSTANCE_ORIGIN_INVALID")).origin;
+  let repositoryOrigin: string;
+  try {
+    if (changeRequestProviderIdForRepositoryUrl(repositoryUrl) !== "gitlab") {
+      throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+    }
+    repositoryOrigin = changeRequestRepositoryOriginForUrl(repositoryUrl);
+  } catch {
+    throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+  }
+  if (repositoryOrigin !== allowedOrigin) throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+  return new GitLabChangeRequestProvider(
+    repositoryUrl,
+    required(apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE"),
+    fetchImpl,
+  );
+}
+
 export function createGitChangeRequestProvider(
   repositoryUrl: string,
   credentials: CredentialMap,
   fetchImpl: FetchLike = fetch,
 ): ChangeRequestProvider {
   const provider = changeRequestProviderIdForRepositoryUrl(repositoryUrl);
-  return provider === "github"
-    ? new GitHubChangeRequestProvider(repositoryUrl, credentials, fetchImpl)
-    : new GitLabChangeRequestProvider(repositoryUrl, credentials, fetchImpl);
+  if (provider === "gitlab") throw new Error("GITLAB_CHANGE_REQUEST_MUST_RUN_IN_HUB");
+  return new GitHubChangeRequestProvider(repositoryUrl, credentials, fetchImpl);
 }

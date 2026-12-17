@@ -502,3 +502,82 @@ test("resume fences pending terminal source before a blocked Work can resume", (
     f.close();
   }
 });
+
+test("source updates received after terminal Work are recorded as noop without claiming or changing terminal state", () => {
+  const f = fixture();
+  try {
+    const initial = f.ingestion.submit(
+      adapter,
+      { key: "demo-terminal-replay" },
+      { sourceScope: "scope-a" },
+      { principalId: "alice", scope: "team-a" },
+      1000,
+    );
+    const cancelled = f.ingestion.update(
+      adapter,
+      initial.work.workItemId,
+      { state: "terminal", fingerprint: "terminal:demo-terminal-replay" },
+      { sourceScope: "scope-a" },
+      { principalId: "alice", scope: "team-a" },
+      2000,
+    );
+    assert.equal(cancelled.work.status, "cancelled");
+
+    const lateObservation = f.work.recordSourceObservation(
+      {
+        workItemId: initial.work.workItemId,
+        sourceType: "demo",
+        sourceScope: "scope-a",
+        sourceRef: "demo-terminal-replay",
+        state: "terminal",
+        fingerprint: "terminal:demo-terminal-replay:late-pending-observation",
+        observedAt: 2500,
+      },
+      2500,
+    );
+    const lateReconciled = f.orchestrator.reconcileSourceObservation(
+      lateObservation.observationId,
+      "alice",
+      "team-a",
+      2600,
+    );
+    assert.equal(lateReconciled.work.status, "cancelled");
+    assert.equal(f.work.getSourceObservation(lateObservation.observationId).reconciliationAction, "noop");
+
+    const replay = f.ingestion.update(
+      adapter,
+      initial.work.workItemId,
+      { state: "terminal", fingerprint: "terminal:demo-terminal-replay:hub-status-label" },
+      { sourceScope: "scope-a" },
+      { principalId: "alice", scope: "team-a" },
+      3000,
+    );
+    assert.equal(replay.work.status, "cancelled");
+    assert.equal(replay.sourceObservations.at(-1)?.reconciliationAction, "noop");
+
+    const reopened = f.ingestion.update(
+      adapter,
+      initial.work.workItemId,
+      { state: "active", fingerprint: "active:demo-terminal-replay:source-reopened" },
+      { sourceScope: "scope-a" },
+      { principalId: "alice", scope: "team-a" },
+      4000,
+    );
+    assert.equal(reopened.work.status, "cancelled");
+    assert.equal(reopened.sourceObservations.at(-1)?.reconciliationAction, "noop");
+
+    const eventCount = f.work.listEvents(initial.work.workItemId, 0, 200).events.length;
+    const repeated = f.ingestion.update(
+      adapter,
+      initial.work.workItemId,
+      { state: "active", fingerprint: "active:demo-terminal-replay:source-reopened" },
+      { sourceScope: "scope-a" },
+      { principalId: "alice", scope: "team-a" },
+      5000,
+    );
+    assert.equal(repeated.work.status, "cancelled");
+    assert.equal(f.work.listEvents(initial.work.workItemId, 0, 200).events.length, eventCount);
+  } finally {
+    f.close();
+  }
+});

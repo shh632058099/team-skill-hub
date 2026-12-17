@@ -9,7 +9,7 @@ export interface GitLabIssueProject {
   id: number;
   name?: string;
   path_with_namespace?: string;
-  web_url?: string;
+  web_url: string;
   default_branch?: string;
 }
 
@@ -32,7 +32,11 @@ export interface GitLabIssueHookPayload {
   object_kind: "issue" | string;
   project: GitLabIssueProject;
   object_attributes: GitLabIssueAttributes;
-  user?: { id?: number; name?: string; username?: string };
+  event_type?: string;
+  labels?: GitLabIssueLabel[];
+  changes?: Record<string, unknown>;
+  repository?: Record<string, unknown>;
+  user?: { id?: number; name?: string; username?: string; avatar_url?: string };
 }
 
 export interface GitLabIssueProjectMapping {

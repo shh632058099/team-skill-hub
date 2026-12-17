@@ -12,7 +12,10 @@ import {
   type PushGitPublicationInput,
   type PushGitPublicationResult,
 } from "./git-publication-executor.js";
-import { createGitChangeRequestProvider } from "./git-change-request-provider.js";
+import {
+  changeRequestProviderIdForRepositoryUrl,
+  createGitChangeRequestProvider,
+} from "./git-change-request-provider.js";
 import type { ChangeRequestProvider } from "./change-request-provider.js";
 import { assertWorkspaceProcessIdentity, supportsSingleUidWorkspace } from "./workspace-process-identity.js";
 import {
@@ -266,6 +269,13 @@ export function createExpertWorkerRuntime(
     const claim = await client.claimChangeRequestOperation(config.workerId);
     if (!claim) return false;
     try {
+      let providerId: "github" | "gitlab";
+      try {
+        providerId = changeRequestProviderIdForRepositoryUrl(claim.repositoryUrl);
+      } catch {
+        throw new Error("CHANGE_REQUEST_PROVIDER_NOT_SUPPORTED_ON_WORKER");
+      }
+      if (providerId !== "github") throw new Error("CHANGE_REQUEST_PROVIDER_NOT_SUPPORTED_ON_WORKER");
       const provider = createChangeRequestProvider(claim.repositoryUrl, config.gitCredentialConfigs);
       const result = await provider.create({
         repositoryIdentity: claim.repositoryIdentity,

@@ -10,6 +10,7 @@ import {
   type WorkAttemptRecord,
   type WorkEvidenceRecord,
   type WorkItemRecord,
+  type WorkOrchestrationClaim,
   type WorkOrchestrationFence,
   type WorkReworkRequest,
   type WorkSourceObservationRecord,
@@ -398,12 +399,26 @@ export class WorkOrchestrator {
     const observation = this.workStore.getSourceObservation(observationId);
     const initialWork = this.workStore.getWork(observation.workItemId, principalId, scope);
     if (observation.reconciledAt !== null) return this.detail(initialWork.workItemId, principalId, scope);
-    const claim = this.workStore.claimWorkForOrchestration(
-      initialWork.workItemId,
-      this.orchestrationOwnerId,
-      now,
-      this.orchestrationLeaseMs,
-    );
+    if (TERMINAL_WORK.has(initialWork.status)) {
+      this.workStore.markSourceObservationReconciled(observationId, "noop", now);
+      return this.detail(initialWork.workItemId, principalId, scope);
+    }
+    let claim: WorkOrchestrationClaim;
+    try {
+      claim = this.workStore.claimWorkForOrchestration(
+        initialWork.workItemId,
+        this.orchestrationOwnerId,
+        now,
+        this.orchestrationLeaseMs,
+      );
+    } catch (error) {
+      // The Work may become terminal after the initial read but before the claim.
+      // Preserve terminal immutability while closing the pending source observation.
+      const current = this.workStore.getWork(initialWork.workItemId, principalId, scope);
+      if (!TERMINAL_WORK.has(current.status)) throw error;
+      this.workStore.markSourceObservationReconciled(observationId, "noop", now);
+      return this.detail(initialWork.workItemId, principalId, scope);
+    }
     try {
       const fence = this.orchestrationFence(claim.epoch, now);
       this.workStore.assertWorkOrchestrationClaim(initialWork.workItemId, this.orchestrationOwnerId, claim.epoch, now);

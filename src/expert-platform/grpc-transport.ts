@@ -1153,6 +1153,7 @@ export async function startExpertWorkerGrpcServer(
       const claim: ChangeRequestOperationLease = {
         changeRequestId: current.changeRequestId,
         ownerWorkerId: authenticatedId,
+        claimantId: authenticatedId,
         fencing,
         repositoryIdentity: current.repositoryIdentity,
         repositoryUrl: current.repositoryUrl,
@@ -1529,6 +1530,7 @@ export class ExpertWorkerClient {
     return {
       changeRequestId: response.change_request_id,
       ownerWorkerId: workerId,
+      claimantId: workerId,
       fencing,
       repositoryIdentity: response.repository_identity,
       repositoryUrl: response.repository_url,

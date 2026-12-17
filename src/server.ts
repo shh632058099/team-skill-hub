@@ -36,7 +36,10 @@ import { WorkOrchestrator } from "./expert-platform/work-orchestrator.js";
 import { McpWorkAdapter } from "./expert-platform/mcp-work-adapter.js";
 import { GitLabIssueInbox } from "./expert-platform/gitlab-issue-inbox.js";
 import { registerGitLabIssueWebhookRoute } from "./expert-platform/gitlab-issue-webhook.js";
-import { loadGitLabIssueIntegrationConfig } from "./expert-platform/gitlab-issue-config.js";
+import {
+  loadGitLabIssueIntegrationConfig,
+  resolveGitLabIssueRepositoryUrl,
+} from "./expert-platform/gitlab-issue-config.js";
 import { GitLabIssueIngestion } from "./expert-platform/gitlab-issue-ingestion.js";
 import { GitLabIssueEventProcessor } from "./expert-platform/gitlab-issue-processor.js";
 import { GitLabIssueApi } from "./expert-platform/gitlab-issue-api.js";
@@ -45,6 +48,8 @@ import { GitLabIssueLifecycleSync } from "./expert-platform/gitlab-issue-lifecyc
 import { WorkSourceIngestion } from "./expert-platform/work-source-adapter.js";
 import { WorkPublicationStore } from "./expert-platform/work-publication-store.js";
 import { WorkChangeRequestStore } from "./expert-platform/work-change-request-store.js";
+import { GitLabChangeRequestExecutor } from "./expert-platform/gitlab-change-request-executor.js";
+import { loadGitLabChangeRequestConfig } from "./expert-platform/gitlab-change-request-config.js";
 import { WorkDagPlannerCoordinator, WorkDagScheduler } from "./expert-platform/work-dag-engine.js";
 import {
   WorkDagPolicyContextResolver,
@@ -183,12 +188,22 @@ export async function startServer(
     ...(allowedHosts ? { allowedHosts } : {}),
   });
   const gitLabIssueInbox = new GitLabIssueInbox(path.join(config.dataDir, "db", "gitlab-issue-inbox.sqlite3"));
-  const gitLabIssueConfig = loadGitLabIssueIntegrationConfig(process.env);
   const workRuntimeDb = process.env.EXPERT_RUNTIME_DB?.trim();
+  const expertStore = workRuntimeDb ? new ExpertStore(workRuntimeDb) : undefined;
+  const gitLabIssueConfig = loadGitLabIssueIntegrationConfig(process.env, (mapping) =>
+    resolveGitLabIssueRepositoryUrl(expertStore, mapping),
+  );
+  const gitLabChangeRequestConfig = loadGitLabChangeRequestConfig(
+    expertStore,
+    process.env,
+    gitLabIssueConfig.enabled ? gitLabIssueConfig.instanceUrl : undefined,
+  );
   let gitLabIssueProcessor: GitLabIssueEventProcessor | undefined;
   let gitLabIssueLifecycleSync: GitLabIssueLifecycleSync | undefined;
   let gitLabIssueProcessTimer: ReturnType<typeof setInterval> | undefined;
   let gitLabIssueSyncTimer: ReturnType<typeof setInterval> | undefined;
+  let gitLabChangeRequestTimer: ReturnType<typeof setInterval> | undefined;
+  let gitLabChangeRequestExecutor: GitLabChangeRequestExecutor | undefined;
   const gitLabIssuePublishers = new Map<number, GitLabIssuePublisher>();
   registerGitLabIssueWebhookRoute(app, gitLabIssueInbox, {
     secret: gitLabIssueConfig.enabled && workRuntimeDb ? gitLabIssueConfig.webhookToken : "",
@@ -197,6 +212,7 @@ export async function startServer(
   app.addHook("onClose", async () => {
     if (gitLabIssueProcessTimer) clearInterval(gitLabIssueProcessTimer);
     if (gitLabIssueSyncTimer) clearInterval(gitLabIssueSyncTimer);
+    if (gitLabChangeRequestTimer) clearInterval(gitLabChangeRequestTimer);
     for (const publisher of gitLabIssuePublishers.values()) publisher.close();
     gitLabIssueInbox.close();
   });
@@ -275,11 +291,17 @@ export async function startServer(
       }
     | undefined;
   if (workRuntimeDb) {
+    const experts = expertStore!;
     const work = new WorkOrchestrationStore(workRuntimeDb);
     const publications = new WorkPublicationStore(workRuntimeDb);
     const changeRequests = new WorkChangeRequestStore(workRuntimeDb);
+    if (gitLabChangeRequestConfig.enabled) {
+      gitLabChangeRequestExecutor = new GitLabChangeRequestExecutor(changeRequests, {
+        instanceOrigin: gitLabChangeRequestConfig.instanceOrigin,
+        apiToken: gitLabChangeRequestConfig.apiToken,
+      });
+    }
     const tasks = new ExpertTaskStore(workRuntimeDb);
-    const experts = new ExpertStore(workRuntimeDb);
     const registryDb =
       process.env.EXPERT_WORKER_REGISTRY_DB?.trim() || path.join(path.dirname(workRuntimeDb), "expert-workers.sqlite");
     const dispatch = new ExpertDispatchService(experts, tasks, allowedHosts);
@@ -331,7 +353,7 @@ export async function startServer(
       ),
       dagScheduler,
     );
-    mcpExpertRuntime.workDagRuntime = dagRuntime;
+    mcpExpertRuntime!.workDagRuntime = dagRuntime;
     workRuntimeResources = { work, publications, changeRequests, tasks, experts, orchestrator, dagRuntime };
     if (gitLabIssueConfig.enabled) {
       const sourceIngestion = new WorkSourceIngestion(work, orchestrator);
@@ -1257,7 +1279,8 @@ export async function startServer(
       !Number.isSafeInteger(body.expectedRevision) ||
       body.expectedRevision < 0 ||
       (body.reason !== undefined && (typeof body.reason !== "string" || body.reason.length > 1_000)) ||
-      (body.deploymentId !== undefined && (typeof body.deploymentId !== "string" || !body.deploymentId.trim() || body.deploymentId.length > 100))
+      (body.deploymentId !== undefined &&
+        (typeof body.deploymentId !== "string" || !body.deploymentId.trim() || body.deploymentId.length > 100))
     ) {
       return reply.code(400).send({ error: "INVALID_WORK_RERUN_REQUEST" });
     }
@@ -1269,7 +1292,9 @@ export async function startServer(
         const previousAttempt = runtime.work.listAttempts(request.params.id).at(-1);
         const expectedExpertId =
           owner.requestedExpertId ??
-          (owner.requestedDeploymentId ? runtime.experts.getDeployment(owner.requestedDeploymentId).expertId : undefined) ??
+          (owner.requestedDeploymentId
+            ? runtime.experts.getDeployment(owner.requestedDeploymentId).expertId
+            : undefined) ??
           previousAttempt?.expertId;
         if (
           !selected.active ||
@@ -4422,6 +4447,35 @@ export async function startServer(
       500,
     );
     gitLabIssueProcessTimer.unref?.();
+  }
+  if (gitLabChangeRequestExecutor && workRuntimeResources) {
+    let executingGitLabChangeRequest = false;
+    const processGitLabChangeRequests = async () => {
+      if (executingGitLabChangeRequest) return;
+      executingGitLabChangeRequest = true;
+      try {
+        for (let index = 0; index < 10; index += 1) {
+          if (!(await gitLabChangeRequestExecutor!.runOnce())) break;
+        }
+      } finally {
+        executingGitLabChangeRequest = false;
+      }
+    };
+    const reportGitLabChangeRequestFailure = (error: unknown) => {
+      console.warn(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          event: "gitlab_change_request.executor_failed",
+          error: error instanceof Error ? error.message : "unknown error",
+        }),
+      );
+    };
+    void processGitLabChangeRequests().catch(reportGitLabChangeRequestFailure);
+    gitLabChangeRequestTimer = setInterval(
+      () => void processGitLabChangeRequests().catch(reportGitLabChangeRequestFailure),
+      500,
+    );
+    gitLabChangeRequestTimer.unref?.();
   }
   if (gitLabIssueLifecycleSync && workRuntimeResources) {
     let syncingGitLabIssueLifecycle = false;

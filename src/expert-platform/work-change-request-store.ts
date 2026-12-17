@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { assertChangeRequestResultMatchesRepository } from "./git-change-request-provider.js";
+import {
+  assertChangeRequestResultMatchesRepository,
+  changeRequestProviderIdForRepositoryUrl,
+  changeRequestRepositoryOriginForUrl,
+} from "./git-change-request-provider.js";
 
 export type WorkChangeRequestState = "pending" | "creating" | "created" | "blocked";
 
@@ -51,6 +55,7 @@ export type CreateWorkChangeRequestInput = Omit<
 export interface ChangeRequestOperationLease {
   changeRequestId: string;
   ownerWorkerId: string;
+  claimantId: string;
   fencing: number;
   repositoryIdentity: string;
   repositoryUrl: string;
@@ -297,6 +302,48 @@ export class WorkChangeRequestStore {
 
   claim(workerId: string, now = Date.now(), leaseMs = 30_000): ChangeRequestOperationLease | null {
     const owner = requiredText(workerId, 200);
+    return this.claimMatching(
+      owner,
+      now,
+      leaseMs,
+      (record) => {
+        try {
+          return changeRequestProviderIdForRepositoryUrl(record.repositoryUrl) === "github";
+        } catch {
+          return false;
+        }
+      },
+      owner,
+    );
+  }
+
+  claimForHubGitLab(
+    instanceOrigin: string,
+    claimantId: string,
+    now = Date.now(),
+    leaseMs = 30_000,
+  ): ChangeRequestOperationLease | null {
+    const origin = new URL(requiredText(instanceOrigin, 500)).origin;
+    const claimant = requiredText(claimantId, 200);
+    return this.claimMatching(claimant, now, leaseMs, (record) => {
+      try {
+        return (
+          changeRequestProviderIdForRepositoryUrl(record.repositoryUrl) === "gitlab" &&
+          changeRequestRepositoryOriginForUrl(record.repositoryUrl) === origin
+        );
+      } catch {
+        return false;
+      }
+    });
+  }
+
+  private claimMatching(
+    claimantId: string,
+    now: number,
+    leaseMs: number,
+    matches: (record: WorkChangeRequestRecord) => boolean,
+    ownerWorkerId?: string,
+  ): ChangeRequestOperationLease | null {
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new Error("INVALID_CHANGE_REQUEST_LEASE");
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -307,13 +354,15 @@ export class WorkChangeRequestStore {
             "next_attempt_at=NULL,updated_at=? WHERE state='creating' AND (operation_lease_until IS NULL OR operation_lease_until<?)",
         )
         .run(now, now);
-      const row = this.db
+      const rows = this.db
         .prepare(
-          "SELECT * FROM work_change_requests WHERE owner_worker_id=? AND state='pending' " +
+          "SELECT * FROM work_change_requests WHERE state='pending' " +
+            (ownerWorkerId ? "AND owner_worker_id=? " : "") +
             "AND (operation_lease_until IS NULL OR operation_lease_until<?) " +
-            "AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY created_at,change_request_id LIMIT 1",
+            "AND (next_attempt_at IS NULL OR next_attempt_at<=?) ORDER BY created_at,change_request_id",
         )
-        .get(owner, now, now) as Row | undefined;
+        .all(...(ownerWorkerId ? [ownerWorkerId, now, now] : [now, now])) as Row[];
+      const row = rows.find((candidate) => matches(this.fromRow(candidate)));
       if (!row) {
         this.db.exec("COMMIT");
         return null;
@@ -324,15 +373,16 @@ export class WorkChangeRequestStore {
       const changed = this.db
         .prepare(
           "UPDATE work_change_requests SET state='creating',operation_fencing=?,operation_lease_until=?,operation_claimed_worker_id=?,updated_at=? " +
-            "WHERE change_request_id=? AND owner_worker_id=? AND operation_fencing=?",
+            "WHERE change_request_id=? AND state='pending' AND operation_fencing=?",
         )
-        .run(fencing, now + leaseMs, owner, now, current.changeRequestId, owner, previousFencing);
+        .run(fencing, now + leaseMs, claimantId, now, current.changeRequestId, previousFencing);
       if (changed.changes !== 1) throw new Error("STALE_CHANGE_REQUEST_OPERATION");
       const claimed = this.get(current.changeRequestId);
       this.db.exec("COMMIT");
       return {
         changeRequestId: claimed.changeRequestId,
-        ownerWorkerId: owner,
+        ownerWorkerId: claimed.ownerWorkerId,
+        claimantId,
         fencing,
         repositoryIdentity: claimed.repositoryIdentity,
         repositoryUrl: claimed.repositoryUrl,
@@ -366,7 +416,7 @@ export class WorkChangeRequestStore {
         current.ownerWorkerId !== claim.ownerWorkerId ||
         current.state !== "creating" ||
         Number(row.operation_fencing ?? 0) !== claim.fencing ||
-        String(row.operation_claimed_worker_id ?? "") !== claim.ownerWorkerId ||
+        String(row.operation_claimed_worker_id ?? "") !== claim.claimantId ||
         Number(row.operation_lease_until ?? 0) < now
       ) {
         throw new Error("STALE_CHANGE_REQUEST_OPERATION");
@@ -422,7 +472,7 @@ export class WorkChangeRequestStore {
           now,
           claim.changeRequestId,
           claim.fencing,
-          claim.ownerWorkerId,
+          claim.claimantId,
         );
       if (changed.changes !== 1) throw new Error("STALE_CHANGE_REQUEST_OPERATION");
       this.db.exec("COMMIT");

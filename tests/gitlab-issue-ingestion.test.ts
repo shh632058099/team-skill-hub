@@ -159,7 +159,7 @@ test("ineligible Issue is ignored before creation and trigger-label removal term
   const f = ingestionFixture();
   try {
     const unlabelled = structuredClone(f.issue);
-    unlabelled.object_attributes.labels = [];
+    unlabelled.labels = [];
     assert.equal(f.integration.handleEligibleIssue(unlabelled, f.context, 1000), null);
     const first = f.integration.handleEligibleIssue(f.issue, f.context, 1001)!;
     const removed = f.integration.handleEligibleIssue(unlabelled, f.context, 1002)!;

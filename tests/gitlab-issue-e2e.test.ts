@@ -5,7 +5,10 @@ import path from "node:path";
 import Fastify from "fastify";
 import test from "node:test";
 import { GitLabIssueApi } from "../src/expert-platform/gitlab-issue-api.js";
-import { loadGitLabIssueIntegrationConfig } from "../src/expert-platform/gitlab-issue-config.js";
+import {
+  loadGitLabIssueIntegrationConfig,
+  resolveGitLabIssueRepositoryUrl,
+} from "../src/expert-platform/gitlab-issue-config.js";
 import { GitLabIssueInbox } from "../src/expert-platform/gitlab-issue-inbox.js";
 import { GitLabIssueIngestion } from "../src/expert-platform/gitlab-issue-ingestion.js";
 import { GitLabIssueLifecycleSync } from "../src/expert-platform/gitlab-issue-lifecycle-sync.js";
@@ -21,9 +24,8 @@ import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
 import { WorkSourceIngestion } from "../src/expert-platform/work-source-adapter.js";
 
 const env: NodeJS.ProcessEnv = {
-  GITLAB_ISSUE_INSTANCE_URL: "http://gitlab.example.test",
   GITLAB_ISSUE_WEBHOOK_TOKEN: "e2e-webhook-secret",
-  GITLAB_ISSUE_API_TOKEN: "e2e-api-secret",
+  GITLAB_TOKEN: "e2e-api-secret",
   GITLAB_ISSUE_PROJECT_MAPPINGS: JSON.stringify([
     {
       projectId: 42,
@@ -47,7 +49,6 @@ test("Issue Hook → durable Inbox → WorkSource → WorkOrchestrator → Note/
   const tasks = new ExpertTaskStore(db);
   const work = new WorkOrchestrationStore(db);
   const changeRequests = new WorkChangeRequestStore(db);
-  const config = loadGitLabIssueIntegrationConfig(env);
   const fixture = JSON.parse(readFileSync("tests/fixtures/gitlab-11.11.8/issue-hook-opened.json", "utf8"));
   const issue = {
     id: 42001,
@@ -61,8 +62,10 @@ test("Issue Hook → durable Inbox → WorkSource → WorkOrchestrator → Note/
     labels: ["bug", "customer-label", "skillhub-run"],
   };
   const notes: Array<{ id: number; body: string }> = [];
+  const apiOrigins: string[] = [];
   const fetchImpl: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
+    apiOrigins.push(url.origin);
     const method = init?.method ?? "GET";
     if (url.pathname === "/api/v4/projects/42/issues/1/notes" && method === "GET") {
       return new Response(JSON.stringify(notes), { status: 200 });
@@ -82,18 +85,25 @@ test("Issue Hook → durable Inbox → WorkSource → WorkOrchestrator → Note/
     }
     return new Response(JSON.stringify({ message: "not found" }), { status: 404 });
   };
-  const api = new GitLabIssueApi({ origin: "http://gitlab.example.test", token: "e2e-api-secret", fetchImpl });
-  const publisher = new GitLabIssuePublisher(api, path.join(dir, "outbox.sqlite"));
   experts.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: ["ota"], active: true });
   experts.putDeployment({
     id: "ota-default",
     expertId: "ota",
     repositoryIds: ["ota-repo"],
-    repositories: [],
+    repositories: [{ id: "ota-repo", url: "http://gitlab.example.test/firmware/ota.git", branch: "main" }],
     principals: ["gitlab-issues-bot"],
     runtimeProfile: "codex-readonly",
     active: true,
   });
+  const config = loadGitLabIssueIntegrationConfig(env, (mapping) => resolveGitLabIssueRepositoryUrl(experts, mapping));
+  assert.equal(config.enabled, true);
+  assert.equal(config.instanceUrl, "http://gitlab.example.test");
+  const api = new GitLabIssueApi({
+    origin: config.projects[0]!.instanceUrl,
+    token: config.projects[0]!.apiToken,
+    fetchImpl,
+  });
+  const publisher = new GitLabIssuePublisher(api, path.join(dir, "outbox.sqlite"));
   work.putWorkflow("gitlab-issues", 1, {
     ...structuredClone(work.getWorkflow("investigation").definition),
     graph: { mode: "dynamic-dag" },
@@ -110,7 +120,7 @@ test("Issue Hook → durable Inbox → WorkSource → WorkOrchestrator → Note/
   );
   registerGitLabIssueWebhookRoute(app, inbox, {
     secret: "e2e-webhook-secret",
-    instanceUrl: "http://gitlab.example.test",
+    instanceUrl: config.instanceUrl,
   });
   try {
     const openHook = await app.inject({
@@ -122,6 +132,8 @@ test("Issue Hook → durable Inbox → WorkSource → WorkOrchestrator → Note/
     assert.equal(openHook.statusCode, 202);
     const startedAt = Date.now();
     assert.equal(await processor.processNext(startedAt + 1), true);
+    assert.ok(apiOrigins.length > 0);
+    assert.ok(apiOrigins.every((origin) => origin === config.instanceUrl));
     const created = work.listWorkBySourceType("gitlab_issue", 10);
     assert.equal(created.length, 1);
     assert.equal(created[0]?.status, "queued");
@@ -150,7 +162,7 @@ test("Issue Hook → durable Inbox → WorkSource → WorkOrchestrator → Note/
     closeHook.object_attributes.state = "closed";
     closeHook.object_attributes.action = "close";
     closeHook.object_attributes.updated_at = "2019-05-01 10:10:00 UTC";
-    closeHook.object_attributes.labels = [{ title: "bug" }, { title: "customer-label" }, { title: "skillhub-queued" }];
+    closeHook.labels = [{ title: "bug" }, { title: "customer-label" }, { title: "skillhub-queued" }];
     const closeResponse = await app.inject({
       method: "POST",
       url: "/api/integrations/gitlab/issues/webhook",

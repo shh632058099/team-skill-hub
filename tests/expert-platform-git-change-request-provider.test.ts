@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  assertChangeRequestResultMatchesRepository,
   GitHubChangeRequestProvider,
   GitLabChangeRequestProvider,
+  createGitChangeRequestProvider,
+  createHubGitLabChangeRequestProvider,
+  isEquivalentGitLabOrigin,
 } from "../src/expert-platform/git-change-request-provider.js";
 
 const credentials = {
@@ -174,7 +178,7 @@ test("GitLab change request provider recovers an existing MR after duplicate cre
     let count = 0;
     const provider = new GitLabChangeRequestProvider(
       "https://gitlab.example.com/team/project.git",
-      credentials,
+      "hub-api-token",
       async (_url, init) => {
         count += 1;
         if (init?.method === "POST") return new Response("", { status: 409 });
@@ -199,6 +203,170 @@ test("GitLab change request provider recovers an existing MR after duplicate cre
     assert.equal(result.externalId, "7");
     assert.equal(result.headCommit, "c".repeat(40));
     assert.equal(count, 2);
+  } finally {
+    if (previous === undefined) delete process.env.TEST_CHANGE_REQUEST_TOKEN;
+    else process.env.TEST_CHANGE_REQUEST_TOKEN = previous;
+  }
+});
+
+test("GitLab change request provider supports an HTTP .localhost alias for a self-hosted instance", async () => {
+  const previous = process.env.TEST_CHANGE_REQUEST_TOKEN;
+  process.env.TEST_CHANGE_REQUEST_TOKEN = "secret-token";
+  try {
+    const calls: string[] = [];
+    const provider = new GitLabChangeRequestProvider(
+      "http://gitlab.localhost:8929/root/project.git",
+      "hub-api-token",
+      async (url) => {
+        calls.push(String(url));
+        return new Response(
+          JSON.stringify({
+            iid: 8,
+            web_url: "http://localhost:8929/root/project/-/merge_requests/8",
+            state: "opened",
+            sha: "c".repeat(40),
+            source_branch: "tsh/work-a1",
+            target_branch: "main",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    const result = await provider.create(input());
+    assert.equal(calls.length, 1);
+    assert.match(calls[0]!, /^http:\/\/gitlab\.localhost:8929\/api\/v4\/projects\//);
+    assert.equal(result.url, "http://localhost:8929/root/project/-/merge_requests/8");
+  } finally {
+    if (previous === undefined) delete process.env.TEST_CHANGE_REQUEST_TOKEN;
+    else process.env.TEST_CHANGE_REQUEST_TOKEN = previous;
+  }
+});
+
+test("Hub GitLab provider uses the explicit Hub token and rejects repository origins outside the configured instance", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const provider = createHubGitLabChangeRequestProvider(
+    "https://gitlab.example.com/team/project.git",
+    "https://gitlab.example.com",
+    "hub-api-token",
+    async (url, init) => {
+      calls.push({ url: String(url), init });
+      return new Response(
+        JSON.stringify({
+          iid: 10,
+          web_url: "https://gitlab.example.com/team/project/-/merge_requests/10",
+          state: "opened",
+          sha: "c".repeat(40),
+          source_branch: "tsh/work-a1",
+          target_branch: "main",
+        }),
+        { status: 201, headers: { "content-type": "application/json" } },
+      );
+    },
+  );
+  const result = await provider.create(input());
+  assert.equal(result.externalId, "10");
+  assert.equal((calls[0]!.init?.headers as Record<string, string>)["private-token"], "hub-api-token");
+  assert.equal(calls[0]!.url.startsWith("https://gitlab.example.com/"), true);
+
+  assert.throws(
+    () =>
+      createHubGitLabChangeRequestProvider(
+        "https://attacker.example.com/group/project.git",
+        "https://gitlab.example.com",
+        "hub-api-token",
+        async () => {
+          throw new Error("must not fetch");
+        },
+      ),
+    /CHANGE_REQUEST_TARGET_MISMATCH/,
+  );
+});
+
+test("GitHub result matching preserves its existing hostname-only origin behavior", () => {
+  assert.doesNotThrow(() =>
+    assertChangeRequestResultMatchesRepository("https://github.com/example/project.git", {
+      provider: "github",
+      externalId: "17",
+      url: "http://github.com:8080/example/project/pull/17",
+    }),
+  );
+});
+
+test("GitLab origin equivalence accepts only exact origins or the narrow localhost alias", () => {
+  assert.equal(isEquivalentGitLabOrigin("https://gitlab.example.com", "https://gitlab.example.com"), true);
+  assert.equal(isEquivalentGitLabOrigin("http://gitlab.localhost:8929", "http://localhost:8929"), true);
+  assert.equal(isEquivalentGitLabOrigin("http://gitlab.localhost:8929", "http://localhost:9999"), false);
+  assert.equal(isEquivalentGitLabOrigin("http://gitlab.localhost:8929", "https://localhost:8929"), false);
+  assert.equal(isEquivalentGitLabOrigin("http://gitlab.localhost:8929", "http://evil-localhost:8929"), false);
+  assert.equal(isEquivalentGitLabOrigin("http://gitlab.example.test", "http://localhost:8929"), false);
+});
+
+test("GitLab 11.11 legacy Merge Request URLs are accepted for a localhost alias", () => {
+  assert.doesNotThrow(() =>
+    assertChangeRequestResultMatchesRepository("http://gitlab.localhost:8929/root/project.git", {
+      provider: "gitlab",
+      externalId: "8",
+      url: "http://localhost:8929/root/project/merge_requests/8",
+    }),
+  );
+});
+
+test("GitLab localhost aliases still require the exact protocol and port", () => {
+  const repositoryUrl = "http://gitlab.localhost:8929/root/project.git";
+  assert.throws(
+    () =>
+      assertChangeRequestResultMatchesRepository(repositoryUrl, {
+        provider: "gitlab",
+        externalId: "8",
+        url: "http://localhost:9999/root/project/merge_requests/8",
+      }),
+    /CHANGE_REQUEST_TARGET_MISMATCH/,
+  );
+  assert.throws(
+    () =>
+      assertChangeRequestResultMatchesRepository(repositoryUrl, {
+        provider: "gitlab",
+        externalId: "8",
+        url: "https://localhost:8929/root/project/merge_requests/8",
+      }),
+    /CHANGE_REQUEST_TARGET_MISMATCH/,
+  );
+});
+
+test("Worker provider factory refuses GitLab REST API providers", () => {
+  assert.throws(
+    () => createGitChangeRequestProvider("https://gitlab.example.com/team/project.git", credentials),
+    /GITLAB_CHANGE_REQUEST_MUST_RUN_IN_HUB/,
+  );
+});
+
+test("GitLab SSH repository URLs use HTTPS for the GitLab API origin", async () => {
+  const previous = process.env.TEST_CHANGE_REQUEST_TOKEN;
+  process.env.TEST_CHANGE_REQUEST_TOKEN = "secret-token";
+  try {
+    const calls: string[] = [];
+    const provider = new GitLabChangeRequestProvider(
+      "ssh://git@gitlab.example.com/team/project.git",
+      "hub-api-token",
+      async (url) => {
+        calls.push(String(url));
+        return new Response(
+          JSON.stringify({
+            iid: 9,
+            web_url: "https://gitlab.example.com/team/project/-/merge_requests/9",
+            state: "opened",
+            sha: "c".repeat(40),
+            source_branch: "tsh/work-a1",
+            target_branch: "main",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+    );
+
+    await provider.create(input());
+    assert.match(calls[0]!, /^https:\/\/gitlab\.example\.com\/api\/v4\/projects\//);
   } finally {
     if (previous === undefined) delete process.env.TEST_CHANGE_REQUEST_TOKEN;
     else process.env.TEST_CHANGE_REQUEST_TOKEN = previous;

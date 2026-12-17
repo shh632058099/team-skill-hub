@@ -272,6 +272,65 @@ test("confirmed absence after unknown outcome safely re-enables change request c
   }
 });
 
+test("Hub claims only GitLab requests for its configured origin and Worker claims keep GitLab API work out of Worker", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-change-request-hub-claim-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const github = store.createOrReuse(
+      { ...fixture(), publicationId: "pub-github", idempotencyKey: "publication:pub-github" },
+      1000,
+    );
+    const gitlab = store.createOrReuse(
+      {
+        ...fixture(),
+        publicationId: "pub-gitlab",
+        idempotencyKey: "publication:pub-gitlab",
+        repositoryUrl: "https://gitlab.example.test/group/project.git",
+      },
+      1100,
+    );
+    const otherGitLab = store.createOrReuse(
+      {
+        ...fixture(),
+        publicationId: "pub-other-gitlab",
+        idempotencyKey: "publication:pub-other-gitlab",
+        repositoryUrl: "https://other-gitlab.example.test/group/project.git",
+      },
+      1200,
+    );
+
+    assert.equal(store.claim("worker-1", 1300, 30_000)?.changeRequestId, github.changeRequestId);
+    assert.equal(store.claim("worker-1", 1301, 30_000), null);
+
+    const hubClaim = store.claimForHubGitLab("https://gitlab.example.test", "hub:gitlab-mr", 1302, 30_000)!;
+    assert.equal(hubClaim.changeRequestId, gitlab.changeRequestId);
+    assert.equal(hubClaim.ownerWorkerId, "worker-1");
+    assert.equal(hubClaim.claimantId, "hub:gitlab-mr");
+    assert.equal(store.claimForHubGitLab("https://gitlab.example.test", "hub:gitlab-mr", 1303, 30_000), null);
+    assert.equal(store.get(otherGitLab.changeRequestId).state, "pending");
+    assert.equal("apiToken" in hubClaim, false);
+    assert.equal("webhookToken" in hubClaim, false);
+
+    const created = store.complete(
+      hubClaim,
+      {
+        success: true,
+        provider: "gitlab",
+        externalId: "12",
+        url: "https://gitlab.example.test/group/project/-/merge_requests/12",
+        headCommit: "c".repeat(40),
+        baseBranch: "main",
+      },
+      1400,
+    );
+    assert.equal(created.state, "created");
+    assert.equal(store.claimForHubGitLab("https://gitlab.example.test", "hub:gitlab-mr", 1401, 30_000), null);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("transient change request failures use durable bounded backoff", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "work-change-request-retry-"));
   try {

@@ -68,6 +68,9 @@ test("normalizes closed Issue as terminal and open/update as active", () => {
     3,
   );
   assert.equal(updated.state, "active");
+  const reopened = adapter.normalizeSubmission(fixture("issue-hook-reopened.json"), ctx, 4);
+  assert.equal(reopened.observation.state, "active");
+  assert.equal(adapter.isEligible(fixture("issue-hook-reopened.json"), ctx), true);
 });
 
 test("uses project ID rather than mutable project path and isolates GitLab instances", () => {

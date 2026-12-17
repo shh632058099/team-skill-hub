@@ -1,9 +1,39 @@
 import type { GitLabIssueProjectMapping } from "./gitlab-issue-types.js";
+import type { ExpertStore } from "./expert-store.js";
+import {
+  changeRequestProviderIdForRepositoryUrl,
+  changeRequestRepositoryOriginForUrl,
+} from "./git-change-request-provider.js";
+
+export type GitLabIssueRepositoryResolver = (mapping: GitLabIssueProjectMapping) => string;
+
+export function resolveGitLabIssueRepositoryUrl(
+  experts: Pick<ExpertStore, "getDeployment"> | undefined,
+  mapping: GitLabIssueProjectMapping,
+): string {
+  if (!mapping.deploymentId || !mapping.repositoryId) throw new Error("repository_mapping_missing");
+  if (!experts) throw new Error("repository_deployment_missing");
+  let deployment: ReturnType<ExpertStore["getDeployment"]>;
+  try {
+    deployment = experts.getDeployment(mapping.deploymentId);
+  } catch {
+    throw new Error("repository_deployment_missing");
+  }
+  if (!deployment.active) throw new Error("repository_deployment_inactive");
+  if (deployment.expertId !== mapping.expertId) throw new Error("repository_deployment_expert_mismatch");
+  if (!deployment.repositoryIds.includes(mapping.repositoryId)) {
+    throw new Error("repository_mapping_repository_missing");
+  }
+  const matches = (deployment.repositories ?? []).filter(
+    (repository) => repository.id === mapping.repositoryId && Boolean(repository.url.trim()),
+  );
+  if (matches.length !== 1) throw new Error("repository_mapping_repository_missing");
+  return matches[0]!.url;
+}
 
 export interface GitLabIssueConfiguredProject {
   instanceUrl: string;
   mapping: GitLabIssueProjectMapping;
-  credentialRef: string;
   apiToken: string;
 }
 
@@ -70,7 +100,7 @@ const managedStatusLabels = new Set([
   "skillhub-cancelled",
 ]);
 
-function parseProject(value: unknown, instanceUrl: string, env: NodeJS.ProcessEnv): GitLabIssueConfiguredProject {
+function parseProject(value: unknown, env: NodeJS.ProcessEnv): Omit<GitLabIssueConfiguredProject, "instanceUrl"> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("GITLAB_ISSUE_MAPPING_INVALID");
   const input = value as Record<string, unknown>;
   const projectId = input.projectId;
@@ -79,7 +109,9 @@ function parseProject(value: unknown, instanceUrl: string, env: NodeJS.ProcessEn
   const scope = text(input.scope, 200);
   const expertId = text(input.expertId, 200);
   const workflowId = text(input.workflowId, 200);
-  const credentialRef = text(input.credentialRef ?? "GITLAB_ISSUE_API_TOKEN", 128);
+  const deploymentId = text(input.deploymentId, 200);
+  const repositoryId = text(input.repositoryId, 200);
+  if (!deploymentId || !repositoryId) throw new Error("repository_mapping_missing");
   if (
     !Number.isSafeInteger(projectId) ||
     Number(projectId) <= 0 ||
@@ -88,15 +120,11 @@ function parseProject(value: unknown, instanceUrl: string, env: NodeJS.ProcessEn
     !scope ||
     !expertId ||
     !workflowId ||
-    !credentialRef ||
-    !/^[A-Z_][A-Z0-9_]*$/.test(credentialRef) ||
-    credentialRef === "GITLAB_ISSUE_WEBHOOK_TOKEN" ||
     managedStatusLabels.has(triggerLabel)
   )
     throw new Error("GITLAB_ISSUE_MAPPING_INVALID");
-  const apiToken = env[credentialRef]?.trim() ?? "";
+  const apiToken = env.GITLAB_TOKEN?.trim() ?? "";
   return {
-    instanceUrl,
     mapping: {
       projectId: Number(projectId),
       triggerLabel,
@@ -104,20 +132,20 @@ function parseProject(value: unknown, instanceUrl: string, env: NodeJS.ProcessEn
       scope,
       expertId,
       workflowId,
-      ...(text(input.deploymentId, 200) ? { deploymentId: text(input.deploymentId, 200)! } : {}),
-      ...(text(input.repositoryId, 200) ? { repositoryId: text(input.repositoryId, 200)! } : {}),
+      deploymentId,
+      repositoryId,
       ...(Number.isSafeInteger(input.priority) ? { priority: Number(input.priority) } : {}),
     },
-    credentialRef,
     apiToken,
   };
 }
 
-export function loadGitLabIssueIntegrationConfig(env: NodeJS.ProcessEnv): GitLabIssueIntegrationConfig {
+export function loadGitLabIssueIntegrationConfig(
+  env: NodeJS.ProcessEnv,
+  resolveRepositoryUrl: GitLabIssueRepositoryResolver,
+): GitLabIssueIntegrationConfig {
   const warnings: string[] = [];
-  const configuredOrigin = text(env.GITLAB_ISSUE_INSTANCE_URL ?? env.GITLAB_INSTANCE_URL, 2048);
-  const instanceUrl = configuredOrigin ? normalizeOrigin(configuredOrigin) : null;
-  if (configuredOrigin && !instanceUrl) warnings.push("invalid_instance_url");
+  let configurationValid = true;
   // Issue Hook authentication is intentionally separate from repository-sync webhooks.
   const webhookToken = env.GITLAB_ISSUE_WEBHOOK_TOKEN?.trim() ?? "";
   let rawMappings: unknown = [];
@@ -132,51 +160,89 @@ export function loadGitLabIssueIntegrationConfig(env: NodeJS.ProcessEnv): GitLab
   const projects: GitLabIssueConfiguredProject[] = [];
   if (!Array.isArray(rawMappings)) {
     warnings.push("project_mappings_must_be_array");
-  } else if (rawMappings.length > 0 && !instanceUrl) {
-    warnings.push("instance_url_missing");
-  } else if (instanceUrl) {
+    configurationValid = false;
+  } else {
     for (const value of rawMappings) {
+      let parsed: Omit<GitLabIssueConfiguredProject, "instanceUrl">;
       try {
-        projects.push(parseProject(value, instanceUrl, env));
-      } catch {
-        warnings.push("invalid_project_mapping");
+        parsed = parseProject(value, env);
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        warnings.push(code === "repository_mapping_missing" ? code : "invalid_project_mapping");
+        configurationValid = false;
+        continue;
       }
+      let repositoryUrl: string;
+      try {
+        repositoryUrl = resolveRepositoryUrl(parsed.mapping);
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        const knownCodes = new Set([
+          "repository_deployment_missing",
+          "repository_deployment_inactive",
+          "repository_deployment_expert_mismatch",
+          "repository_mapping_repository_missing",
+        ]);
+        warnings.push(knownCodes.has(code) ? code : "repository_mapping_unresolved");
+        configurationValid = false;
+        continue;
+      }
+      let instanceUrl: string;
+      try {
+        if (changeRequestProviderIdForRepositoryUrl(repositoryUrl) !== "gitlab") {
+          throw new Error("repository_url_not_gitlab");
+        }
+        const origin = changeRequestRepositoryOriginForUrl(repositoryUrl);
+        const normalizedOrigin = normalizeOrigin(origin);
+        if (!normalizedOrigin) throw new Error("repository_url_invalid");
+        instanceUrl = normalizedOrigin;
+      } catch (error) {
+        const code = error instanceof Error ? error.message : "";
+        warnings.push(code === "repository_url_not_gitlab" ? code : "repository_url_invalid");
+        configurationValid = false;
+        continue;
+      }
+      projects.push({ ...parsed, instanceUrl });
     }
   }
   const seen = new Set<number>();
   for (const project of projects) {
-    if (seen.has(project.mapping.projectId)) warnings.push("duplicate_project_mapping");
+    if (seen.has(project.mapping.projectId)) {
+      warnings.push("duplicate_project_mapping");
+      configurationValid = false;
+    }
     seen.add(project.mapping.projectId);
   }
+  const origins = new Set(projects.map((project) => project.instanceUrl));
+  if (origins.size > 1) {
+    warnings.push("multiple_gitlab_instance_origins");
+    configurationValid = false;
+  }
+  if (Array.isArray(rawMappings) && projects.length !== rawMappings.length) configurationValid = false;
+  const instanceUrl = configurationValid && origins.size === 1 ? [...origins][0]! : "";
   if (projects.some((project) => !project.apiToken)) warnings.push("api_token_missing");
   if (projects.some((project) => project.apiToken && project.apiToken === webhookToken)) {
     warnings.push("webhook_api_token_must_differ");
   }
   if (projects.length > 0 && !webhookToken) warnings.push("webhook_token_missing");
-  if (projects.length > 0 && !instanceUrl) warnings.push("instance_url_missing");
   const unique = [...new Set(warnings)];
   const enabled =
     projects.length > 0 &&
     projects.every((project) => Boolean(project.apiToken)) &&
     Boolean(webhookToken) &&
     Boolean(instanceUrl) &&
-    !unique.some(
-      (warning) =>
-        warning.startsWith("invalid_") ||
-        warning.startsWith("duplicate_") ||
-        warning === "project_mappings_must_be_array" ||
-        warning === "webhook_api_token_must_differ",
-    );
+    configurationValid &&
+    !unique.includes("webhook_api_token_must_differ");
   return {
     enabled,
-    instanceUrl: instanceUrl ?? "",
+    instanceUrl,
     webhookToken,
     projects,
     warnings: unique,
     toPublicConfig() {
       return {
         enabled,
-        instanceUrl: instanceUrl ?? null,
+        instanceUrl: instanceUrl || null,
         webhookTokenConfigured: Boolean(webhookToken),
         projects: projects.map(({ mapping, apiToken }) => ({
           projectId: mapping.projectId,

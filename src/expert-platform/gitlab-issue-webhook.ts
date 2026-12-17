@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { GitLabIssueHookPayload } from "./gitlab-issue-types.js";
 import type { GitLabIssueInbox } from "./gitlab-issue-inbox.js";
+import { isEquivalentGitLabOrigin } from "./git-change-request-provider.js";
 
 export interface GitLabIssueWebhookOptions {
   secret: string;
@@ -16,6 +17,7 @@ function validPayload(value: unknown): value is GitLabIssueHookPayload {
   return (
     payload.object_kind === "issue" &&
     !!project &&
+    typeof project.web_url === "string" &&
     Number.isSafeInteger(project.id) &&
     Number(project.id) > 0 &&
     !!attrs &&
@@ -28,8 +30,11 @@ function validPayload(value: unknown): value is GitLabIssueHookPayload {
     typeof attrs.title === "string" &&
     typeof attrs.state === "string" &&
     typeof attrs.updated_at === "string" &&
-    (attrs.labels === undefined ||
-      (Array.isArray(attrs.labels) && attrs.labels.every((label) => !!label && typeof label.title === "string")))
+    [attrs.labels, payload.labels].every(
+      (labels) =>
+        labels === undefined ||
+        (Array.isArray(labels) && labels.every((label) => !!label && typeof label.title === "string")),
+    )
   );
 }
 
@@ -69,6 +74,21 @@ export function registerGitLabIssueWebhookRoute(
       }
       const payload = request.body;
       const attrs = payload.object_attributes;
+      let projectUrl: URL;
+      try {
+        projectUrl = new URL(payload.project.web_url);
+      } catch {
+        reply.code(400);
+        return { error: "invalid GitLab project URL" };
+      }
+      if (projectUrl.username || projectUrl.password) {
+        reply.code(400);
+        return { error: "invalid GitLab project URL" };
+      }
+      if (!isEquivalentGitLabOrigin(options.instanceUrl, payload.project.web_url)) {
+        reply.code(403);
+        return { error: "GitLab project origin does not match configured repository" };
+      }
       const fingerprint = createHash("sha256")
         .update(
           JSON.stringify({

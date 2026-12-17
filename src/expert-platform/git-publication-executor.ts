@@ -5,6 +5,7 @@ import { spawn } from "node:child_process";
 import { computeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
 import { validatePublicationBranch } from "./publication-policy.js";
 import type { GitCredentialConfig } from "./repository-workspace.js";
+import { isLocalHttpGitRepositoryUrl } from "./source-repository.js";
 
 export interface PublicationCommitMetadata {
   authorName: string;
@@ -205,7 +206,9 @@ export async function pushGitPublication(input: PushGitPublicationInput): Promis
         }
         env.GIT_SSH_COMMAND = publicationSshCommand(credential.path);
       } else {
-        if (!input.repositoryUrl.startsWith("https://")) throw new Error("PUBLICATION_CREDENTIAL_UNAVAILABLE");
+        if (!input.repositoryUrl.startsWith("https://") && !isLocalHttpGitRepositoryUrl(input.repositoryUrl)) {
+          throw new Error("PUBLICATION_CREDENTIAL_UNAVAILABLE");
+        }
         const token = process.env[credential.tokenEnv];
         if (!token) throw new Error("PUBLICATION_CREDENTIAL_UNAVAILABLE");
         credentialTempDir = mkdtempSync(path.join(os.tmpdir(), "expert-publication-git-askpass-"));

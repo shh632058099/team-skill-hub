@@ -170,6 +170,13 @@ export class WorkSourceIngestion {
       },
       now,
     );
+    if (["completed", "failed", "cancelled"].includes(work.status)) {
+      // Terminal Work is immutable. Keep later source observations auditable without
+      // acquiring an orchestration claim that the terminal Work correctly rejects.
+      if (observation.reconciledAt === null)
+        this.store.markSourceObservationReconciled(observation.observationId, "noop", now);
+      return this.orchestrator.getWork(workItemId, actor.principalId, actor.scope);
+    }
     this.signalMatchingWait(workItemId, observation, now);
     return this.orchestrator.reconcileSourceObservation(observation.observationId, actor.principalId, actor.scope, now);
   }

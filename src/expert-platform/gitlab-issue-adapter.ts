@@ -67,7 +67,7 @@ function fingerprint(value: unknown): string {
 }
 
 function labelsOf(payload: GitLabIssueHookPayload): string[] {
-  return (payload.object_attributes.labels ?? [])
+  return (payload.object_attributes.labels ?? payload.labels ?? [])
     .map((label) => label.title)
     .filter((label) => typeof label === "string");
 }

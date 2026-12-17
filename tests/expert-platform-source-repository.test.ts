@@ -39,6 +39,17 @@ test("source repository configuration derives stable internal IDs and validates 
     }).credentialRef,
     "github-readonly",
   );
+  const localGitLab = normalizeSourceRepository({
+    url: "http://gitlab.localhost:8929/root/project.git",
+    branch: "main",
+    credentialRef: "gitlab-e2e",
+  });
+  assert.equal(localGitLab.url, "http://gitlab.localhost:8929/root/project.git");
+  assert.equal(localGitLab.credentialRef, "gitlab-e2e");
+  assert.throws(
+    () => normalizeSourceRepository({ url: "http://example.com/project.git", branch: "main" }),
+    /INVALID_SOURCE_REPOSITORY_URL/,
+  );
   assert.equal(
     normalizeSourceRepository({
       url: "https://github.com/example/ota.git",
@@ -414,6 +425,47 @@ test("HTTPS token credential requires HTTPS URL and token from configured enviro
         url: bare,
         branch: "main",
         root: path.join(root, "workspaces"),
+        credentialRef: "https-token",
+        credentials: { "https-token": { type: "https-token", tokenEnv: "EXPERT_TEST_GIT_TOKEN" } },
+      }),
+      /SOURCE_REPOSITORY_CREDENTIAL_TYPE_MISMATCH/,
+    );
+  } finally {
+    if (oldToken === undefined) delete process.env.EXPERT_TEST_GIT_TOKEN;
+    else process.env.EXPERT_TEST_GIT_TOKEN = oldToken;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("HTTPS token credential supports HTTP only for .localhost self-hosted GitLab remotes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "expert-repository-local-http-"));
+  const oldToken = process.env.EXPERT_TEST_GIT_TOKEN;
+  process.env.EXPERT_TEST_GIT_TOKEN = "test-token-value";
+  let capturedEnv: NodeJS.ProcessEnv | undefined;
+  try {
+    await assert.rejects(
+      prepareRepositoryWorkspace({
+        id: "repo-local-http",
+        url: "http://gitlab.localhost:8929/root/project.git",
+        branch: "main",
+        root: path.join(root, "workspaces"),
+        credentialRef: "https-token",
+        credentials: { "https-token": { type: "https-token", tokenEnv: "EXPERT_TEST_GIT_TOKEN" } },
+        runGit: async (_args, _cwd, env) => {
+          capturedEnv = { ...env };
+          throw new Error("STOP_AFTER_CREDENTIAL_SETUP");
+        },
+      }),
+      /STOP_AFTER_CREDENTIAL_SETUP/,
+    );
+    assert.ok(capturedEnv?.GIT_ASKPASS);
+    assert.equal(capturedEnv?.EXPERT_GIT_HTTP_TOKEN, "test-token-value");
+    await assert.rejects(
+      prepareRepositoryWorkspace({
+        id: "repo-external-http",
+        url: "http://example.com/project.git",
+        branch: "main",
+        root: path.join(root, "external"),
         credentialRef: "https-token",
         credentials: { "https-token": { type: "https-token", tokenEnv: "EXPERT_TEST_GIT_TOKEN" } },
       }),
