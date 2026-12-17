@@ -15,6 +15,7 @@ import { spawn } from "node:child_process";
 import type { Claim } from "./task-store.js";
 import type { ExecutionEnvironmentBinding } from "./verification-policy.js";
 import type { ExpertModelConfig } from "./expert-store.js";
+import { resolveExpertModelCredentialEnvName } from "./model-credential-resolver.js";
 import {
   ensureSingleUidWorkspaceOwnerAccess,
   grantExecutionContainerAccess,
@@ -89,17 +90,6 @@ export interface DockerAgentExecutorOptions {
   workerIdentity?: { uid: number; gid: number };
 }
 
-const PROXY_ENV_NAMES = new Set([
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "ALL_PROXY",
-  "NO_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "all_proxy",
-  "no_proxy",
-]);
-
 function tomlString(value: string): string {
   return JSON.stringify(value);
 }
@@ -110,16 +100,10 @@ function buildExpertCodexConfig(
 ): { content: string; envNames: string[] } {
   if (!/^[A-Za-z0-9_-]{1,100}$/.test(config.providerId) || config.wireApi !== "responses")
     throw new Error("INVALID_EXPERT_MODEL_CONFIG");
-  const allowed = new Set(options.envNames);
-  if (config.allowedEnvNames.some((name) => !allowed.has(name))) throw new Error("EXPERT_MODEL_ENV_NOT_ALLOWED");
-  let envKey: string | undefined;
-  if (config.credentialRef) {
-    envKey = options.modelCredentialEnvNames?.[config.credentialRef];
-    if (!envKey || !config.allowedEnvNames.includes(envKey) || !allowed.has(envKey))
-      throw new Error("EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED");
-  } else {
-    envKey = config.allowedEnvNames.find((name) => !PROXY_ENV_NAMES.has(name));
-  }
+  const envKey = resolveExpertModelCredentialEnvName(config, {
+    allowedEnvNames: options.envNames,
+    credentialEnvNames: options.modelCredentialEnvNames,
+  });
   const content = [
     `model = ${tomlString(config.model)}`,
     `model_provider = ${tomlString(config.providerId)}`,
@@ -134,7 +118,7 @@ function buildExpertCodexConfig(
     "",
   ].join("\n");
   const envNames = [
-    ...new Set([...config.allowedEnvNames, ...options.envNames.filter((name) => PROXY_ENV_NAMES.has(name))]),
+    ...new Set([...config.allowedEnvNames, ...options.envNames.filter((name) => /^(?:HTTP|HTTPS|ALL|NO)_PROXY$|^(?:http|https|all|no)_proxy$/.test(name))]),
   ];
   return { content, envNames };
 }
@@ -602,20 +586,14 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
     let claudeChildEnv: NodeJS.ProcessEnv | undefined;
     if (claim.modelConfig && backend === "claude") {
       const model = claim.modelConfig;
-      const allowed = new Set(options.envNames);
-      if (model.allowedEnvNames.some((name) => !allowed.has(name))) throw new Error("EXPERT_MODEL_ENV_NOT_ALLOWED");
-      const source = model.credentialRef
-        ? options.modelCredentialEnvNames?.[model.credentialRef]
-        : model.allowedEnvNames.includes("ANTHROPIC_AUTH_TOKEN")
-          ? "ANTHROPIC_AUTH_TOKEN"
-          : model.allowedEnvNames.includes("ANTHROPIC_API_KEY")
-            ? "ANTHROPIC_API_KEY"
-            : model.allowedEnvNames.includes("CLAUDE_CODE_OAUTH_TOKEN")
-              ? "CLAUDE_CODE_OAUTH_TOKEN"
-              : undefined;
-      if (!source || !allowed.has(source) || !model.allowedEnvNames.includes(source))
-        throw new Error("EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED");
-      if (!process.env[source]) throw new Error("EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED");
+      const source = resolveExpertModelCredentialEnvName(model, {
+        allowedEnvNames: options.envNames,
+        credentialEnvNames: options.modelCredentialEnvNames,
+        fallbackEnvNames: ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        environment: process.env,
+        requireValue: true,
+      });
+      if (!source) throw new Error("EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED");
       const target = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN"].includes(source)
         ? source
         : "ANTHROPIC_API_KEY";
@@ -627,7 +605,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       envNames = [
         ...new Set([
           ...model.allowedEnvNames,
-          ...options.envNames.filter((name) => PROXY_ENV_NAMES.has(name)),
+          ...options.envNames.filter((name) => /^(?:HTTP|HTTPS|ALL|NO)_PROXY$|^(?:http|https|all|no)_proxy$/.test(name)),
           target,
           "ANTHROPIC_BASE_URL",
         ]),
