@@ -977,6 +977,9 @@ test("json planner exposes exact repository resources and node capabilities to t
   assert.match(observedSystem, /requirements.*predicate array/);
   assert.match(observedSystem, /Do not add task, description, instructions, prompt, title, or any other node keys/);
   assert.match(observedSystem, /Each edge object must contain only from, to, and optional predicate/);
+  assert.match(observedSystem, /subject must be null or exactly work\.currentSubjectRevision/);
+  assert.match(observedSystem, /never use symbolic subject placeholders such as current, latest, or HEAD/i);
+  assert.match(observedSystem, /When work\.currentSubjectRevision is null, set subject=null on every node/);
 });
 
 test("json planner forwards cancellation signal to its model", async () => {
