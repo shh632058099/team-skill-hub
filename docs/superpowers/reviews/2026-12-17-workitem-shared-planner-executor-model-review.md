@@ -25,6 +25,8 @@ None identified in the reviewed diff.
 1. Default Rerun previously could auto-route to a different Deployment when the WorkItem had no explicit `requestedDeploymentId`. The policy resolver now pins default Rerun to the latest prior Attempt's Deployment and fails closed if that Deployment is no longer usable. A regression test covers the case where a newer Deployment becomes active.
 2. Credential-reference parsing previously used a normal object and could accept prototype-special keys. The parser now rejects `__proto__`, `constructor`, and `prototype`; a regression test covers this.
 3. The Rerun selector now derives the Expert from the requested Deployment when `requestedExpertId` is absent, so the UI can still offer eligible same-Expert Deployment choices.
+4. Production Planner output first exposed an undocumented node-key assumption: the model added `task`, which strict `DagNode` validation correctly rejects. The prompt now spells out the complete node/edge JSON shape and explicitly forbids extra keys.
+5. A second live Planner smoke run exposed a symbolic subject placeholder (`"current"`) where the DAG validator requires the exact current subject revision or `null`. The prompt now explicitly requires `subject=null` on every node when `work.currentSubjectRevision` is null, and otherwise the exact revision string.
 
 ## Positive observations
 
@@ -37,16 +39,25 @@ None identified in the reviewed diff.
 - Secret values are not included in model fingerprints, WorkItem snapshots, or audit metadata.
 - The Worker runtime and Planner share the common model environment parsing contract.
 - Two WorkItems with different models/credentials are covered by an isolation test.
+- A live Planner invocation against an isolated copy of the production runtime database used the production `ota-gitlab-issue-e2e` Deployment and returned an accepted 7-node proposal with no validator codes.
+- A direct parity check against that same Deployment confirmed `Planner modelConfig === Executor dispatch snapshot modelConfig`, including provider, model, wire API, credential reference and allowlisted environment variable.
+- After the final redeploy, the production Hub returned ready with all 3 repositories healthy; container health was healthy.
 
 ## Verification
 
-- `npm run check`: exit 0; format, lint, TypeScript build and full tests passed.
+- `npm run check`: exit 0 after both production-prompt fixes; format, lint, TypeScript build and full tests passed.
 - Full test suite: 1,267 passed, 0 failed.
 - ESLint reported 683 warnings and 0 errors.
 - `docker compose -f docker-compose.yml -f docker-compose.expert.yml config --quiet`: exit 0.
 - `git diff --check`: exit 0.
 - The Hub's current Expert Deployment metadata and Worker common credential mapping were inspected without printing secret values. The current `ota` Deployment uses the `bst-router` credential reference and `ANTHROPIC_AUTH_TOKEN` allowlist; the Worker config already maps that reference to the same canonical variable.
 
+## Production Rerun limitation
+
+The first explicitly approved production Rerun invoked the configured Planner but returned `PLANNER_OUTPUT_INVALID` because the model emitted the unsupported `task` field. During the same Rerun request the WorkItem subsequently transitioned to terminal `cancelled`; the cancellation event contained no actor/reason details, and no active Attempt was created. The source observation currently reads `active`, so its cancellation cause could not be established from the available WorkItem history. The terminal WorkItem was not manually reopened or mutated.
+
+A second existing candidate was not eligible for Rerun because it used the legacy single-node orchestration engine. Rather than create another production task without explicit authorization, live model validation was completed against an isolated database copy. That Planner proposal was accepted, but it does not prove a real Worker Executor dispatch. Full production Executor acceptance still requires a fresh dynamic-DAG WorkItem.
+
 ## Assessment
 
-No unresolved critical or high-severity issue was identified in this self-review. The implementation is ready for deployment and live Planner/Rerun verification. A genuinely independent code review is still recommended before treating the review requirement as fully satisfied.
+No unresolved critical or high-severity issue was identified in the reviewed implementation. The shared model configuration and live Planner proposal path are validated. Full end-to-end production Executor dispatch remains unverified because the approved WorkItem became terminal-cancelled and no other eligible dynamic-DAG WorkItem was available. A genuinely independent code review is still recommended before treating the review requirement as fully satisfied.
