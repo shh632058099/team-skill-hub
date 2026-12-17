@@ -973,6 +973,10 @@ test("json planner exposes exact repository resources and node capabilities to t
   assert.match(observedSystem, /Use only capabilities advertised by planningContract/);
   assert.match(observedSystem, /MR\/PR.*change_request.*create/);
   assert.match(observedSystem, /apt.*execution detail.*not a DAG node/i);
+  assert.match(observedSystem, /Each node object must contain exactly these keys/);
+  assert.match(observedSystem, /requirements.*predicate array/);
+  assert.match(observedSystem, /Do not add task, description, instructions, prompt, title, or any other node keys/);
+  assert.match(observedSystem, /Each edge object must contain only from, to, and optional predicate/);
 });
 
 test("json planner forwards cancellation signal to its model", async () => {

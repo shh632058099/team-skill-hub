@@ -371,6 +371,11 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
         system: [
           "Propose a Team Skill Hub Dynamic Runtime DAG as strict JSON.",
           "Return exactly {nodes,edges}; never return commands, prose, permissions, evidence claims, or side effects.",
+          "Each node object must contain exactly these keys: id, kind, capability, subject, resource, mutates, requirements; timeoutMs is the only optional key.",
+          "Node field types: id/capability are strings; kind is one of the allowed node kinds; subject/resource are string or null; mutates is boolean; requirements is a predicate array; timeoutMs, when present, is a positive integer.",
+          "Do not add task, description, instructions, prompt, title, or any other node keys. The original user request and its requirements are already supplied in the planning payload; node objects only describe executable DAG structure.",
+          "Each edge object must contain only from, to, and optional predicate.",
+          'Use this exact node shape: {"id":"node-id","kind":"agent","capability":"analysis","subject":null,"resource":"workspace","mutates":false,"requirements":[]}.',
           "Allowed node kinds: agent, verification, review, approval, publication, change_request, wait, external_action.",
           "Logical node IDs are durable identities across revisions: if planned work is retained, keep the exact prior node id and node definition.",
           "Every claimed/running/external-outcome-unknown node in currentGraph must remain present and unchanged; never silently supersede it.",
