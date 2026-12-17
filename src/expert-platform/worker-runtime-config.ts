@@ -143,10 +143,9 @@ export function parseExpertWorkerConfig(env: Record<string, string | undefined>)
   const codexConfigFilePath = env.EXPERT_CODEX_CONFIG_FILE?.trim() || undefined;
   let modelEnvNames: string[];
   try {
-    modelEnvNames = parseExpertModelEnvNames(
-      env.EXPERT_MODEL_ENV_NAMES,
-      [executorBackend === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"],
-    );
+    modelEnvNames = parseExpertModelEnvNames(env.EXPERT_MODEL_ENV_NAMES, [
+      executorBackend === "claude" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY",
+    ]);
   } catch {
     throw new Error("INVALID_WORKER_CONFIG");
   }

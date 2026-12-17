@@ -1601,8 +1601,16 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
     assert.notEqual(aTask.workspaceKey, bTask.workspaceKey);
     assert.equal(aTask.workAttemptId, bTask.workAttemptId);
     const pinnedAttempt = store.getWorkAttempt(aTask.workAttemptId!);
-    assert.equal(pinnedAttempt.deploymentId, "multi-write", "first Attempt must pin the Deployment used by the Planner context");
-    assert.equal(pinnedAttempt.dispatchBinding?.deploymentSnapshot && (pinnedAttempt.dispatchBinding.deploymentSnapshot as any).executor.modelConfig.model, "test");
+    assert.equal(
+      pinnedAttempt.deploymentId,
+      "multi-write",
+      "first Attempt must pin the Deployment used by the Planner context",
+    );
+    assert.equal(
+      pinnedAttempt.dispatchBinding?.deploymentSnapshot &&
+        (pinnedAttempt.dispatchBinding.deploymentSnapshot as any).executor.modelConfig.model,
+      "test",
+    );
     const usageContext = new WorkDagPolicyContextResolver(
       store,
       new ExpertDispatchService(experts, tasks),

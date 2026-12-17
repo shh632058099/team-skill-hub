@@ -2,7 +2,11 @@ import type { ExpertModelConfig } from "./expert-store.js";
 import { createHash } from "node:crypto";
 import { WorkDagJsonPlanner, type WorkDagPlannerModel } from "./work-dag-planners.js";
 import type { WorkDagPlannerFactory } from "./work-dag-engine.js";
-import { parseExpertModelCredentialEnvNames, parseExpertModelEnvNames, resolveExpertModelCredentialEnvName } from "./model-credential-resolver.js";
+import {
+  parseExpertModelCredentialEnvNames,
+  parseExpertModelEnvNames,
+  resolveExpertModelCredentialEnvName,
+} from "./model-credential-resolver.js";
 
 const FORBIDDEN_ENV = /^(PATH|HOME|CODEX_HOME|LD_PRELOAD|LD_LIBRARY_PATH|NODE_OPTIONS|BASH_ENV|ENV|IFS|SHELLOPTS)$/;
 export interface WorkDagPlannerModelClientOptions {
@@ -229,10 +233,7 @@ export function createWorkDagPlannerFactory(
   fetchImpl: typeof fetch = fetch,
 ): WorkDagPlannerFactory & { timeoutMs: number } {
   const allowedEnvNames = parseExpertModelEnvNames(env.EXPERT_MODEL_ENV_NAMES);
-  const credentialEnvNames = parseExpertModelCredentialEnvNames(
-    env.EXPERT_MODEL_CREDENTIAL_REFS_JSON,
-    allowedEnvNames,
-  );
+  const credentialEnvNames = parseExpertModelCredentialEnvNames(env.EXPERT_MODEL_CREDENTIAL_REFS_JSON, allowedEnvNames);
   const rawTimeout = env.EXPERT_WORK_DAG_PLANNER_TIMEOUT_MS?.trim();
   const timeoutMs = rawTimeout ? Number(rawTimeout) : 30_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 10 * 60_000) {

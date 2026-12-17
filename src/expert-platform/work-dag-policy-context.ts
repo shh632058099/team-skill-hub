@@ -473,9 +473,9 @@ export class WorkDagPolicyContextResolver {
   ): { modelConfig: ExpertModelConfig; deploymentId: string; deploymentConfigVersion: number } {
     const activeAttempt = this.workStore.getActiveAttempt(work.workItemId);
     if (activeAttempt) {
-      const binding = activeAttempt.dispatchBinding as
-        | { deploymentSnapshot?: { executor?: { modelConfig?: unknown } } }
-        | null;
+      const binding = activeAttempt.dispatchBinding as {
+        deploymentSnapshot?: { executor?: { modelConfig?: unknown } };
+      } | null;
       const modelConfig = binding?.deploymentSnapshot?.executor?.modelConfig;
       if (!modelConfig || typeof modelConfig !== "object" || Array.isArray(modelConfig)) {
         throw new Error("PLANNER_MODEL_CONFIG_MISSING");
@@ -557,7 +557,9 @@ export class WorkDagPolicyContextResolver {
     const pendingRerun = this.workStore
       .listDagReplanRequests(work.workItemId)
       .find((request) => request.state === "pending" && /^rerun@\d+:/.test(request.reason));
-    const rerunDeploymentId = pendingRerun?.deploymentId ?? undefined;
+    const rerunDeploymentId = pendingRerun
+      ? (pendingRerun.deploymentId ?? attempts.at(-1)?.deploymentId ?? work.requestedDeploymentId ?? undefined)
+      : undefined;
     let rerunDeployment: ReturnType<ExpertStore["getDeployment"]> | undefined;
     if (rerunDeploymentId) {
       try {

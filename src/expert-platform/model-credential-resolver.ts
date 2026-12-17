@@ -11,15 +11,7 @@ const PROXY_ENV_NAMES = new Set([
   "no_proxy",
 ]);
 
-const FORBIDDEN_MODEL_ENV_NAMES = new Set([
-  "NODE_OPTIONS",
-  "PATH",
-  "HOME",
-  "SHELL",
-  "LD_PRELOAD",
-  "LD_LIBRARY_PATH",
-]);
-
+const FORBIDDEN_MODEL_ENV_NAMES = new Set(["NODE_OPTIONS", "PATH", "HOME", "SHELL", "LD_PRELOAD", "LD_LIBRARY_PATH"]);
 
 export function parseExpertModelEnvNames(raw: string | undefined, fallback: readonly string[] = []): string[] {
   const values = raw?.trim() ? raw.split(/[\r\n,]+/) : [...fallback];
@@ -59,6 +51,9 @@ export function parseExpertModelCredentialEnvNames(
   for (const [ref, envName] of entries) {
     if (
       !/^[A-Za-z0-9._:-]{1,100}$/.test(ref) ||
+      ref === "__proto__" ||
+      ref === "constructor" ||
+      ref === "prototype" ||
       typeof envName !== "string" ||
       !/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(envName) ||
       FORBIDDEN_MODEL_ENV_NAMES.has(envName) ||
@@ -104,7 +99,8 @@ export function resolveExpertModelCredentialEnvName(
   }
   if (
     !/^[A-Za-z_][A-Za-z0-9_]*$/.test(source) ||
-    (FORBIDDEN_MODEL_ENV_NAMES.has(source) || PROXY_ENV_NAMES.has(source)) ||
+    FORBIDDEN_MODEL_ENV_NAMES.has(source) ||
+    PROXY_ENV_NAMES.has(source) ||
     !config.allowedEnvNames.includes(source) ||
     !processAllowed.has(source)
   ) {

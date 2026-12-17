@@ -5167,7 +5167,12 @@ export class WorkOrchestrationStore {
         workItemId,
         work.activeWorkAttemptId,
         "dag.replan_requested",
-        JSON.stringify({ requestId, requestedBy: principalId, reason: normalizedReason, ...(deploymentId ? { deploymentId } : {}) }),
+        JSON.stringify({
+          requestId,
+          requestedBy: principalId,
+          reason: normalizedReason,
+          ...(deploymentId ? { deploymentId } : {}),
+        }),
         now,
       );
       if (rerunRevision) {

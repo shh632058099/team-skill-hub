@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import {
-  HttpWorkDagPlannerModel,
-  createWorkDagPlannerFactory,
-} from "../src/expert-platform/work-dag-model-client.js";
+import { HttpWorkDagPlannerModel, createWorkDagPlannerFactory } from "../src/expert-platform/work-dag-model-client.js";
 
 test("responses planner client resolves credential ref without persisting secret and extracts output text", async () => {
   let seenUrl = "";
@@ -162,7 +159,11 @@ test("planner factory uses the shared Expert model env contract and a per-WorkIt
     },
   );
   assert.equal(factory.timeoutMs, 45_000);
-  const planner = factory.create({ work: { workItemId: "w" } as never, workflow: {} as never, policyContext: {} as never });
+  const planner = factory.create({
+    work: { workItemId: "w" } as never,
+    workflow: {} as never,
+    policyContext: {} as never,
+  });
   assert.equal(planner.identity, "llm:bst:gpt-6-luna");
   assert.match(planner.version, /ota-bst-router/);
   const model = (planner as unknown as { model: HttpWorkDagPlannerModel }).model;
@@ -170,7 +171,6 @@ test("planner factory uses the shared Expert model env contract and a per-WorkIt
   assert.equal(seenAuthorization, "Bearer shared-secret");
   assert.equal(seenModel, "gpt-6-luna");
 });
-
 
 test("one shared Planner factory isolates concurrent WorkItems with different Expert model configs", async () => {
   const requests: Array<{ url: string; auth: string; model: string }> = [];
@@ -181,23 +181,32 @@ test("one shared Planner factory isolates concurrent WorkItems with different Ex
       OPENAI_API_KEY: "openai-secret",
       ANTHROPIC_AUTH_TOKEN: "anthropic-secret",
     },
-    ({ work }) => work.workItemId === "work-claude"
-      ? {
-          deploymentId: "deployment-claude",
-          deploymentConfigVersion: 2,
-          modelConfig: {
-            providerId: "anthropic-router", model: "claude-test", baseUrl: "https://claude.example/v1",
-            wireApi: "anthropic-messages", credentialRef: "claude-router", allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"],
+    ({ work }) =>
+      work.workItemId === "work-claude"
+        ? {
+            deploymentId: "deployment-claude",
+            deploymentConfigVersion: 2,
+            modelConfig: {
+              providerId: "anthropic-router",
+              model: "claude-test",
+              baseUrl: "https://claude.example/v1",
+              wireApi: "anthropic-messages",
+              credentialRef: "claude-router",
+              allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"],
+            },
+          }
+        : {
+            deploymentId: "deployment-bst",
+            deploymentConfigVersion: 1,
+            modelConfig: {
+              providerId: "bst",
+              model: "gpt-6-luna",
+              baseUrl: "https://router.example/v1",
+              wireApi: "responses",
+              credentialRef: "bst-router",
+              allowedEnvNames: ["OPENAI_API_KEY"],
+            },
           },
-        }
-      : {
-          deploymentId: "deployment-bst",
-          deploymentConfigVersion: 1,
-          modelConfig: {
-            providerId: "bst", model: "gpt-6-luna", baseUrl: "https://router.example/v1",
-            wireApi: "responses", credentialRef: "bst-router", allowedEnvNames: ["OPENAI_API_KEY"],
-          },
-        },
     async (url, init) => {
       const body = JSON.parse(String(init?.body));
       requests.push({
@@ -206,44 +215,52 @@ test("one shared Planner factory isolates concurrent WorkItems with different Ex
         model: body.model,
       });
       return new Response(
-        JSON.stringify(body.model === "claude-test"
-          ? { content: [{ type: "text", text: '{"nodes":[],"edges":[]}' }] }
-          : { output_text: '{"nodes":[],"edges":[]}' }),
+        JSON.stringify(
+          body.model === "claude-test"
+            ? { content: [{ type: "text", text: '{"nodes":[],"edges":[]}' }] }
+            : { output_text: '{"nodes":[],"edges":[]}' },
+        ),
         { status: 200 },
       );
     },
   );
-  const context = (workItemId: string) => ({ work: { workItemId } as never, workflow: {} as never, policyContext: {} as never });
+  const context = (workItemId: string) => ({
+    work: { workItemId } as never,
+    workflow: {} as never,
+    policyContext: {} as never,
+  });
   const plannerA = factory.create(context("work-bst"));
   const plannerB = factory.create(context("work-claude"));
   const modelA = (plannerA as unknown as { model: HttpWorkDagPlannerModel }).model;
   const modelB = (plannerB as unknown as { model: HttpWorkDagPlannerModel }).model;
-  await Promise.all([
-    modelA.complete({ system: "s", payload: {} }),
-    modelB.complete({ system: "s", payload: {} }),
-  ]);
+  await Promise.all([modelA.complete({ system: "s", payload: {} }), modelB.complete({ system: "s", payload: {} })]);
   assert.deepEqual(requests.map((request) => request.model).sort(), ["claude-test", "gpt-6-luna"]);
-  assert.ok(requests.some((request) => request.url === "https://router.example/v1/responses" && request.auth === "Bearer openai-secret"));
-  assert.ok(requests.some((request) => request.url === "https://claude.example/v1/messages" && request.auth === "Bearer anthropic-secret"));
+  assert.ok(
+    requests.some(
+      (request) => request.url === "https://router.example/v1/responses" && request.auth === "Bearer openai-secret",
+    ),
+  );
+  assert.ok(
+    requests.some(
+      (request) => request.url === "https://claude.example/v1/messages" && request.auth === "Bearer anthropic-secret",
+    ),
+  );
   assert.doesNotMatch(plannerA.version + plannerB.version, /openai-secret|anthropic-secret/);
 });
 
 test("planner factory fails closed when common credential configuration is absent or invalid", async () => {
-  const factory = createWorkDagPlannerFactory(
-    { EXPERT_MODEL_ENV_NAMES: "OPENAI_API_KEY" },
-    () => ({
-      deploymentId: "ota",
-      deploymentConfigVersion: 1,
-      modelConfig: {
-        providerId: "bst",
-        model: "gpt-6-luna",
-        baseUrl: "https://router.example/v1",
-        wireApi: "responses",
-        credentialRef: "bst-router",
-        allowedEnvNames: ["OPENAI_API_KEY"],
-      },
-    }),
-  );
+  const factory = createWorkDagPlannerFactory({ EXPERT_MODEL_ENV_NAMES: "OPENAI_API_KEY" }, () => ({
+    deploymentId: "ota",
+    deploymentConfigVersion: 1,
+    modelConfig: {
+      providerId: "bst",
+      model: "gpt-6-luna",
+      baseUrl: "https://router.example/v1",
+      wireApi: "responses",
+      credentialRef: "bst-router",
+      allowedEnvNames: ["OPENAI_API_KEY"],
+    },
+  }));
   const planner = factory.create({ work: {} as never, workflow: {} as never, policyContext: {} as never });
   const model = (planner as unknown as { model: HttpWorkDagPlannerModel }).model;
   await assert.rejects(

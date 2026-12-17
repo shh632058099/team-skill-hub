@@ -154,7 +154,11 @@ test("policy context is derived from pinned deployment and repository capabiliti
     const rerunModel = resolver.resolvePlannerModelConfig(rerunWork, rerunContext);
     assert.equal(rerunModel.deploymentId, "ota-bst");
     assert.equal(rerunModel.modelConfig.model, "gpt-6-luna");
-    assert.equal(rerunWork.requestedDeploymentId, "ota-ro", "Rerun must not mutate the original WorkItem routing intent");
+    assert.equal(
+      rerunWork.requestedDeploymentId,
+      "ota-ro",
+      "Rerun must not mutate the original WorkItem routing intent",
+    );
 
     const baseA = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition, {
       replansUsed: 0,
@@ -174,7 +178,6 @@ test("policy context is derived from pinned deployment and repository capabiliti
     rmSync(dir, { recursive: true, force: true });
   }
 });
-
 
 test("Planner model config resolves from the selected Deployment and then the immutable active Attempt snapshot", () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-planner-model-snapshot-"));
@@ -206,9 +209,16 @@ test("Planner model config resolves from the selected Deployment and then the im
     };
     experts.putDeployment(deployment);
     const work = workStore.createOrReuseWork({
-      principalId: "alice", scope: "team", idempotencyKey: "planner-model-snapshot", sourceType: "mcp",
-      title: "Inspect OTA", description: "Inspect OTA", workflowId: "investigation", expertId: "ota",
-      repositoryId: "repo", deploymentId: "ota-model",
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "planner-model-snapshot",
+      sourceType: "mcp",
+      title: "Inspect OTA",
+      description: "Inspect OTA",
+      workflowId: "investigation",
+      expertId: "ota",
+      repositoryId: "repo",
+      deploymentId: "ota-model",
     });
     const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const dispatch = new ExpertDispatchService(experts, tasks);
@@ -221,36 +231,165 @@ test("Planner model config resolves from the selected Deployment and then the im
 
     experts.putDeployment({ ...deployment, id: "ota-model-stale" });
     const staleWork = workStore.createOrReuseWork({
-      principalId: "alice", scope: "team", idempotencyKey: "planner-model-stale", sourceType: "mcp",
-      title: "Inspect OTA stale", description: "Inspect OTA stale", workflowId: "investigation", expertId: "ota",
-      repositoryId: "repo", deploymentId: "ota-model-stale",
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "planner-model-stale",
+      sourceType: "mcp",
+      title: "Inspect OTA stale",
+      description: "Inspect OTA stale",
+      workflowId: "investigation",
+      expertId: "ota",
+      repositoryId: "repo",
+      deploymentId: "ota-model-stale",
     });
     const staleContext = resolver.resolve(staleWork, workflow);
     experts.putDeployment({
       ...deployment,
       id: "ota-model-stale",
-      executor: { ...deployment.executor, modelConfig: { ...deployment.executor.modelConfig, model: "changed-before-attempt" } },
+      executor: {
+        ...deployment.executor,
+        modelConfig: { ...deployment.executor.modelConfig, model: "changed-before-attempt" },
+      },
     });
-    assert.throws(
-      () => resolver.resolvePlannerModelConfig(staleWork, staleContext),
-      /PLANNER_DEPLOYMENT_CONFIG_STALE/,
-    );
+    assert.throws(() => resolver.resolvePlannerModelConfig(staleWork, staleContext), /PLANNER_DEPLOYMENT_CONFIG_STALE/);
 
     const binding = dispatch.resolve({
-      principalId: "alice", scope: "team", problem: "Inspect OTA", expertId: "ota", selectionMode: "explicit",
-      repositoryId: "repo", deploymentId: "ota-model",
+      principalId: "alice",
+      scope: "team",
+      problem: "Inspect OTA",
+      expertId: "ota",
+      selectionMode: "explicit",
+      repositoryId: "repo",
+      deploymentId: "ota-model",
     });
     workStore.createWorkAttempt(work.workItemId, "alice", "team", work.stateRevision, {
-      reason: "initial", expertId: binding.expertId, deploymentId: binding.deploymentId,
-      deploymentConfigVersion: binding.deploymentConfigVersion, createdBy: "test",
+      reason: "initial",
+      expertId: binding.expertId,
+      deploymentId: binding.deploymentId,
+      deploymentConfigVersion: binding.deploymentConfigVersion,
+      createdBy: "test",
       dispatchBinding: binding as unknown as Record<string, unknown>,
     });
-    experts.putDeployment({ ...deployment, executor: { ...deployment.executor, modelConfig: { ...deployment.executor.modelConfig, model: "live-model-v2" } } });
+    experts.putDeployment({
+      ...deployment,
+      executor: { ...deployment.executor, modelConfig: { ...deployment.executor.modelConfig, model: "live-model-v2" } },
+    });
     const activeWork = workStore.getWorkInternal(work.workItemId);
     const activeContext = resolver.resolve(activeWork, workflow);
     const pinned = resolver.resolvePlannerModelConfig(activeWork, activeContext);
     assert.equal(pinned.modelConfig.model, "gpt-6-luna", "active Attempt must ignore live Deployment changes");
     assert.equal(pinned.deploymentConfigVersion, 1);
+  } finally {
+    workStore.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("default Rerun retains the previous Attempt Deployment instead of silently auto-routing to a newer one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-rerun-deployment-default-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const workStore = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({
+      id: "ota",
+      displayName: "OTA",
+      capabilities: ["ota-analysis"],
+      keywords: ["ota"],
+      active: true,
+    });
+    const previousDeployment = {
+      id: "ota-previous",
+      expertId: "ota",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: {
+        backend: "codex" as const,
+        modelConfig: {
+          providerId: "bst",
+          model: "previous-model",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses" as const,
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    };
+    experts.putDeployment(previousDeployment);
+    const work = workStore.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "rerun-default-deployment",
+      sourceType: "mcp",
+      title: "Inspect OTA",
+      description: "Inspect OTA",
+      workflowId: "investigation",
+      expertId: "ota",
+      repositoryId: "repo",
+    });
+    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
+    const dispatch = new ExpertDispatchService(experts, tasks);
+    const binding = dispatch.resolve({
+      principalId: "alice",
+      scope: "team",
+      problem: work.description,
+      expertId: "ota",
+      selectionMode: "explicit",
+      repositoryId: "repo",
+      deploymentId: "ota-previous",
+    });
+    const attempt = workStore.createWorkAttempt(work.workItemId, "alice", "team", work.stateRevision, {
+      reason: "initial",
+      expertId: binding.expertId,
+      deploymentId: binding.deploymentId,
+      deploymentConfigVersion: binding.deploymentConfigVersion,
+      createdBy: "test",
+      dispatchBinding: binding as unknown as Record<string, unknown>,
+    });
+    const activeWork = workStore.getWorkInternal(work.workItemId);
+    workStore.finishWorkAttempt(
+      work.workItemId,
+      attempt.workAttemptId,
+      "alice",
+      "team",
+      activeWork.stateRevision,
+      "failed",
+      "blocked",
+      200,
+    );
+
+    experts.putDeployment({ ...previousDeployment, active: false });
+    experts.putDeployment({
+      ...previousDeployment,
+      id: "ota-newer",
+      active: true,
+      executor: {
+        ...previousDeployment.executor,
+        modelConfig: { ...previousDeployment.executor.modelConfig, model: "newer-model" },
+      },
+    });
+    const blockedWork = workStore.getWorkInternal(work.workItemId);
+    workStore.requestDagReplan(
+      work.workItemId,
+      "alice",
+      "team",
+      blockedWork.stateRevision,
+      `rerun@${blockedWork.stateRevision + 1}: retry`,
+      300,
+    );
+    const rerunWork = workStore.getWorkInternal(work.workItemId);
+    const resolver = new WorkDagPolicyContextResolver(workStore, dispatch, experts, tasks);
+    const context = resolver.resolve(rerunWork, workflow);
+    assert.equal(
+      context.routingIssue,
+      "RERUN_DEPLOYMENT_FORBIDDEN",
+      "default Rerun must fail closed if its prior Deployment is no longer usable",
+    );
   } finally {
     workStore.close();
     tasks.close();

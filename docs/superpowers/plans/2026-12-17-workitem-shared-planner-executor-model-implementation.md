@@ -35,12 +35,14 @@
 ### Task 1: Shared Expert Model Credential Environment Resolution
 
 **Files:**
+
 - Create: `src/expert-platform/model-credential-resolver.ts`
 - Modify: `src/expert-platform/docker-agent-executor.ts`
 - Test: `tests/expert-platform-model-credential-resolver.test.ts`
 - Test: `tests/expert-platform-docker-agent-executor.test.ts`
 
 **Interfaces:**
+
 - Produces: `resolveExpertModelCredentialEnvName(input): string` where input contains `ExpertModelConfig`, process-allowed environment names, credential-reference mapping, and backend/wire-specific fallback policy. It validates the model allowlist, credential reference mapping, forbidden environment names, and proxy exclusions.
 - Consumes: existing `ExpertModelConfig`, `DockerAgentExecutorOptions.envNames`, and `modelCredentialEnvNames`.
 
@@ -63,6 +65,7 @@
 ### Task 2: Persist and Apply Optional Deployment Selection on Rerun
 
 **Files:**
+
 - Modify: `src/expert-platform/work-dag-runtime.ts`
 - Modify: `src/expert-platform/work-dag-runtime-service.ts`
 - Modify: `src/expert-platform/work-orchestration-store.ts`
@@ -73,6 +76,7 @@
 - Test: UI Rerun interaction test if present
 
 **Interfaces:**
+
 - Produces: `requestRerun(..., options?: { deploymentId?: string })` and admin API body `{ expectedRevision, reason?, deploymentId? }`.
 - Persists: optional `deployment_id` on `work_dag_replan_requests`; null preserves legacy/default behavior.
 - Consumes: selected deployment when resolving the Rerun's initial policy context and first WorkAttempt.
@@ -100,6 +104,7 @@
 ### Task 3: Resolve the Correct Model Snapshot for Each Planner Invocation
 
 **Files:**
+
 - Modify: `src/expert-platform/work-dag-policy-context.ts`
 - Modify: `src/expert-platform/work-dag-engine.ts`
 - Modify: `src/expert-platform/work-dag-expert-adapters.ts`
@@ -110,6 +115,7 @@
 - Test: `tests/work-dag-expert-adapters.test.ts`
 
 **Interfaces:**
+
 - Produces: `WorkDagPolicyContextResolver.resolvePlannerModelConfig(work, workflow, policyContext): { modelConfig: ExpertModelConfig; deploymentId: string; deploymentConfigVersion: number }`.
 - Produces: a context-aware Planner factory interface that resolves `{ planner, timeoutMs }` from a `WorkDagPlannerContext` carrying the selected non-secret `ExpertModelConfig`.
 - Consumes: `WorkAttemptRecord.dispatchBinding.deploymentSnapshot.executor.modelConfig`, `WorkDagPolicyContext.deployment`, and Task 1's credential resolver.
@@ -137,6 +143,7 @@
 ### Task 4: Replace Global Planner Configuration and Seed Fallback in Both Runtime Entrypoints
 
 **Files:**
+
 - Modify: `src/expert-platform/work-dag-model-client.ts`
 - Modify: `src/server.ts`
 - Modify: `src/mcp.ts`
@@ -145,6 +152,7 @@
 - Test: `tests/expert-platform-mcp-e2e.test.ts`
 
 **Interfaces:**
+
 - Produces: one shared `createWorkDagPlannerFactory(env, fetchImpl?)` used by both Server and MCP.
 - Consumes: Task 1 shared credential resolver and Task 2 context-aware Planner factory interface.
 
@@ -170,6 +178,7 @@
 ### Task 5: Unify Deployment Environment Wiring and Remove Planner-Only Settings
 
 **Files:**
+
 - Modify: `docker-compose.yml`
 - Create: `examples/deployment/expert-model.env.example`
 - Create: `examples/deployment/expert-model.env.example`
@@ -177,6 +186,7 @@
 - Test: `tests/deployment-compose-config.test.ts`
 
 **Interfaces:**
+
 - Consumes: Task 3's common `EXPERT_MODEL_ENV_NAMES` and `EXPERT_MODEL_CREDENTIAL_REFS_JSON` contract.
 - Produces: deployment documentation and Compose wiring use the common model allowlist/reference-map contract and forward the canonical credential environment variable used by the selected Expert. The existing ignored local `.env` remains untouched; Compose temporarily maps its old Planner token value to the canonical `ANTHROPIC_AUTH_TOKEN` process variable so the running installation remains compatible until the user migrates the local secret name.
 
@@ -198,22 +208,23 @@
 ### Task 6: Full Regression, Audit, and Final Review
 
 **Files:**
-- Review all changes from Tasks 1–4.
+
+- Review all changes from Tasks 1–5.
 - Add/adjust tests only for concrete regression gaps found during verification/review.
 
-- [ ] **Step 1: Run format check and lint**
+- [x] **Step 1: Run format check and lint**
   - Run: `npm run format:check && npm run lint`
   - Expected: exit 0.
-- [ ] **Step 2: Run TypeScript build**
+- [x] **Step 2: Run TypeScript build**
   - Run: `npm run build`
   - Expected: exit 0.
-- [ ] **Step 3: Run complete test suite**
+- [x] **Step 3: Run complete test suite**
   - Run: `npm test`
   - Expected: all tests pass.
-- [ ] **Step 4: Verify acceptance criteria against code and tests**
+- [x] **Step 4: Verify acceptance criteria against code and tests**
   - Check Claude and Codex model parity, initial planning, active attempt immutability, Rerun/rework, missing credential fail-closed behavior, cross-WorkItem isolation, both runtime entrypoints, and secret redaction.
-- [ ] **Step 5: Review final diff and working-tree preservation**
+- [x] **Step 5: Review final diff and working-tree preservation**
   - Confirm only files/hunks belonging to this plan are staged/committed; preserve unrelated GitLab Issue adapter work already present before implementation.
   - Confirm no credential values, local `.env` changes, or generated artifacts entered commits.
-- [ ] **Step 6: Perform final code review**
+- [x] **Step 6: Perform final code review**
   - No subagent dispatch tool is available in this harness; perform a separate reviewer-style pass using `requesting-code-review/code-reviewer.md` and record that it is a self-review, not an independent review.

@@ -863,7 +863,9 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       new LoggingEventSink(),
     );
     await service.initialize();
-    app = await startServer(config, service, undefined, undefined, undefined, undefined, { workDagPlanner: new WorkDagSeedPlanner() });
+    app = await startServer(config, service, undefined, undefined, undefined, undefined, {
+      workDagPlanner: new WorkDagSeedPlanner(),
+    });
     const address = app.server.address();
     assert.ok(address && typeof address !== "string");
     const mcpUrl = `http://127.0.0.1:${address.port}/mcp`;

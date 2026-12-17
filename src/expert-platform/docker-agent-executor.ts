@@ -118,7 +118,10 @@ function buildExpertCodexConfig(
     "",
   ].join("\n");
   const envNames = [
-    ...new Set([...config.allowedEnvNames, ...options.envNames.filter((name) => /^(?:HTTP|HTTPS|ALL|NO)_PROXY$|^(?:http|https|all|no)_proxy$/.test(name))]),
+    ...new Set([
+      ...config.allowedEnvNames,
+      ...options.envNames.filter((name) => /^(?:HTTP|HTTPS|ALL|NO)_PROXY$|^(?:http|https|all|no)_proxy$/.test(name)),
+    ]),
   ];
   return { content, envNames };
 }
@@ -605,7 +608,9 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       envNames = [
         ...new Set([
           ...model.allowedEnvNames,
-          ...options.envNames.filter((name) => /^(?:HTTP|HTTPS|ALL|NO)_PROXY$|^(?:http|https|all|no)_proxy$/.test(name)),
+          ...options.envNames.filter((name) =>
+            /^(?:HTTP|HTTPS|ALL|NO)_PROXY$|^(?:http|https|all|no)_proxy$/.test(name),
+          ),
           target,
           "ANTHROPIC_BASE_URL",
         ]),

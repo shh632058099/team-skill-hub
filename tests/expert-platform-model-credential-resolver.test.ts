@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveExpertModelCredentialEnvName } from "../src/expert-platform/model-credential-resolver.js";
+import {
+  parseExpertModelCredentialEnvNames,
+  resolveExpertModelCredentialEnvName,
+} from "../src/expert-platform/model-credential-resolver.js";
 import type { ExpertModelConfig } from "../src/expert-platform/expert-store.js";
 
 const config = (overrides: Partial<ExpertModelConfig> = {}): ExpertModelConfig => ({
@@ -27,25 +30,35 @@ test("shared credential resolver resolves the same explicit credential reference
 
 test("shared credential resolver rejects missing references and names outside either allowlist", () => {
   assert.throws(
-    () => resolveExpertModelCredentialEnvName(config(), { allowedEnvNames: ["OPENAI_API_KEY"], credentialEnvNames: {} }),
+    () =>
+      resolveExpertModelCredentialEnvName(config(), { allowedEnvNames: ["OPENAI_API_KEY"], credentialEnvNames: {} }),
     /EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED/,
   );
   assert.throws(
-    () => resolveExpertModelCredentialEnvName(config(), { allowedEnvNames: ["ANTHROPIC_API_KEY"], credentialEnvNames: { "bst-router": "OPENAI_API_KEY" } }),
+    () =>
+      resolveExpertModelCredentialEnvName(config(), {
+        allowedEnvNames: ["ANTHROPIC_API_KEY"],
+        credentialEnvNames: { "bst-router": "OPENAI_API_KEY" },
+      }),
     /EXPERT_MODEL_ENV_NOT_ALLOWED/,
   );
   assert.throws(
-    () => resolveExpertModelCredentialEnvName(config({ allowedEnvNames: ["NODE_OPTIONS"] }), { allowedEnvNames: ["NODE_OPTIONS"], credentialEnvNames: { "bst-router": "NODE_OPTIONS" } }),
+    () =>
+      resolveExpertModelCredentialEnvName(config({ allowedEnvNames: ["NODE_OPTIONS"] }), {
+        allowedEnvNames: ["NODE_OPTIONS"],
+        credentialEnvNames: { "bst-router": "NODE_OPTIONS" },
+      }),
     /EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED/,
   );
 });
 
 test("shared credential resolver rejects proxy variables as credentials", () => {
   assert.throws(
-    () => resolveExpertModelCredentialEnvName(config({ allowedEnvNames: ["HTTPS_PROXY"] }), {
-      allowedEnvNames: ["HTTPS_PROXY"],
-      credentialEnvNames: { "bst-router": "HTTPS_PROXY" },
-    }),
+    () =>
+      resolveExpertModelCredentialEnvName(config({ allowedEnvNames: ["HTTPS_PROXY"] }), {
+        allowedEnvNames: ["HTTPS_PROXY"],
+        credentialEnvNames: { "bst-router": "HTTPS_PROXY" },
+      }),
     /EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED/,
   );
 });
@@ -65,12 +78,13 @@ test("shared credential resolver supports backend fallback order and optional va
     "ANTHROPIC_AUTH_TOKEN",
   );
   assert.throws(
-    () => resolveExpertModelCredentialEnvName(config(), {
-      allowedEnvNames: ["OPENAI_API_KEY"],
-      credentialEnvNames: { "bst-router": "OPENAI_API_KEY" },
-      environment: {},
-      requireValue: true,
-    }),
+    () =>
+      resolveExpertModelCredentialEnvName(config(), {
+        allowedEnvNames: ["OPENAI_API_KEY"],
+        credentialEnvNames: { "bst-router": "OPENAI_API_KEY" },
+        environment: {},
+        requireValue: true,
+      }),
     /EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED/,
   );
   assert.equal(
@@ -82,4 +96,16 @@ test("shared credential resolver supports backend fallback order and optional va
     }),
     "OPENAI_API_KEY",
   );
+});
+
+test("credential reference parser rejects prototype-polluting reference names", () => {
+  assert.throws(
+    () =>
+      parseExpertModelCredentialEnvNames('{"__proto__":"OPENAI_API_KEY","bst-router":"OPENAI_API_KEY"}', [
+        "OPENAI_API_KEY",
+      ]),
+    /INVALID_EXPERT_MODEL_CREDENTIAL_REFS/,
+  );
+  const mapping = parseExpertModelCredentialEnvNames('{"bst-router":"OPENAI_API_KEY"}', ["OPENAI_API_KEY"]);
+  assert.deepEqual(mapping, { "bst-router": "OPENAI_API_KEY" });
 });

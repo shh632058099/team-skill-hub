@@ -139,9 +139,7 @@ export class WorkDagPlannerCoordinator {
     let timeout: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
     try {
-      planner = "create" in this.planner
-        ? this.planner.create({ work, workflow, policyContext })
-        : this.planner;
+      planner = "create" in this.planner ? this.planner.create({ work, workflow, policyContext }) : this.planner;
       const timedOut = new Promise<never>((_resolve, reject) => {
         timeout = setTimeout(() => {
           reject(new Error("PLANNER_TIMEOUT"));

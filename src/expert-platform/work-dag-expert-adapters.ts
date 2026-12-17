@@ -317,7 +317,10 @@ class ExpertTaskDagAdapterBase {
       requirementSnapshot?.policyContext?.deployment?.deploymentId ??
       work.requestedDeploymentId;
     const selectedExpertId =
-      attempt?.expertId ?? work.requestedExpertId ?? requirementSnapshot?.policyContext?.deployment?.expertId ?? undefined;
+      attempt?.expertId ??
+      work.requestedExpertId ??
+      requirementSnapshot?.policyContext?.deployment?.expertId ??
+      undefined;
     const resolveForProblem = (problem: string) =>
       this.dispatch.resolve({
         principalId: work.principalId,
@@ -332,10 +335,7 @@ class ExpertTaskDagAdapterBase {
       });
     const resolved =
       requirementRevision > 0
-        ? resolveRequirementRouting(
-            requirementSnapshot!,
-            resolveForProblem,
-          )
+        ? resolveRequirementRouting(requirementSnapshot!, resolveForProblem)
         : resolveForProblem(work.description);
     if (attempt && resolved.deploymentConfigVersion !== attempt.deploymentConfigVersion) {
       throw new Error("STALE_DEPLOYMENT_CONFIG");
