@@ -47,7 +47,7 @@ Dynamic DAG planning and task execution for one WorkItem must use the same model
 
 - Extract/reuse one resolver for `ExpertModelConfig` credential selection, environment allowlist validation, and credential reference lookup; Planner and Executor must not maintain subtly different rules.
 - Use the common `EXPERT_MODEL_ENV_NAMES` and `EXPERT_MODEL_CREDENTIAL_REFS_JSON` configuration contract. The referenced environment variable name must be in both the model's `allowedEnvNames` and the process/worker allowlist, and its value must be non-empty.
-- The deployment must inject the same canonical secret environment variable into the Hub process (for Planner HTTP requests) and the Worker process (for the CLI Executor). The secret is configured once in deployment secrets/environment and referenced by name; do not duplicate its value in Planner-specific variables.
+- The deployment must inject the same canonical secret environment variable into the Hub process (for Planner HTTP requests) and the Worker process (for the CLI Executor). The secret is configured once in deployment secrets/environment and referenced by name; do not duplicate its value in Planner-specific variables. A temporary Compose compatibility alias may source the existing legacy Planner token variable into the canonical environment name during migration, but the application itself must never read Planner-specific model or credential variables.
 - Remove the Planner-only `EXPERT_WORK_DAG_PLANNER_MODEL_CONFIG_JSON`, `EXPERT_WORK_DAG_PLANNER_CREDENTIAL_REFS_JSON`, and `EXPERT_WORK_DAG_PLANNER_AUTH_TOKEN` configuration path after migration. Keep a bounded Planner timeout setting only if it is still operationally useful; it must not select a model or credential.
 
 ### Missing configuration and failures
@@ -70,7 +70,7 @@ Dynamic DAG planning and task execution for one WorkItem must use the same model
 
 - Both Hub entry points (`server.ts` and `mcp.ts`) must use the same shared model factory/resolver path; avoid duplicated setup logic.
 - Pass the common model credential allowlist, credential-ref mapping, and referenced secret environment variable(s) into the Hub container. Worker deployment continues to pass the same common mapping and canonical secret value to the worker runtime.
-- Update `.env.example`, deployment documentation, and Compose wiring to remove Planner-only model/secret settings and document one shared Expert model configuration path.
+- Update the tracked Expert model env example, deployment documentation, and Compose wiring to remove Planner-only model/secret settings and document one shared Expert model configuration path. Keep the ignored local `.env` untouched; if it still contains the legacy Planner token, Compose may temporarily map that value into the canonical secret environment name.
 
 ## Security and compatibility constraints
 

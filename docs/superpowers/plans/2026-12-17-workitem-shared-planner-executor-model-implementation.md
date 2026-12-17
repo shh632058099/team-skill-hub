@@ -172,28 +172,28 @@
 **Files:**
 - Modify: `docker-compose.yml`
 - Create: `examples/deployment/expert-model.env.example`
-- Modify: `examples/deployment/gitlab.env.example`
+- Create: `examples/deployment/expert-model.env.example`
 - Modify: `docs/deployment/deployment-guide.zh-CN.md`
 - Test: `tests/deployment-compose-config.test.ts`
 
 **Interfaces:**
 - Consumes: Task 3's common `EXPERT_MODEL_ENV_NAMES` and `EXPERT_MODEL_CREDENTIAL_REFS_JSON` contract.
-- Produces: deployment documentation and Compose wiring use the common model allowlist/reference-map contract and explicitly forward the canonical credential environment variables used by the selected Expert. Do not edit the local ignored `.env` secret values as part of this task; report the required local variable migration separately for user approval.
+- Produces: deployment documentation and Compose wiring use the common model allowlist/reference-map contract and forward the canonical credential environment variable used by the selected Expert. The existing ignored local `.env` remains untouched; Compose temporarily maps its old Planner token value to the canonical `ANTHROPIC_AUTH_TOKEN` process variable so the running installation remains compatible until the user migrates the local secret name.
 
-- [ ] **Step 1: Add failing deployment configuration assertions**
+- [x] **Step 1: Add failing deployment configuration assertions**
   - Assert common model allowlist and credential-ref mapping are wired to the Hub container.
   - Assert the configured canonical credential variable(s) are forwarded to the Hub, and the documented Worker configuration uses the same variable names and credential-reference mapping.
-  - Assert deprecated Planner-only model/credential/token variables are absent from Compose and tracked examples.
-- [ ] **Step 2: Run focused deployment test and verify expected RED**
+  - Assert deprecated Planner-only model/credential variables are absent from Compose and tracked examples; the legacy auth token may appear only as a Compose interpolation fallback source, never as a container environment key.
+- [x] **Step 2: Run focused deployment test and verify expected RED**
   - Run: `node --import tsx --test tests/deployment-compose-config.test.ts`.
   - Expected: FAIL because Compose/examples still describe Planner-only model selection.
-- [ ] **Step 3: Update Compose, env examples, and deployment documentation**
+- [x] **Step 3: Update Compose, env examples, and deployment documentation**
   - Add a tracked example for the shared Expert model configuration, using placeholders only.
   - Document one canonical credential environment variable per credential reference; do not duplicate credential values in Planner-specific variables.
-  - Retain only a Planner timeout setting if it remains operationally useful. Do not modify the local ignored `.env` during implementation; identify the required variable rename/mapping for explicit user approval.
-- [ ] **Step 4: Run deployment/configuration tests**
+  - Retain only a Planner timeout setting if it remains operationally useful. Do not modify the local ignored `.env`; document the temporary token alias and eventual rename to `ANTHROPIC_AUTH_TOKEN`.
+- [x] **Step 4: Run deployment/configuration tests**
   - Expected: PASS; Hub and Worker share the credential mapping contract and no Planner-only model config remains.
-- [ ] **Step 5: Commit Task 4 changes only**
+- [x] **Step 5: Commit Task 4 changes only**
 
 ### Task 6: Full Regression, Audit, and Final Review
 

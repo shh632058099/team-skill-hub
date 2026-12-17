@@ -116,6 +116,23 @@ SKILL_HUB_API_KEYS_JSON=
 
 普通开发者 API Key 不需要写进 `.env`，服务启动后从 Admin Web 创建即可。
 
+### Expert 模型与 Planner 凭据配置
+
+Dynamic DAG 的 Planner 不再使用独立模型配置。Planner 和 Executor 都从当前 WorkItem 选定的 Expert Deployment 的 `executor.modelConfig` 读取 `providerId`、`model`、`baseUrl`、`wireApi` 和 `credentialRef`；Rerun 默认沿用原 Deployment，也可以显式切换到同一 Expert 的其他有效 Deployment。
+
+Hub 和 Worker 使用同一套凭据引用约定：
+
+```dotenv
+EXPERT_MODEL_ENV_NAMES=ANTHROPIC_AUTH_TOKEN
+EXPERT_MODEL_CREDENTIAL_REFS_JSON={"bst-router":"ANTHROPIC_AUTH_TOKEN","anthropic-router":"ANTHROPIC_AUTH_TOKEN"}
+ANTHROPIC_AUTH_TOKEN=<与 Claude Worker 相同的 BST Router 凭据>
+EXPERT_WORK_DAG_PLANNER_TIMEOUT_MS=30000
+```
+
+可复制 `examples/deployment/expert-model.env.example` 作为配置模板。`EXPERT_MODEL_CREDENTIAL_REFS_JSON` 只保存 credentialRef 到环境变量名的映射，不保存密钥。Hub 容器必须能读取映射所指向的环境变量；Worker 的环境文件也必须使用相同的变量名和映射。不要把密钥写入 Expert Deployment、WorkItem 或 Planner 配置 JSON。
+
+旧的 `EXPERT_WORK_DAG_PLANNER_MODEL_CONFIG_JSON` 和 `EXPERT_WORK_DAG_PLANNER_CREDENTIAL_REFS_JSON` 已废弃。现有部署可暂时通过 Compose 兼容读取旧的 `EXPERT_WORK_DAG_PLANNER_AUTH_TOKEN` 作为 `ANTHROPIC_AUTH_TOKEN` 的来源；迁移完成后，应将密钥改名为 `ANTHROPIC_AUTH_TOKEN`，并删除旧的 Planner 专用变量。缺少 Deployment 模型配置或凭据时，Planner 会明确失败，不会静默降级到 Seed Planner。
+
 ### 6. 启动
 
 生产环境：
