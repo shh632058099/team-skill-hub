@@ -39,6 +39,12 @@ const EVIDENCE_ON_CHANGE =
   /\b(?:if|when)\b.{0,40}\b(?:(?:code|source)\s+)?(?:changes?|modified|updated)\b|\bafter\b.{0,30}\b(?:code\s+)?changes?\b|(?:若|如果|如|当).{0,24}(?:代码)?(?:修改|改动|变更)|(?:代码)?(?:修改|改动|变更)后/i;
 const REQUIRED_MUTATION =
   /\b(?:must|shall)\b.{0,80}\b(?:(?:make|apply|perform|produce|create)\b.{0,40}\b(?:code|source|file|files|change|changes)\b|(?:modify|edit|update)\b.{0,40}\b(?:code|source|file|files)\b)|(?:必须|务必).{0,80}(?:(?:实际)?(?:产生|进行|完成|做|作出|实施).{0,40}(?:文件|代码)?(?:修改|改动|变更)|(?:修改|改动|变更|编辑|更新)(?:文件|代码)?)/i;
+const FUNCTIONAL_BEHAVIOR_MARKER =
+  /\b(?:accept|support|handle|allow|preserve|return|calculate|compute|process|parse|serialize|store|load|expose|maintain|match|contain|include|exclude|reject|emit)\b|支持|接收|处理|返回|允许|保留|解析|序列化|存储|加载|计算/i;
+const FUNCTIONAL_INTERFACE_MARKER =
+  /\b(?:api|updates?|functions?|methods?|interfaces?|parameters?|arguments?|inputs?|outputs?|buffers?|chunks?|calls?|requests?|responses?|protocols?|algorithms?)\b|接口|函数|方法|参数|输入|输出|缓冲区|分块|调用|请求|响应|协议|算法/i;
+const WORKFLOW_GATE_MARKER =
+  /\b(?:approval|approve|review|publish|publication|release|merge[ -]request|pull[ -]request|branch|commit|push|deploy(?:ment)?|build|compile|test(?:ing)?|verification|validate|validation|evidence|gate|sign[ -]?off|human|manual)\b|审批|批准|审核|发布|合并|分支|提交|推送|部署|构建|编译|测试|验证|证据|门禁|人工/i;
 const ORCHESTRATION_OWNERSHIP_DIRECTIVE =
   /(?:Team\s*Skill\s*Hub|TeamSkillHub).{0,40}\bDAG\b.{0,40}(?:execute|run|own|handle|执行|处理|完成)|(?:由|通过|via|through|owned\s+by).{0,30}(?:Team\s*Skill\s*Hub|TeamSkillHub).{0,30}\bDAG\b/i;
 
@@ -185,12 +191,20 @@ export function resolveWorkIntentDeterministically(originalRequest: string): Res
       }
       continue;
     }
-    if (!requiresMutation) addUnresolved(clause, "UNSUPPORTED_TYPED_REQUIREMENT");
+    // Functional API behavior belongs to the Agent's implementation scope; it is not a
+    // separate orchestration gate. Unknown workflow/execution gates still fail closed.
+    const isFunctionalAcceptanceCriterion =
+      FUNCTIONAL_BEHAVIOR_MARKER.test(clause) &&
+      FUNCTIONAL_INTERFACE_MARKER.test(clause) &&
+      !WORKFLOW_GATE_MARKER.test(clause);
+    if (!requiresMutation && !isFunctionalAcceptanceCriterion) {
+      addUnresolved(clause, "UNSUPPORTED_TYPED_REQUIREMENT");
+    }
   }
 
   return {
     resolverIdentity: "builtin-intent-resolver",
-    resolverVersion: "typed-v12",
+    resolverVersion: "typed-v13",
     originalRequest: request,
     originalRequestDigest: stableDigest(request),
     requirements,

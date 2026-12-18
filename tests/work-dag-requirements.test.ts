@@ -2273,3 +2273,27 @@ test("RequirementSnapshot persists verifiable policy projection and pins only au
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("functional API behavior requirements stay in agent scope instead of becoming unresolved workflow gates", () => {
+  const resolved = resolveWorkIntentDeterministically(
+    "The update must accept arbitrary chunks, including zero-length chunks, and support multiple consecutive calls.",
+  );
+  assert.deepEqual(resolved.requirements, []);
+  assert.deepEqual(resolved.unresolved, []);
+
+  const unsupportedGate = resolveWorkIntentDeterministically(
+    "You must provide the custom release evidence before completion.",
+  );
+  assert.equal(unsupportedGate.unresolved.length, 1);
+  assert.equal(unsupportedGate.unresolved[0]?.reason, "UNSUPPORTED_TYPED_REQUIREMENT");
+
+  const mixedBehaviorAndGate = resolveWorkIntentDeterministically(
+    "The API must support arbitrary chunks and require human approval before release.",
+  );
+  assert.equal(mixedBehaviorAndGate.unresolved.length, 1);
+  assert.match(mixedBehaviorAndGate.unresolved[0]!.text, /human approval/i);
+
+  const chineseBehavior =
+    resolveWorkIntentDeterministically("接口必须支持任意长度分块，包括零长度分块和连续多次调用。");
+  assert.deepEqual(chineseBehavior.unresolved, []);
+});
