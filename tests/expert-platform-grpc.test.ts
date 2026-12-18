@@ -278,6 +278,33 @@ test("workspace.ready updates the durable Workspace and stale reports are fenced
     assert.deepEqual(environment.packages, ["libssl-dev"]);
 
     await client.completeTask(claim!, "done");
+    const parentWork = work.getWorkInternal(item.workItemId);
+    work.finishWorkAttempt(
+      item.workItemId,
+      attempt.workAttemptId,
+      "alice",
+      "org",
+      parentWork.stateRevision,
+      "succeeded",
+      "waiting_review",
+      Date.now(),
+    );
+    const waitingForReplan = work.getWorkInternal(item.workItemId);
+    const policyReplanAttempt = work.createWorkAttempt(
+      item.workItemId,
+      "alice",
+      "org",
+      waitingForReplan.stateRevision,
+      {
+        reason: "policy_replan",
+        expertId: "ota",
+        deploymentId: "ota-default",
+        deploymentConfigVersion: 1,
+        parentWorkAttemptId: attempt.workAttemptId,
+      },
+      Date.now() + 1,
+    );
+    assert.equal(policyReplanAttempt.workspaceId, null);
 
     const followup = tasks.submit({
       principalId: "alice",
@@ -285,11 +312,16 @@ test("workspace.ready updates the durable Workspace and stale reports are fenced
       idempotencyKey: "grpc-workspace-v2-followup",
       problem: "review existing workspace",
       expertId: "ota",
+      workItemId: item.workItemId,
+      workAttemptId: policyReplanAttempt.workAttemptId,
+      workflowId: policyReplanAttempt.workflowId,
+      workflowVersion: policyReplanAttempt.workflowVersion,
       workspaceKey: workspace.workspaceKey,
       workspacePermissionModel: "single-uid-v2",
       workspaceOwnerUid: 999,
       workspaceOwnerGid: 988,
     } as any);
+    work.linkAttemptTask(policyReplanAttempt.workAttemptId, followup.taskId);
     const legacyClient = new ExpertWorkerClient(server.address, { workerId: "worker-1", credential: token });
     assert.equal(await legacyClient.claimTask("worker-1", "ota"), null);
     legacyClient.close();
@@ -299,6 +331,18 @@ test("workspace.ready updates the durable Workspace and stale reports are fenced
     assert.equal((v2Claim as any)?.workspacePermissionModel, "single-uid-v2");
     assert.equal((v2Claim as any)?.workspaceOwnerUid, 999);
     assert.equal((v2Claim as any)?.workspaceOwnerGid, 988);
+    await client.reportTaskStage(
+      v2Claim!,
+      "workspace.ready",
+      JSON.stringify({
+        workspaceKey: workspace.workspaceKey,
+        path: "/srv/expert/workspaces/" + workspace.workspaceKey,
+        commitSha: "a".repeat(40),
+        permissionModel: "single-uid-v2",
+        ownerUid: 999,
+        ownerGid: 988,
+      }),
+    );
     await client.completeTask(v2Claim!, "done");
     await assert.rejects(
       () =>

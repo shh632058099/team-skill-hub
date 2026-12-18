@@ -66,7 +66,7 @@ import {
   createExternalActionDagAdapters,
 } from "./expert-platform/work-dag-external-adapters.js";
 import { normalizeSourceRepository } from "./expert-platform/source-repository.js";
-import { RUNTIME_PROFILE_IDS } from "./expert-platform/runtime-profile-policy.js";
+import { RUNTIME_PROFILE_IDS, resolveRuntimeProfilePolicy } from "./expert-platform/runtime-profile-policy.js";
 import {
   createWorkerAvailabilityProbe,
   PersistentWorkerRegistry,
@@ -1088,6 +1088,80 @@ export async function startServer(
         ...(status ? { status: status as WorkStatus } : {}),
         ...(request.query.q?.trim() ? { q: request.query.q.trim() } : {}),
       });
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.get("/admin/api/shared-reviewer", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      return {
+        config: runtime.work.getSharedReviewerConfig(),
+        deployments: runtime.experts.listDeployments().map((deployment) => ({
+          id: deployment.id,
+          expertId: deployment.expertId,
+          active: deployment.active,
+          runtimeProfile: deployment.runtimeProfile,
+          workspaceAccess: (() => {
+            try {
+              return resolveRuntimeProfilePolicy(deployment.runtimeProfile).workspaceAccess;
+            } catch {
+              return null;
+            }
+          })(),
+          hasRepositories: deployment.repositoryIds.length > 0 || (deployment.repositories?.length ?? 0) > 0,
+          repositoryIds: deployment.repositoryIds,
+          principals: deployment.principals,
+        })),
+      };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.put<{
+    Body: { enabled: boolean; deploymentId: string | null; maxReworkAttempts: number };
+  }>("/admin/api/shared-reviewer", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    const body = request.body;
+    if (
+      !body ||
+      typeof body.enabled !== "boolean" ||
+      !(
+        body.deploymentId === null ||
+        (typeof body.deploymentId === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(body.deploymentId))
+      ) ||
+      !Number.isSafeInteger(body.maxReworkAttempts) ||
+      body.maxReworkAttempts < 1 ||
+      body.maxReworkAttempts > 10
+    ) {
+      return reply.code(400).send({ error: "INVALID_SHARED_REVIEWER_CONFIG" });
+    }
+    try {
+      const runtime = requireWorkRuntime();
+      if (body.enabled) {
+        const deployment = runtime.experts.listDeployments().find((item) => item.id === body.deploymentId);
+        if (!deployment || !deployment.active)
+          return reply.code(400).send({ error: "SHARED_REVIEWER_DEPLOYMENT_UNAVAILABLE" });
+        const expert = runtime.experts.getDefinition(deployment.expertId);
+        if (!expert.active) return reply.code(400).send({ error: "SHARED_REVIEWER_EXPERT_UNAVAILABLE" });
+        let policy;
+        try {
+          policy = resolveRuntimeProfilePolicy(deployment.runtimeProfile);
+        } catch {
+          return reply.code(400).send({ error: "SHARED_REVIEWER_RUNTIME_PROFILE_INVALID" });
+        }
+        if (policy.workspaceAccess !== "read-only") {
+          return reply.code(400).send({ error: "SHARED_REVIEWER_REQUIRES_READONLY_RUNTIME" });
+        }
+        if (deployment.repositoryIds.length === 0 && (deployment.repositories?.length ?? 0) === 0) {
+          return reply.code(400).send({ error: "SHARED_REVIEWER_REPOSITORY_REQUIRED" });
+        }
+      }
+      const config = runtime.work.putSharedReviewerConfig(body);
+      return { config };
     } catch (error) {
       return adminWorkError(error, reply);
     }

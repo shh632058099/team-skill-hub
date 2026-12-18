@@ -1725,7 +1725,6 @@ test("configured reviewer expert runs an independent owner-affine review task an
     );
     const implementation = f.tasks.claim("worker-a", 1_200, 30_000, "ota")!;
     f.tasks.complete(implementation, "implementation result", 2_000, { commitSha: "a".repeat(40) });
-
     const reviewing = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
     assert.equal(reviewing.work.status, "running");
     assert.equal(reviewing.attempts[0]!.status, "active");
@@ -3552,6 +3551,282 @@ test("single-uid-v2 survives review rework and repeated verification into public
     );
     assert.equal(f.work.getDagContext(workId).facts["publication.succeeded"], true);
     assert.equal(f.work.getDagContext(workId).facts["change_request.created"], true);
+  } finally {
+    f.close();
+  }
+});
+
+test("shared Reviewer Deployment is used for final review when Workflow has no explicit reviewer", () => {
+  const f = fixture();
+  try {
+    f.experts.putDefinition({
+      id: "shared-reviewer",
+      displayName: "Shared Reviewer",
+      capabilities: ["review"],
+      keywords: [],
+      active: true,
+    });
+    f.experts.putDeployment({
+      id: "shared-reviewer-codex",
+      expertId: "shared-reviewer",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+    f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-codex", maxReworkAttempts: 2 });
+    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "shared-reviewer-work" });
+    const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
+    f.work.assignWorkspaceOwner(
+      workspace.workspaceId,
+      "worker-a",
+      "/srv/workspaces/" + workspace.workspaceKey,
+      1_100,
+      "a".repeat(40),
+    );
+    const implementation = f.tasks.claim("worker-a", 1_200, 30_000, "ota")!;
+    f.tasks.complete(implementation, "implementation result", 2_000, { commitSha: "a".repeat(40) });
+    const baseEnvironment = bindTestEnvironment(f.work, workspace.workspaceId, "worker-a", 2_100);
+    const reviewerEnvironment = f.work.advanceWorkspaceExecutionEnvironment(
+      workspace.workspaceId,
+      "worker-a",
+      baseEnvironment.revision,
+      {
+        baseImageRef: baseEnvironment.imageRef,
+        baseImageDigest: baseEnvironment.imageDigest,
+        imageRef: "team-skill-hub-expert-codex:reviewer-test",
+        imageDigest: "sha256:" + "2".repeat(64),
+        packages: ["cmake"],
+      },
+      2_200,
+    );
+
+    const reviewing = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
+    assert.equal(reviewing.work.status, "running");
+    assert.equal(reviewing.reviewTask?.expertId, "shared-reviewer");
+    assert.equal(reviewing.reviewTask?.deploymentId, "shared-reviewer-codex");
+    assert.equal(reviewing.reviewTask?.sourceClient, "work_orchestrator_shared_review");
+    assert.equal(reviewing.reviewTask?.requiredWorkerId, "worker-a");
+    assert.equal(reviewing.reviewTask?.executionWorkspaceAccess, "read-only");
+    assert.equal(reviewing.reviewTask?.environmentRevision, reviewerEnvironment.revision);
+    assert.equal(reviewing.reviewTask?.environmentImage, reviewerEnvironment.imageRef);
+    assert.equal(reviewing.reviewTask?.environmentImageDigest, reviewerEnvironment.imageDigest);
+    assert.equal(reviewing.reviewTask?.environmentIdentity, reviewerEnvironment.identity);
+    const reviewClaim = f.tasks.claim("worker-a", 3_100, 30_000, "shared-reviewer")!;
+    assert.match(reviewClaim.problem, /Original user request/);
+    assert.match(reviewClaim.problem, /Subject revision/);
+    assert.match(reviewClaim.problem, /Execution summary/);
+    assert.match(reviewClaim.problem, /verification evidence/);
+  } finally {
+    f.close();
+  }
+});
+
+test("shared Reviewer rework creates a fresh WorkAttempt and carries structured findings to the implementation Agent", () => {
+  const f = fixture();
+  try {
+    f.experts.putDefinition({
+      id: "shared-reviewer",
+      displayName: "Shared Reviewer",
+      capabilities: ["review"],
+      keywords: [],
+      active: true,
+    });
+    f.experts.putDeployment({
+      id: "shared-reviewer-codex",
+      expertId: "shared-reviewer",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+    f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-codex", maxReworkAttempts: 1 });
+    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "shared-reviewer-rework" });
+    const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
+    f.work.assignWorkspaceOwner(
+      workspace.workspaceId,
+      "worker-a",
+      "/srv/workspaces/" + workspace.workspaceKey,
+      1_100,
+      "a".repeat(40),
+    );
+    const implementation = f.tasks.claim("worker-a", 1_200, 30_000, "ota")!;
+    f.tasks.complete(implementation, "implementation result", 2_000, { commitSha: "a".repeat(40) });
+    const reviewing = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
+    assert.equal(reviewing.reviewTask?.deploymentId, "shared-reviewer-codex");
+    const reviewClaim = f.tasks.claim("worker-a", 3_100, 30_000, "shared-reviewer")!;
+    f.tasks.complete(
+      reviewClaim,
+      JSON.stringify({
+        decision: "rework",
+        summary: "A boundary condition is missing",
+        findings: [
+          {
+            severity: "high",
+            category: "correctness",
+            file: "src/crc32.c",
+            line: 42,
+            description: "Null input is dereferenced",
+            evidence: "The pointer is used before validation",
+            suggestion: "Add parameter validation and a test",
+          },
+        ],
+        requirementCoverage: [
+          { requirement: "Keep existing API compatibility", status: "passed", evidence: "Existing API remains" },
+        ],
+      }),
+      3_200,
+      { commitSha: "a".repeat(40) },
+    );
+    const reworkPending = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 4_000);
+    assert.equal(reworkPending.work.status, "rework");
+    const rework = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 4_100);
+    assert.equal(rework.work.status, "running");
+    assert.equal(rework.attempts.length, 2);
+    assert.equal(rework.attempts[1]!.reason, "review_rework");
+    assert.match(rework.attempts[1]!.whatShouldChange ?? "", /src\/crc32.c:42/);
+    assert.equal(rework.reviewTask, null);
+    assert.equal(rework.workspace?.workspaceId, workspace.workspaceId, "rework reuses the same WorkItem workspace");
+    assert.equal(f.work.listReviewDecisions(detail.work.workItemId).at(-1)?.decision, "rework");
+
+    const secondImplementation = f.tasks.claim("worker-a", 4_200, 30_000, "ota")!;
+    f.tasks.complete(secondImplementation, "second implementation result", 4_300, { commitSha: "b".repeat(40) });
+    const secondReviewing = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 4_400);
+    assert.equal(secondReviewing.reviewTask?.deploymentId, "shared-reviewer-codex");
+    const secondReviewClaim = f.tasks.claim("worker-a", 4_500, 30_000, "shared-reviewer")!;
+    f.tasks.complete(
+      secondReviewClaim,
+      JSON.stringify({
+        decision: "rework",
+        summary: "A second blocking issue remains",
+        findings: [{ severity: "high", category: "regression", description: "A regression remains" }],
+        requirementCoverage: [
+          { requirement: "Original request", status: "passed", evidence: "Compared against the requirement" },
+        ],
+      }),
+      4_600,
+      { commitSha: "b".repeat(40) },
+    );
+    const blocked = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 4_700);
+    assert.equal(blocked.work.status, "blocked");
+    assert.equal(blocked.work.blockedReason, "review_rework_limit_reached");
+    assert.equal(
+      blocked.attempts.at(-1)?.status,
+      "succeeded",
+      "the reviewed attempt must be closed before manual fallback",
+    );
+  } finally {
+    f.close();
+  }
+});
+
+test("invalid shared Reviewer output blocks for human review after closing the active WorkAttempt", () => {
+  const f = fixture();
+  try {
+    f.experts.putDefinition({
+      id: "shared-reviewer",
+      displayName: "Shared Reviewer",
+      capabilities: ["review"],
+      keywords: [],
+      active: true,
+    });
+    f.experts.putDeployment({
+      id: "shared-reviewer-codex",
+      expertId: "shared-reviewer",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+    f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-codex", maxReworkAttempts: 2 });
+    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "shared-reviewer-invalid" });
+    const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
+    f.work.assignWorkspaceOwner(
+      workspace.workspaceId,
+      "worker-a",
+      "/srv/workspaces/" + workspace.workspaceKey,
+      1_100,
+      "a".repeat(40),
+    );
+    const implementation = f.tasks.claim("worker-a", 1_200, 30_000, "ota")!;
+    f.tasks.complete(implementation, "implementation result", 2_000, { commitSha: "a".repeat(40) });
+    const reviewing = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
+    const reviewClaim = f.tasks.claim("worker-a", 3_100, 30_000, "shared-reviewer")!;
+    f.tasks.complete(reviewClaim, "The reviewer returned prose instead of JSON", 3_200, { commitSha: "a".repeat(40) });
+    const blocked = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 4_000);
+    assert.equal(blocked.work.status, "blocked");
+    assert.equal(blocked.work.blockedReason, "review_invalid");
+    assert.equal(blocked.work.activeWorkAttemptId, null);
+    assert.equal(blocked.attempts.at(-1)?.status, "succeeded");
+    assert.equal(blocked.reviewTask?.taskId, reviewing.reviewTask?.taskId);
+  } finally {
+    f.close();
+  }
+});
+
+test("Workflow-level Reviewer override takes precedence over the shared Reviewer Deployment", () => {
+  const f = fixture();
+  try {
+    f.experts.putDefinition({
+      id: "shared-reviewer",
+      displayName: "Shared Reviewer",
+      capabilities: ["review"],
+      keywords: [],
+      active: true,
+    });
+    f.experts.putDefinition({
+      id: "workflow-reviewer",
+      displayName: "Workflow Reviewer",
+      capabilities: ["review"],
+      keywords: [],
+      active: true,
+    });
+    f.experts.putDeployment({
+      id: "shared-reviewer-ro",
+      expertId: "shared-reviewer",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+    f.experts.putDeployment({
+      id: "workflow-reviewer-ro",
+      expertId: "workflow-reviewer",
+      repositoryIds: ["ota-repo"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    });
+    f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-ro", maxReworkAttempts: 2 });
+    const base = f.work.getWorkflow("code-fix-default").definition;
+    f.work.putWorkflow("workflow-reviewer-override", 1, {
+      ...structuredClone(base),
+      review: { required: true, reviewerExpertId: "workflow-reviewer" },
+    });
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "workflow-reviewer-override",
+      workflowId: "workflow-reviewer-override",
+    });
+    const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
+    f.work.assignWorkspaceOwner(
+      workspace.workspaceId,
+      "worker-a",
+      "/srv/workspaces/" + workspace.workspaceKey,
+      1_100,
+      "a".repeat(40),
+    );
+    const implementation = f.tasks.claim("worker-a", 1_200, 30_000, "ota")!;
+    f.tasks.complete(implementation, "implementation result", 2_000, { commitSha: "a".repeat(40) });
+    const reviewing = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
+    assert.equal(reviewing.reviewTask?.expertId, "workflow-reviewer");
+    assert.equal(reviewing.reviewTask?.deploymentId, "workflow-reviewer-ro");
+    assert.equal(reviewing.reviewTask?.sourceClient, "work_orchestrator_review");
   } finally {
     f.close();
   }

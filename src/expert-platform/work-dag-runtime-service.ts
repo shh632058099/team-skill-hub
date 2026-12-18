@@ -365,6 +365,29 @@ export class WorkDagRuntime {
           consumeReplanRequest: { requestId: request.requestId, proposalId: proposal.proposalId },
         });
       } else {
+        if (request.reason.startsWith("rerun@") && proposal.status === "noop") {
+          const revision = this.store.getDagRevision(workItemId, after.currentDagRevision);
+          const executions = latestCurrentExecutions(revision.graph.nodes, this.store.listDagExecutions(workItemId));
+          const failure = this.currentFailureReason(after, revision.graph.nodes, executions);
+          if (failure) {
+            try {
+              this.store.retryDagNode(
+                workItemId,
+                failure.node.id,
+                "manual_rerun_after_unchanged_plan:" + request.reason.replace(/^rerun@\d+:\s*/, ""),
+                now,
+                { manualRerun: true },
+              );
+            } catch (error) {
+              if (!(error instanceof Error) || error.message !== "DAG_RETRY_NOT_ALLOWED") throw error;
+              const latest = this.store
+                .listDagExecutions(workItemId)
+                .filter((execution) => execution.nodeId === failure.node.id)
+                .sort((left, right) => right.generation - left.generation)[0];
+              if (!latest || latest.generation <= failure.execution.generation) throw error;
+            }
+          }
+        }
         this.store.consumeDagReplanRequest(request.requestId, proposal.proposalId, now);
       }
     } else if (terminalPolicyRejection) {

@@ -3255,3 +3255,58 @@ test("blocked work persists complete resume metadata and can be explicitly resum
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("shared Reviewer configuration defaults to human review and persists a deployment reference", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-orchestration-reviewer-"));
+  const file = path.join(dir, "runtime.db");
+  let store = new WorkOrchestrationStore(file);
+  try {
+    assert.deepEqual(store.getSharedReviewerConfig(), {
+      enabled: false,
+      deploymentId: null,
+      maxReworkAttempts: 3,
+      fallback: "human",
+    });
+    const saved = store.putSharedReviewerConfig(
+      {
+        enabled: true,
+        deploymentId: "shared-code-review",
+        maxReworkAttempts: 2,
+      },
+      1234,
+    );
+    assert.deepEqual(saved, {
+      enabled: true,
+      deploymentId: "shared-code-review",
+      maxReworkAttempts: 2,
+      fallback: "human",
+    });
+    store.close();
+    store = new WorkOrchestrationStore(file);
+    assert.deepEqual(store.getSharedReviewerConfig(), saved);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("shared Reviewer configuration rejects enabled-without-deployment and invalid retry limits", () => {
+  withStore((store) => {
+    assert.throws(
+      () => store.putSharedReviewerConfig({ enabled: true, deploymentId: null, maxReworkAttempts: 3 }),
+      /INVALID_SHARED_REVIEWER_CONFIG/,
+    );
+    assert.throws(
+      () => store.putSharedReviewerConfig({ enabled: false, deploymentId: "bad id", maxReworkAttempts: 3 }),
+      /INVALID_SHARED_REVIEWER_CONFIG/,
+    );
+    assert.throws(
+      () => store.putSharedReviewerConfig({ enabled: false, deploymentId: null, maxReworkAttempts: 0 }),
+      /INVALID_SHARED_REVIEWER_CONFIG/,
+    );
+    assert.throws(
+      () => store.putSharedReviewerConfig({ enabled: false, deploymentId: null, maxReworkAttempts: 11 }),
+      /INVALID_SHARED_REVIEWER_CONFIG/,
+    );
+  });
+});

@@ -1084,3 +1084,90 @@ test("assertExpertAvailable rejects an expert whose active deployments do not au
     fixture.close();
   }
 });
+
+test("deployment-pinned dispatch selects the configured read-only deployment without ambiguity", () => {
+  const fixture = createExpertAvailabilityFixture();
+  try {
+    fixture.experts.putDefinition({
+      id: "reviewer",
+      displayName: "Reviewer",
+      capabilities: ["review"],
+      keywords: [],
+      active: true,
+    });
+    const base = {
+      expertId: "reviewer",
+      repositoryIds: ["repo-a"],
+      repositories: [],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+    };
+    fixture.experts.putDeployment({ ...base, id: "reviewer-a" });
+    fixture.experts.putDeployment({ ...base, id: "reviewer-b" });
+    const resolved = fixture.dispatch.resolveForDeployment(
+      {
+        principalId: "alice",
+        scope: "team-a",
+        problem: "review the completed work item",
+        repositoryId: "repo-a",
+      },
+      "reviewer-b",
+    );
+    assert.equal(resolved.expertId, "reviewer");
+    assert.equal(resolved.deploymentId, "reviewer-b");
+    assert.equal(resolved.repositoryId, "repo-a");
+  } finally {
+    fixture.close();
+  }
+});
+
+test("deployment-pinned dispatch rejects inactive, inaccessible, repository-mismatched, and writable deployments", () => {
+  const fixture = createExpertAvailabilityFixture();
+  try {
+    fixture.experts.putDefinition({
+      id: "reviewer",
+      displayName: "Reviewer",
+      capabilities: ["review"],
+      keywords: [],
+      active: true,
+    });
+    const base = { expertId: "reviewer", repositories: [], principals: ["alice"], active: true };
+    fixture.experts.putDeployment({
+      ...base,
+      id: "inactive",
+      repositoryIds: ["repo-a"],
+      runtimeProfile: "codex-readonly",
+      active: false,
+    });
+    fixture.experts.putDeployment({
+      ...base,
+      id: "wrong-principal",
+      repositoryIds: ["repo-a"],
+      runtimeProfile: "codex-readonly",
+      principals: ["bob"],
+    });
+    fixture.experts.putDeployment({
+      ...base,
+      id: "wrong-repository",
+      repositoryIds: ["repo-b"],
+      runtimeProfile: "codex-readonly",
+    });
+    fixture.experts.putDeployment({
+      ...base,
+      id: "writable",
+      repositoryIds: ["repo-a"],
+      runtimeProfile: "codex-workspace-write",
+    });
+    const input = { principalId: "alice", scope: "team-a", problem: "review", repositoryId: "repo-a" };
+    assert.throws(() => fixture.dispatch.resolveForDeployment(input, "inactive"), /DEPLOYMENT_FORBIDDEN/);
+    assert.throws(
+      () => fixture.dispatch.resolveForDeployment(input, "wrong-principal"),
+      /EXPERT_FORBIDDEN|DEPLOYMENT_FORBIDDEN/,
+    );
+    assert.throws(() => fixture.dispatch.resolveForDeployment(input, "wrong-repository"), /REPOSITORY_FORBIDDEN/);
+    assert.throws(() => fixture.dispatch.resolveForDeployment(input, "writable"), /RUNTIME_PROFILE_MISMATCH/);
+  } finally {
+    fixture.close();
+  }
+});

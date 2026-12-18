@@ -16,6 +16,7 @@ import {
 } from "../src/expert-platform/work-dag-policy-context.js";
 import {
   classifyRequirementUpdateImpact,
+  downstreamReviewRequirementTexts,
   effectiveObligations,
   effectiveRequirementDigest,
   normalizeWorkRequirements,
@@ -2410,4 +2411,43 @@ test("functional API behavior requirements stay in agent scope instead of becomi
   const chineseBehavior =
     resolveWorkIntentDeterministically("接口必须支持任意长度分块，包括零长度分块和连续多次调用。");
   assert.deepEqual(chineseBehavior.unresolved, []);
+});
+
+test("only delivery requirements handled by downstream DAG nodes are excluded from review coverage", () => {
+  const requirements = {
+    originalRequest: "Create a merge request for the change.\nPreserve the CRC32 API compatibility.",
+    unresolved: [
+      {
+        id: "user:unresolved:code",
+        source: "user",
+        strength: "required",
+        text: "Preserve the CRC32 API compatibility.",
+        reason: "UNSUPPORTED_TYPED_REQUIREMENT",
+      },
+    ],
+  } as any;
+  const graph = {
+    nodes: [
+      { id: "review", kind: "review" },
+      { id: "publish", kind: "publication" },
+      { id: "create-mr", kind: "change_request" },
+    ],
+    edges: [
+      { from: "review", to: "publish" },
+      { from: "publish", to: "create-mr" },
+    ],
+  } as any;
+
+  assert.deepEqual(downstreamReviewRequirementTexts(requirements, graph, "review"), [
+    "Create a merge request for the change.",
+  ]);
+  assert.deepEqual(downstreamReviewRequirementTexts(requirements, graph, "create-mr"), []);
+  assert.deepEqual(
+    downstreamReviewRequirementTexts(
+      { originalRequest: "Do not create a merge request for this change.", unresolved: [] },
+      graph,
+      "review",
+    ),
+    [],
+  );
 });

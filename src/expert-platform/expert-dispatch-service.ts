@@ -130,6 +130,29 @@ export class ExpertDispatchService {
     }
   }
 
+  resolveForDeployment(
+    input: Omit<
+      DispatchInput,
+      "idempotencyKey" | "expertId" | "deploymentId" | "selectionMode" | "requiredWorkspaceAccess"
+    >,
+    deploymentId: string,
+  ): ResolvedDispatch {
+    const normalizedDeploymentId = deploymentId.trim();
+    const deployment = this.experts.listDeployments().find((item) => item.id === normalizedDeploymentId && item.active);
+    if (!deployment) throw new Error("DEPLOYMENT_FORBIDDEN");
+    const runtimePolicy = deploymentRuntimePolicy(deployment.runtimeProfile);
+    if (!runtimePolicy || runtimePolicy.workspaceAccess !== "read-only") {
+      throw new Error("RUNTIME_PROFILE_MISMATCH");
+    }
+    return this.resolve({
+      ...input,
+      expertId: deployment.expertId,
+      deploymentId: deployment.id,
+      selectionMode: "explicit",
+      requiredWorkspaceAccess: "read-only",
+    });
+  }
+
   resolve(input: Omit<DispatchInput, "idempotencyKey"> & { idempotencyKey?: string }): ResolvedDispatch {
     const deployments = this.experts.listDeployments();
     const candidates = deployments.flatMap((deployment) => {

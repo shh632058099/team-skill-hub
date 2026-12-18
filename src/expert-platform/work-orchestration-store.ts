@@ -396,6 +396,13 @@ export interface ReviewDecisionRecord {
   createdAt: number;
 }
 
+export interface SharedReviewerConfig {
+  enabled: boolean;
+  deploymentId: string | null;
+  maxReworkAttempts: number;
+  fallback: "human";
+}
+
 export interface WorkApprovalRecord {
   approvalId: string;
   workItemId: string;
@@ -874,6 +881,13 @@ export class WorkOrchestrationStore {
         "CREATE TABLE IF NOT EXISTS work_repository_workflow_defaults (",
         "  repository_id TEXT PRIMARY KEY,",
         "  workflow_id TEXT NOT NULL,",
+        "  updated_at INTEGER NOT NULL",
+        ");",
+        "CREATE TABLE IF NOT EXISTS work_shared_reviewer_config (",
+        "  singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),",
+        "  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),",
+        "  deployment_id TEXT,",
+        "  max_rework_attempts INTEGER NOT NULL CHECK(max_rework_attempts BETWEEN 1 AND 10),",
         "  updated_at INTEGER NOT NULL",
         ");",
         "CREATE TABLE IF NOT EXISTS work_items (",
@@ -1987,6 +2001,43 @@ export class WorkOrchestrationStore {
     ).map((row) => ({ repositoryId: row.repository_id, workflowId: row.workflow_id, updatedAt: row.updated_at }));
   }
 
+  getSharedReviewerConfig(): SharedReviewerConfig {
+    const row = this.db
+      .prepare("SELECT enabled,deployment_id,max_rework_attempts FROM work_shared_reviewer_config WHERE singleton_id=1")
+      .get() as { enabled: number; deployment_id: string | null; max_rework_attempts: number } | undefined;
+    if (!row) return { enabled: false, deploymentId: null, maxReworkAttempts: 3, fallback: "human" };
+    return {
+      enabled: row.enabled === 1,
+      deploymentId: row.deployment_id,
+      maxReworkAttempts: Number(row.max_rework_attempts),
+      fallback: "human",
+    };
+  }
+
+  putSharedReviewerConfig(
+    input: { enabled: boolean; deploymentId: string | null; maxReworkAttempts: number },
+    now = Date.now(),
+  ): SharedReviewerConfig {
+    const deploymentId = input.deploymentId === null ? null : requiredText(input.deploymentId, 200);
+    if (
+      typeof input.enabled !== "boolean" ||
+      (input.deploymentId !== null && (!deploymentId || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/.test(deploymentId))) ||
+      (input.enabled && !deploymentId) ||
+      !Number.isSafeInteger(input.maxReworkAttempts) ||
+      input.maxReworkAttempts < 1 ||
+      input.maxReworkAttempts > 10 ||
+      !Number.isFinite(now)
+    )
+      throw new Error("INVALID_SHARED_REVIEWER_CONFIG");
+    this.db
+      .prepare(
+        "INSERT INTO work_shared_reviewer_config(singleton_id,enabled,deployment_id,max_rework_attempts,updated_at) VALUES(1,?,?,?,?) " +
+          "ON CONFLICT(singleton_id) DO UPDATE SET enabled=excluded.enabled,deployment_id=excluded.deployment_id,max_rework_attempts=excluded.max_rework_attempts,updated_at=excluded.updated_at",
+      )
+      .run(input.enabled ? 1 : 0, deploymentId, input.maxReworkAttempts, now);
+    return this.getSharedReviewerConfig();
+  }
+
   issueSourceControlTokenHash(
     workItemId: string,
     tokenHash: string,
@@ -2812,6 +2863,32 @@ export class WorkOrchestrationStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  getWorkspaceForTask(taskId: string): WorkspaceRecord | null {
+    const task = this.db
+      .prepare("SELECT work_item_id,work_attempt_id,workspace_key FROM expert_tasks WHERE task_id=?")
+      .get(taskId) as Row | undefined;
+    if (!task) return null;
+    const workItemId = String(task.work_item_id ?? "");
+    const workspaceKey = String(task.workspace_key ?? "");
+    let attemptId = String(task.work_attempt_id ?? "");
+    if (!workItemId || !workspaceKey || !attemptId) return null;
+    const visited = new Set<string>();
+    while (attemptId && !visited.has(attemptId)) {
+      visited.add(attemptId);
+      const workspace = this.db
+        .prepare(
+          "SELECT workspace_id FROM work_workspaces WHERE work_item_id=? AND work_attempt_id=? AND workspace_key=?",
+        )
+        .get(workItemId, attemptId, workspaceKey) as Row | undefined;
+      if (workspace) return this.getWorkspace(String(workspace.workspace_id));
+      const attempt = this.db
+        .prepare("SELECT parent_work_attempt_id FROM work_attempts WHERE work_item_id=? AND work_attempt_id=?")
+        .get(workItemId, attemptId) as Row | undefined;
+      attemptId = String(attempt?.parent_work_attempt_id ?? "");
+    }
+    return null;
   }
 
   getWorkspaceForResource(workAttemptId: string, resourceKey = "workspace"): WorkspaceRecord | null {
@@ -5219,8 +5296,15 @@ export class WorkOrchestrationStore {
         "UPDATE work_dag_replan_requests SET state='consumed',proposal_id=?,consumed_at=? WHERE request_id=? AND state='pending'",
       )
       .run(proposalId, now, requestId);
-    if (changed.changes !== 1) throw new Error("DAG_REPLAN_REQUEST_NOT_PENDING");
-    const row = this.db.prepare("SELECT * FROM work_dag_replan_requests WHERE request_id=?").get(requestId) as Row;
+    const row = this.db.prepare("SELECT * FROM work_dag_replan_requests WHERE request_id=?").get(requestId) as
+      Row | undefined;
+    if (changed.changes !== 1) {
+      if (row && row.state === "consumed" && (row.proposal_id ?? null) === proposalId) {
+        return this.fromDagReplanRequestRow(row);
+      }
+      throw new Error("DAG_REPLAN_REQUEST_NOT_PENDING");
+    }
+    if (!row) throw new Error("DAG_REPLAN_REQUEST_NOT_FOUND");
     return this.fromDagReplanRequestRow(row);
   }
 
@@ -7680,7 +7764,13 @@ export class WorkOrchestrationStore {
     }
   }
 
-  retryDagNode(workItemId: string, nodeId: string, reason: string, now = Date.now()): WorkDagNodeExecutionRecord {
+  retryDagNode(
+    workItemId: string,
+    nodeId: string,
+    reason: string,
+    now = Date.now(),
+    options: { manualRerun?: boolean } = {},
+  ): WorkDagNodeExecutionRecord {
     const normalizedReason = requiredText(reason, 500);
     if (!normalizedReason) throw new Error("INVALID_DAG_RETRY");
     this.db.exec("BEGIN IMMEDIATE");
@@ -7699,7 +7789,7 @@ export class WorkOrchestrationStore {
         .sort((a, b) => b.generation - a.generation)[0];
       if (!previous || previous.state !== "failed") throw new Error("DAG_RETRY_NOT_ALLOWED");
       const nextGeneration = previous.generation + 1;
-      if (nextGeneration > workflow.definition.lifecycle.retry.failure.maxRunsPerWorkAttempt) {
+      if (nextGeneration > workflow.definition.lifecycle.retry.failure.maxRunsPerWorkAttempt && !options.manualRerun) {
         throw new Error("DAG_RETRY_LIMIT_REACHED");
       }
       const idempotencyKey = executionKey(workItemId, node, nextGeneration);
@@ -7735,7 +7825,7 @@ export class WorkOrchestrationStore {
         work.currentSubjectRevision,
         "node.retry_created",
         nodeId,
-        normalizedReason,
+        options.manualRerun ? "manual_rerun:" + normalizedReason : normalizedReason,
         this.getEffectiveDagObligations(workItemId).map((item) => item.id),
         snapshot.policyRef,
         idempotencyKey,
@@ -7746,7 +7836,12 @@ export class WorkOrchestrationStore {
         workItemId,
         work.activeWorkAttemptId,
         "dag.node_retry_created",
-        JSON.stringify({ nodeId, generation: nextGeneration, reason: normalizedReason }),
+        JSON.stringify({
+          nodeId,
+          generation: nextGeneration,
+          reason: normalizedReason,
+          manualRerun: options.manualRerun === true,
+        }),
         now,
       );
       const row = this.db

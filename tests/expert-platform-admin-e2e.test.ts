@@ -68,6 +68,10 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.match(html, /专家配置/);
     assert.match(html, /执行配置/);
     assert.match(html, /Worker 管理/);
+    assert.match(html, /自动 Reviewer/);
+    assert.match(html, /id="sharedReviewerForm"/);
+    assert.match(html, /只列出启用状态且 Runtime Profile 为 Read-only 的 Deployment/);
+    assert.match(html, /\/admin\/api\/shared-reviewer/);
     assert.match(html, /任务运行记录/);
     assert.match(html, /模型调用诊断/);
     assert.match(html, /requestId/);
@@ -191,6 +195,15 @@ test("Admin expert configuration UI manages definitions and execution configurat
       "expert admin inline JavaScript must parse before browser execution",
     );
 
+    const sharedReviewerDefault = await fetch(base + "/admin/api/shared-reviewer");
+    assert.equal(sharedReviewerDefault.status, 200);
+    const sharedReviewerDefaultBody = (await sharedReviewerDefault.json()) as {
+      config: { enabled: boolean; deploymentId: string | null; fallback: string };
+    };
+    assert.equal(sharedReviewerDefaultBody.config.enabled, false);
+    assert.equal(sharedReviewerDefaultBody.config.deploymentId, null);
+    assert.equal(sharedReviewerDefaultBody.config.fallback, "human");
+
     const createdDefinition = await fetch(base + "/admin/api/expert-config/definitions", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -306,6 +319,69 @@ test("Admin expert configuration UI manages definitions and execution configurat
       }),
     });
     assert.equal(createdDeployment.status, 201);
+
+    const createdReviewerDefinition = await fetch(base + "/admin/api/expert-config/definitions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "code-review",
+        displayName: "Code Reviewer",
+        capabilities: ["review"],
+        keywords: [],
+        active: true,
+      }),
+    });
+    assert.equal(createdReviewerDefinition.status, 201);
+    const createdReviewerDeployment = await fetch(base + "/admin/api/expert-config/deployments", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        id: "shared-reviewer-readonly",
+        expertId: "code-review",
+        repositoryIds: ["product-a-ota"],
+        principals: ["team-a"],
+        runtimeProfile: "codex-readonly",
+        active: true,
+        executor: {
+          backend: "codex",
+          modelConfig: {
+            providerId: "router",
+            model: "review-model",
+            baseUrl: "https://router.example/v1",
+            wireApi: "responses",
+            allowedEnvNames: ["OPENAI_API_KEY"],
+          },
+        },
+      }),
+    });
+    assert.equal(createdReviewerDeployment.status, 201);
+    const rejectWritableReviewer = await fetch(base + "/admin/api/shared-reviewer", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, deploymentId: "ota-product-a", maxReworkAttempts: 3 }),
+    });
+    assert.equal(rejectWritableReviewer.status, 400);
+    const savedSharedReviewer = await fetch(base + "/admin/api/shared-reviewer", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, deploymentId: "shared-reviewer-readonly", maxReworkAttempts: 2 }),
+    });
+    assert.equal(savedSharedReviewer.status, 200);
+    const savedSharedReviewerBody = (await savedSharedReviewer.json()) as {
+      config: { enabled: boolean; deploymentId: string; maxReworkAttempts: number };
+    };
+    assert.deepEqual(savedSharedReviewerBody.config, {
+      enabled: true,
+      deploymentId: "shared-reviewer-readonly",
+      maxReworkAttempts: 2,
+      fallback: "human",
+    });
+    const rejectInvalidReviewerLimit = await fetch(base + "/admin/api/shared-reviewer", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true, deploymentId: "shared-reviewer-readonly", maxReworkAttempts: 0 }),
+    });
+    assert.equal(rejectInvalidReviewerLimit.status, 400);
 
     const rejectedUnknownRuntimeProfile = await fetch(base + "/admin/api/expert-config/deployments", {
       method: "POST",
@@ -1080,7 +1156,7 @@ test("Admin expert configuration UI manages definitions and execution configurat
     try {
       assert.deepEqual(
         store.listDefinitions().map((item) => item.id),
-        ["ota"],
+        ["code-review", "ota"],
       );
       assert.equal(store.getDefinition("ota").modelConfig?.providerId, "bst");
       assert.equal(store.getDeployment("ota-product-a").active, false);

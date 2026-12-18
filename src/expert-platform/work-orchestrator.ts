@@ -27,6 +27,7 @@ import type { WorkDagDeliveryTarget } from "./work-dag-delivery-adapters.js";
 import { subjectForResource } from "./work-dag.js";
 import { buildProviderExecutionDiagnostics } from "./work-dag-output-contracts.js";
 import { deterministicWorkspaceFailureCode } from "./executor-failure.js";
+import { parseAgentReviewResult } from "./work-review.js";
 
 export interface SubmitWorkInput extends WorkSubmission {
   sourceSessionId?: string;
@@ -289,23 +290,6 @@ function workAttemptExecutionProblem(work: WorkItemRecord, attempt: WorkAttemptR
     "Original work:",
     work.description,
   ].join("\n");
-}
-
-function parseAgentReviewResult(result: string | null): { decision: "accepted" | "rework"; reason?: string } {
-  if (!result) throw new Error("AGENT_REVIEW_RESULT_INVALID");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(result);
-  } catch {
-    throw new Error("AGENT_REVIEW_RESULT_INVALID");
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("AGENT_REVIEW_RESULT_INVALID");
-  const decision = (parsed as { decision?: unknown }).decision;
-  const reason =
-    typeof (parsed as { reason?: unknown }).reason === "string" ? (parsed as { reason: string }).reason.trim() : "";
-  if (decision !== "accepted" && decision !== "rework") throw new Error("AGENT_REVIEW_RESULT_INVALID");
-  if (decision === "rework" && !reason) throw new Error("AGENT_REVIEW_RESULT_INVALID");
-  return { decision, ...(reason ? { reason } : {}) };
 }
 
 function asResolvedDispatch(binding: Record<string, unknown>): ResolvedDispatch {
@@ -999,13 +983,14 @@ export class WorkOrchestrator {
       return this.detail(workItemId, principalId, scope);
     }
 
+    const agentReviewDecision = input.actorPrincipalId?.startsWith("agent:") ?? false;
     if (input.decision === "accepted") {
       const gate = this.workStore.evaluateCompletionGate(workItemId, principalId, scope);
       if (gate.ready && !TERMINAL_WORK.has(work.status)) {
         work = this.workStore.transitionWork(workItemId, principalId, scope, work.stateRevision, "completed", now);
       }
       const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
-      if (workflow.definition.publication?.required && !TERMINAL_WORK.has(work.status)) {
+      if (workflow.definition.publication?.required && !TERMINAL_WORK.has(work.status) && !agentReviewDecision) {
         return this.reconcileWork(workItemId, principalId, scope, now);
       }
     } else if (input.decision === "rework" && work.status === "waiting_review") {
@@ -1030,7 +1015,9 @@ export class WorkOrchestrator {
         },
         now,
       );
-      return this.reconcileWork(workItemId, principalId, scope, now);
+      return agentReviewDecision
+        ? this.detail(workItemId, principalId, scope)
+        : this.reconcileWork(workItemId, principalId, scope, now);
     } else if (input.decision === "rejected" && !TERMINAL_WORK.has(work.status)) {
       this.workStore.transitionWork(workItemId, principalId, scope, work.stateRevision, "failed", now);
     }
@@ -1763,7 +1750,8 @@ export class WorkOrchestrator {
   private dispatchReviewTask(
     work: WorkItemRecord,
     attempt: WorkAttemptRecord,
-    reviewerExpertId: string,
+    reviewerExpertId: string | undefined,
+    reviewerDeploymentId: string | undefined,
     now: number,
   ): WorkAttemptRecord {
     if (!attempt.workspaceId) throw new Error("WORKSPACE_NOT_FOUND");
@@ -1771,28 +1759,106 @@ export class WorkOrchestrator {
     if (!workspace.ownerWorkerId || !workspace.path || ["removed", "failed"].includes(workspace.state)) {
       throw new Error("WORKSPACE_OWNER_UNAVAILABLE");
     }
-    const resolved = this.dispatch.resolve({
+    const currentSubjectRevision = work.currentSubjectRevision;
+    if (!currentSubjectRevision) throw new Error("WORK_SUBJECT_REQUIRED");
+    const expectedReviewKey = `work:${work.workItemId}:attempt:${attempt.sequence}:review:${currentSubjectRevision}`;
+    if (attempt.reviewTaskId) {
+      try {
+        const existingReview = this.tasks.get(attempt.reviewTaskId, work.principalId, work.scope);
+        if (
+          (existingReview.sourceClient === "work_orchestrator_review" ||
+            existingReview.sourceClient === "work_orchestrator_shared_review") &&
+          existingReview.idempotencyKey === expectedReviewKey
+        ) {
+          return attempt;
+        }
+        throw new Error("STALE_REVIEW_SUBJECT");
+      } catch (error) {
+        if (error instanceof Error && error.message === "STALE_REVIEW_SUBJECT") throw error;
+        // Missing legacy pointer is recoverable through the idempotent task submission below.
+      }
+    }
+    const existingByIdempotency = this.tasks.getByIdempotency(work.principalId, work.scope, expectedReviewKey);
+    if (existingByIdempotency) {
+      if (
+        (existingByIdempotency.sourceClient === "work_orchestrator_review" ||
+          existingByIdempotency.sourceClient === "work_orchestrator_shared_review") &&
+        existingByIdempotency.workspaceKey === workspace.workspaceKey &&
+        existingByIdempotency.workAttemptId === attempt.workAttemptId
+      ) {
+        return this.workStore.linkAttemptReviewTask(attempt.workAttemptId, existingByIdempotency.taskId);
+      }
+      throw new Error("WORK_ATTEMPT_REVIEW_TASK_CONFLICT");
+    }
+    const dispatchInput = {
       principalId: work.principalId,
       scope: work.scope,
       problem: work.description,
-      expertId: reviewerExpertId,
-      selectionMode: "explicit",
       repositoryId: work.repositoryId ?? undefined,
-      requiredWorkspaceAccess: "read-only",
-      preferredBackend: preferredBackendForWork(work),
-    });
+    };
+    const resolved = reviewerDeploymentId
+      ? this.dispatch.resolveForDeployment(dispatchInput, reviewerDeploymentId)
+      : reviewerExpertId
+        ? this.dispatch.resolve({
+            ...dispatchInput,
+            expertId: reviewerExpertId,
+            selectionMode: "explicit",
+            requiredWorkspaceAccess: "read-only",
+            preferredBackend: preferredBackendForWork(work),
+          })
+        : (() => {
+            throw new Error("SHARED_REVIEWER_NOT_CONFIGURED");
+          })();
+    const subjectRevision = work.currentSubjectRevision;
+    if (!subjectRevision) throw new Error("WORK_SUBJECT_REQUIRED");
+    const requirementSnapshot =
+      work.currentRequirementRevision > 0
+        ? this.workStore.getRequirementSnapshot(work.workItemId, work.currentRequirementRevision)
+        : null;
+    const evidence = this.workStore
+      .listEvidence(work.workItemId)
+      .filter((item) => !item.stale && item.subjectRevision === subjectRevision)
+      .map((item) => ({ type: item.type, status: item.status, source: item.source, summary: item.summary }));
+    const executionSummary = this.workStore.listAttempts(work.workItemId).map((item) => ({
+      sequence: item.sequence,
+      reason: item.reason,
+      status: item.status,
+      expertId: item.expertId,
+      deploymentId: item.deploymentId,
+      startedAt: item.startedAt,
+      finishedAt: item.finishedAt,
+    }));
+    const reviewPrompt = [
+      "You are the independent final Reviewer for a completed Team Skill Hub WorkItem.",
+      "Do not modify files, create commits, push branches, or create/modify merge requests.",
+      "Review the exact current subject revision below. Treat missing or stale verification evidence as a blocker; do not infer a test passed from the implementation agent's summary.",
+      "Check original requirements, correctness, regression risk, tests/evidence, security/reliability, maintainability, and delivery completeness where applicable.",
+      'Return ONLY JSON matching: {"decision":"accepted"|"rework","summary":string,"findings":[{"severity":"critical"|"high"|"medium"|"low"|"info","category":"requirement"|"correctness"|"regression"|"test"|"security"|"architecture"|"performance"|"delivery"|"other","file":string,"line":number,"description":string,"evidence":string,"suggestion":string}],"requirementCoverage":[{"requirement":string,"status":"passed"|"missing"|"partial"|"unknown","evidence":string}]}.',
+      "Use decision=accepted only when no blocking finding remains and all mandatory requirements/evidence are satisfied. Use decision=rework for actionable blockers.",
+      "Base commit: " + (workspace.baseCommit ?? "unknown"),
+      "Subject revision: " + subjectRevision,
+      "When the subject revision is a Git commit, inspect the exact change with git diff --find-renames <base commit>..<subject revision>; do not review uncommitted or later changes.",
+      "Original user request:\n" + work.description,
+      "Execution summary:\n" + JSON.stringify(executionSummary),
+      "Requirement snapshot:\n" +
+        JSON.stringify(
+          requirementSnapshot
+            ? {
+                originalRequest: requirementSnapshot.originalRequest,
+                requirements: requirementSnapshot.requirements,
+                unresolved: requirementSnapshot.unresolved,
+              }
+            : null,
+        ),
+      "Current revision verification evidence:\n" + JSON.stringify(evidence),
+    ].join("\n\n");
     const task = this.dispatch.submitResolved(
       {
         principalId: work.principalId,
         scope: work.scope,
-        idempotencyKey: `work:${work.workItemId}:attempt:${attempt.sequence}:review`,
-        sourceClient: "work_orchestrator_review",
-        problem:
-          "Perform an independent code review of the current workspace changes for this work item. Do not modify files. " +
-          "Review correctness, regressions, tests, maintainability, and requirement coverage. " +
-          'Return ONLY JSON: {"decision":"accepted"|"rework","reason":"..."}. ' +
-          "Use rework when any blocking issue remains.\n\nOriginal work:\n" +
-          work.description,
+        idempotencyKey: expectedReviewKey,
+        sourceClient: reviewerDeploymentId ? "work_orchestrator_shared_review" : "work_orchestrator_review",
+        problem: reviewPrompt,
         expertId: resolved.expertId,
         selectionMode: "explicit",
         repositoryId: resolved.repositoryId,
@@ -1802,6 +1868,17 @@ export class WorkOrchestrator {
         workflowId: attempt.workflowId,
         workflowVersion: attempt.workflowVersion,
         workspaceKey: workspace.workspaceKey,
+        ...(workspace.environmentRevision > 0 &&
+        workspace.environmentImage &&
+        workspace.environmentImageDigest &&
+        workspace.environmentIdentity
+          ? {
+              environmentRevision: workspace.environmentRevision,
+              environmentImage: workspace.environmentImage,
+              environmentImageDigest: workspace.environmentImageDigest,
+              environmentIdentity: workspace.environmentIdentity,
+            }
+          : {}),
         ...(workspace.ownerWorkerId
           ? {
               workspacePermissionModel: workspace.permissionModel,
@@ -1819,6 +1896,46 @@ export class WorkOrchestrator {
     return this.workStore.linkAttemptReviewTask(attempt.workAttemptId, task.taskId);
   }
 
+  private blockAgentReviewForHuman(
+    work: WorkItemRecord,
+    attempt: WorkAttemptRecord,
+    reviewTask: TaskRecord,
+    reasonCode: "review_unavailable" | "review_invalid" | "review_stale",
+    reason: string,
+    now: number,
+    fence?: WorkOrchestrationFence,
+  ): WorkDetail {
+    let current = this.workStore.getWork(work.workItemId, work.principalId, work.scope);
+    if (current.activeWorkAttemptId === attempt.workAttemptId) {
+      this.workStore.finishWorkAttempt(
+        current.workItemId,
+        attempt.workAttemptId,
+        current.principalId,
+        current.scope,
+        current.stateRevision,
+        "succeeded",
+        "waiting_review",
+        now,
+        fence,
+      );
+      current = this.workStore.getWork(current.workItemId, current.principalId, current.scope);
+    }
+    if (current.status !== "blocked") {
+      this.workStore.blockWork(
+        current.workItemId,
+        current.principalId,
+        current.scope,
+        current.stateRevision,
+        reasonCode,
+        reason,
+        now,
+        { resumeCondition: "manual", blockedByType: "review", blockedByRef: reviewTask.taskId },
+        fence,
+      );
+    }
+    return this.detail(current.workItemId, current.principalId, current.scope);
+  }
+
   private reconcileAgentReview(
     work: WorkItemRecord,
     attempt: WorkAttemptRecord,
@@ -1829,44 +1946,55 @@ export class WorkOrchestrator {
     if (reviewTask.status === "queued" || reviewTask.status === "running")
       return this.detail(work.workItemId, work.principalId, work.scope);
     if (reviewTask.status === "failed" || reviewTask.status === "cancelled") {
-      const current = this.workStore.getWork(work.workItemId, work.principalId, work.scope);
-      if (current.status !== "blocked") {
-        this.workStore.blockWork(
-          current.workItemId,
-          current.principalId,
-          current.scope,
-          current.stateRevision,
-          "review_unavailable",
-          reviewTask.result ?? "AGENT_REVIEW_FAILED",
-          now,
-          { resumeCondition: "manual", blockedByType: "review", blockedByRef: reviewTask.taskId },
-          fence,
-        );
-      }
-      return this.detail(work.workItemId, work.principalId, work.scope);
+      return this.blockAgentReviewForHuman(
+        work,
+        attempt,
+        reviewTask,
+        "review_unavailable",
+        reviewTask.result ?? "AGENT_REVIEW_FAILED",
+        now,
+        fence,
+      );
     }
     let review: { decision: "accepted" | "rework"; reason?: string };
     try {
-      review = parseAgentReviewResult(reviewTask.result);
+      review = parseAgentReviewResult(reviewTask.result, {
+        requireRequirementCoverage: reviewTask.sourceClient === "work_orchestrator_shared_review",
+      });
     } catch (error) {
-      const current = this.workStore.getWork(work.workItemId, work.principalId, work.scope);
-      if (current.status !== "blocked") {
-        this.workStore.blockWork(
-          current.workItemId,
-          current.principalId,
-          current.scope,
-          current.stateRevision,
-          "review_invalid",
-          error instanceof Error ? error.message : "AGENT_REVIEW_RESULT_INVALID",
-          now,
-          { resumeCondition: "manual", blockedByType: "review", blockedByRef: reviewTask.taskId },
-          fence,
-        );
-      }
-      return this.detail(work.workItemId, work.principalId, work.scope);
+      return this.blockAgentReviewForHuman(
+        work,
+        attempt,
+        reviewTask,
+        "review_invalid",
+        error instanceof Error ? error.message : "AGENT_REVIEW_RESULT_INVALID",
+        now,
+        fence,
+      );
     }
     let current = this.workStore.getWork(work.workItemId, work.principalId, work.scope);
     if (!current.currentSubjectRevision) throw new Error("WORK_SUBJECT_REQUIRED");
+    if (!reviewTask.idempotencyKey.endsWith(`:review:${current.currentSubjectRevision}`)) {
+      return this.blockAgentReviewForHuman(
+        work,
+        attempt,
+        reviewTask,
+        "review_stale",
+        "STALE_REVIEW_SUBJECT",
+        now,
+        fence,
+      );
+    }
+    let sharedReworkLimitReached = false;
+    if (review.decision === "rework") {
+      const sharedReviewer = this.workStore.getSharedReviewerConfig();
+      if (sharedReviewer.enabled && reviewTask.deploymentId === sharedReviewer.deploymentId) {
+        const reworkCount = this.workStore
+          .listAttempts(current.workItemId)
+          .filter((item) => item.reason === "review_rework").length;
+        sharedReworkLimitReached = reworkCount >= sharedReviewer.maxReworkAttempts;
+      }
+    }
     if (current.activeWorkAttemptId === attempt.workAttemptId) {
       this.workStore.finishWorkAttempt(
         current.workItemId,
@@ -1881,6 +2009,20 @@ export class WorkOrchestrator {
       );
     }
     current = this.workStore.getWork(current.workItemId, current.principalId, current.scope);
+    if (sharedReworkLimitReached) {
+      this.workStore.blockWork(
+        current.workItemId,
+        current.principalId,
+        current.scope,
+        current.stateRevision,
+        "review_rework_limit_reached",
+        `SHARED_REVIEWER_MAX_REWORK_ATTEMPTS:${this.workStore.getSharedReviewerConfig().maxReworkAttempts}`,
+        now,
+        { resumeCondition: "manual", blockedByType: "review", blockedByRef: reviewTask.taskId },
+        fence,
+      );
+      return this.detail(current.workItemId, current.principalId, current.scope);
+    }
     return this.submitReview(
       current.workItemId,
       current.principalId,
@@ -2325,9 +2467,13 @@ export class WorkOrchestrator {
     }
     current = this.workStore.getWork(current.workItemId, current.principalId, current.scope);
     const workflow = this.workStore.getWorkflow(current.workflowId, current.workflowVersion);
-    if (workflow.definition.review.required && workflow.definition.review.reviewerExpertId) {
+    const sharedReviewer = this.workStore.getSharedReviewerConfig();
+    const reviewerExpertId = workflow.definition.review.reviewerExpertId;
+    const reviewerDeploymentId =
+      !reviewerExpertId && sharedReviewer.enabled ? (sharedReviewer.deploymentId ?? undefined) : undefined;
+    if (workflow.definition.review.required && (reviewerExpertId || reviewerDeploymentId)) {
       try {
-        this.dispatchReviewTask(current, attempt, workflow.definition.review.reviewerExpertId, now);
+        this.dispatchReviewTask(current, attempt, reviewerExpertId, reviewerDeploymentId, now);
         return this.detail(current.workItemId, current.principalId, current.scope);
       } catch (error) {
         const blocked = this.handleDispatchFailure(

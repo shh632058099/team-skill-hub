@@ -726,9 +726,8 @@ export async function startExpertWorkerGrpcServer(
           ownerUid: ownerUid === null ? null : Number(ownerUid),
           ownerGid: ownerGid === null ? null : Number(ownerGid),
         };
-        const attempt = options.workStore.getAttemptByTask(claim.taskId);
-        if (!attempt?.workspaceId) throw new Error("WORKSPACE_NOT_FOUND");
-        const workspace = options.workStore.getWorkspace(attempt.workspaceId);
+        const workspace = options.workStore.getWorkspaceForTask(claim.taskId);
+        if (!workspace) throw new Error("WORKSPACE_NOT_FOUND");
         if (workspace.workspaceKey !== report.workspaceKey) throw new Error("WORKSPACE_IDENTITY_CONFLICT");
         tasks.bindWorkspaceIdentity(claim.taskId, report.workspaceKey, identity);
         options.workStore.assignWorkspaceOwner(

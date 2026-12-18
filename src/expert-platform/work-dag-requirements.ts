@@ -1,5 +1,11 @@
 import type { WorkflowDefinition } from "./work-orchestration-store.js";
-import { canonicalResourceIdentity, stableDigest, type DagObligation, type DagPredicate } from "./work-dag.js";
+import {
+  canonicalResourceIdentity,
+  stableDigest,
+  type DagGraph,
+  type DagObligation,
+  type DagPredicate,
+} from "./work-dag.js";
 import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
 
 export type WorkRequirementSource = "user" | "source";
@@ -192,6 +198,51 @@ export function requirementPromptContext(snapshot: RequirementSnapshot): string 
     "Current requirements:",
     ...(current.length > 0 ? current.map((line) => "- " + line) : ["- none beyond original request"]),
   ].join("\n");
+}
+
+export function downstreamReviewRequirementTexts(
+  snapshot: Pick<RequirementSnapshot, "originalRequest" | "unresolved">,
+  graph: DagGraph,
+  reviewNodeId: string,
+): string[] {
+  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
+  if (!nodes.has(reviewNodeId)) return [];
+  const outgoing = new Map<string, string[]>();
+  for (const edge of graph.edges) {
+    const targets = outgoing.get(edge.from) ?? [];
+    targets.push(edge.to);
+    outgoing.set(edge.from, targets);
+  }
+  const visited = new Set<string>();
+  const pending = [...(outgoing.get(reviewNodeId) ?? [])];
+  while (pending.length > 0) {
+    const nodeId = pending.shift()!;
+    if (visited.has(nodeId)) continue;
+    visited.add(nodeId);
+    pending.push(...(outgoing.get(nodeId) ?? []));
+  }
+  const downstreamKinds = new Set(
+    [...visited]
+      .map((nodeId) => nodes.get(nodeId)?.kind)
+      .filter((kind) => kind === "publication" || kind === "change_request"),
+  );
+  if (downstreamKinds.size === 0) return [];
+  const requirementTexts = [
+    ...snapshot.unresolved.map((requirement) => requirement.text),
+    ...snapshot.originalRequest.split(/\r?\n/).map((line) => line.replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)/, "").trim()),
+  ];
+  return [...new Set(requirementTexts)].filter((text) => {
+    const negatesDelivery =
+      /\b(?:do not|don't|must not|should not|never|avoid)\s+(?:create|open|submit|raise|push|publish)\b/i.test(text) ||
+      /\b(?:no|without)\s+(?:a\s+)?(?:merge|pull)\s+requests?\b/i.test(text);
+    if (negatesDelivery) return false;
+    const requestsChangeRequest = /\b(?:merge|pull)\s+requests?\b|\b(?:mr|pr)\b/i.test(text);
+    const requestsPublication = /\b(?:push|publish|publication)\b/i.test(text);
+    return (
+      (requestsChangeRequest && downstreamKinds.has("change_request")) ||
+      (requestsPublication && downstreamKinds.has("publication"))
+    );
+  });
 }
 
 function requirementResourceScope(

@@ -2432,6 +2432,103 @@ test("explicit rerun reuses the same WorkItem and starts a fresh Planner retry b
   }
 });
 
+test("explicit rerun creates a fresh manual execution generation after automatic retries are exhausted", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    const adapter: WorkDagExecutorAdapter = {
+      kind: "agent",
+      async execute() {
+        return { status: "failed", summary: "TEST_RETRYABLE_FAILURE" };
+      },
+    };
+    const seedPlanner = new WorkDagSeedPlanner();
+    const unchangedOnManualRerun = {
+      identity: "test-unchanged-rerun-planner",
+      version: "1",
+      async propose(
+        input: Parameters<WorkDagSeedPlanner["propose"]>[0],
+        reasonCode: Parameters<WorkDagSeedPlanner["propose"]>[1],
+      ) {
+        if (reasonCode === "manual" && input.currentGraph) return structuredClone(input.currentGraph);
+        return seedPlanner.propose(input, reasonCode);
+      },
+    };
+    const runtime = new WorkDagRuntime(
+      f.store,
+      new WorkDagPlannerCoordinator(f.store, unchangedOnManualRerun),
+      new WorkDagScheduler(f.store, [adapter]),
+    );
+    await drive(runtime, f.workId, 30);
+
+    const blocked = f.store.getWorkInternal(f.workId);
+    assert.equal(blocked.status, "blocked");
+    const failedExecutions = f.store.listDagExecutions(f.workId).filter((execution) => execution.state === "failed");
+    const lastFailure = failedExecutions.sort((a, b) => b.generation - a.generation)[0]!;
+    assert.equal(lastFailure.generation, 3);
+
+    const activeAttempt = f.store.getActiveAttempt(f.workId);
+    if (activeAttempt) {
+      const current = f.store.getWorkInternal(f.workId);
+      f.store.finishWorkAttempt(
+        f.workId,
+        activeAttempt.workAttemptId,
+        "a",
+        "s",
+        current.stateRevision,
+        "failed",
+        "blocked",
+        400,
+      );
+    }
+
+    const beforeRerun = f.store.getWorkInternal(f.workId);
+    const request = runtime.requestRerun(
+      f.workId,
+      "a",
+      "s",
+      beforeRerun.stateRevision,
+      "retry after executor repair",
+      500,
+    );
+    assert.match(request.reason, /^rerun@\d+: retry after executor repair$/);
+    assert.equal(await runtime.reconcileWork(f.workId, "a", "s", 501), true);
+
+    const retried = f.store
+      .listDagExecutions(f.workId)
+      .filter((execution) => execution.nodeId === lastFailure.nodeId)
+      .sort((a, b) => b.generation - a.generation)[0]!;
+    assert.equal(retried.generation, 4);
+    assert.equal(retried.state, "pending");
+    assert.equal(
+      f.store.listDagReplanRequests(f.workId).find((item) => item.requestId === request.requestId)?.state,
+      "consumed",
+    );
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("consuming the same DAG replan request twice is idempotent for the same proposal", async () => {
+  const f = fixture(["expert_result"]);
+  try {
+    const work = f.store.getWorkInternal(f.workId);
+    const request = f.store.requestDagReplan(f.workId, "a", "s", work.stateRevision, "manual replan", 100);
+    const first = f.store.consumeDagReplanRequest(request.requestId, "proposal-1", 101);
+    const duplicate = f.store.consumeDagReplanRequest(request.requestId, "proposal-1", 102);
+
+    assert.equal(first.state, "consumed");
+    assert.deepEqual(duplicate, first);
+    assert.throws(
+      () => f.store.consumeDagReplanRequest(request.requestId, "different-proposal", 103),
+      /DAG_REPLAN_REQUEST_NOT_PENDING/,
+    );
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
 test("explicit rerun rejects an active orchestration lease and a pending replan request", async () => {
   const f = fixture(["expert_result"]);
   try {

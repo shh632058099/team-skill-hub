@@ -10,7 +10,10 @@ import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestratio
 import { WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
 import { stableDigest } from "../src/expert-platform/work-dag.js";
 import { normalizeVerificationPolicy } from "../src/expert-platform/verification-policy.js";
-import { createExpertTaskDagAdapters } from "../src/expert-platform/work-dag-expert-adapters.js";
+import {
+  createExpertTaskDagAdapters,
+  resolveReviewWorkspace,
+} from "../src/expert-platform/work-dag-expert-adapters.js";
 import {
   workDagPolicyContextDigest,
   workflowOnlyDagPolicyContext,
@@ -986,7 +989,8 @@ test("parallel read-only agent nodes keep distinct ExpertTask execution identiti
     const base = workStore.getWorkflow("investigation").definition;
     workStore.putWorkflow("dynamic-parallel-agents", 1, {
       ...structuredClone(base),
-      validation: { requiredEvidence: ["expert_result"], required: [] },
+      validation: { requiredEvidence: ["expert_result", "build", "unit_test"], required: [] },
+      planning: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
       completion: { require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"] },
       graph: { mode: "dynamic-dag" },
     });
@@ -2056,6 +2060,289 @@ test("verification failure context reaches the repair continuation Worker prompt
     );
     assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 34), true);
     assert.equal(workStore.getDagContext(work.workItemId).facts["workspace.changed"], true);
+  } finally {
+    workStore.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Dynamic DAG final review resolves the inherited workspace on a policy replan", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-shared-reviewer-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const workStore = new WorkOrchestrationStore(file);
+  try {
+    const modelConfig = {
+      providerId: "router",
+      model: "review-model",
+      baseUrl: "https://router.example/v1",
+      wireApi: "responses" as const,
+      allowedEnvNames: ["OPENAI_API_KEY"],
+    };
+    experts.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: ["ota"], active: true });
+    experts.putDefinition({
+      id: "shared-reviewer",
+      displayName: "Shared Reviewer",
+      capabilities: ["review"],
+      keywords: [],
+      active: true,
+    });
+    experts.putDeployment({
+      id: "ota-ro",
+      expertId: "ota",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-workspace-write",
+      active: true,
+      executor: { backend: "codex", modelConfig },
+    });
+    experts.putDeployment({
+      id: "shared-reviewer-ro",
+      expertId: "shared-reviewer",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: { backend: "codex", modelConfig },
+    });
+    workStore.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-ro", maxReworkAttempts: 2 });
+    const base = workStore.getWorkflow("feature-change").definition;
+    workStore.putWorkflow("dynamic-shared-reviewer", 1, {
+      ...structuredClone(base),
+      review: { required: true },
+      validation: { requiredEvidence: ["expert_result", "build", "unit_test"], required: [] },
+      planning: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
+      completion: {
+        require: [
+          "latest_work_attempt_succeeded",
+          "required_evidence_passed",
+          "no_unresolved_blocker",
+          "review_accepted",
+        ],
+      },
+      change: { mode: "conditional_code_change" },
+      publication: { required: false, mode: "work_branch", approvalRequired: false },
+      graph: { mode: "dynamic-dag" },
+    });
+    const work = workStore.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "shared-reviewer-dag",
+      sourceType: "mcp",
+      title: "Change OTA",
+      description: "Implement and verify the requested OTA change",
+      workflowId: "dynamic-shared-reviewer",
+      expertId: "ota",
+      deploymentId: "ota-ro",
+      repositoryId: "repo",
+    });
+    workStore.ensureRequirementSnapshot(work.workItemId);
+    const current = workStore.getWorkInternal(work.workItemId);
+    const basePolicyContext = repositoryPolicyContext(workStore, current, []);
+    const policyContext = {
+      ...basePolicyContext,
+      deployment: { ...basePolicyContext.deployment, runtimeProfile: "codex-workspace-write" },
+    };
+    policyContext.digest = workDagPolicyContextDigest(policyContext);
+    workStore.bindRequirementPolicyContext(
+      work.workItemId,
+      "alice",
+      "team",
+      current.stateRevision,
+      current.currentRequirementRevision,
+      policyContext,
+      9,
+    );
+    const dispatch = new ExpertDispatchService(experts, tasks);
+    const scheduler = new WorkDagScheduler(workStore, createExpertTaskDagAdapters(workStore, tasks, dispatch));
+    const plannerInput = workStore.getDagPlannerInput(work.workItemId);
+    const proposal = workStore.submitDagProposal(
+      {
+        workItemId: work.workItemId,
+        principalId: "alice",
+        scope: "team",
+        expectedWorkRevision: plannerInput.frozen.workRevision,
+        expectedDagRevision: plannerInput.frozen.dagRevision,
+        expectedRequirementRevision: plannerInput.frozen.requirementRevision,
+        plannerIdentity: "test",
+        plannerVersion: "1",
+        plannerInputDigest: plannerInput.digest,
+        reasonCode: "initial",
+        graph: {
+          nodes: [
+            {
+              id: "implement",
+              kind: "agent",
+              capability: "analysis",
+              subject: null,
+              resource: "workspace",
+              mutates: true,
+              requirements: [],
+            },
+            {
+              id: "final-review",
+              kind: "review",
+              capability: "review",
+              subject: null,
+              resource: "workspace",
+              mutates: false,
+              requirements: [],
+            },
+          ],
+          edges: [{ from: "implement", to: "final-review" }],
+        },
+      },
+      10,
+    );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    assert.equal(
+      workStore.getDagRevision(work.workItemId, 1).graph.nodes.find((node) => node.id === "final-review")?.resource,
+      "workspace",
+    );
+    assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 11), true);
+    const implementation = tasks.claim("worker", 12, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-workspace-write"],
+    })!;
+    const attempt = workStore.getActiveAttempt(work.workItemId);
+    assert.ok(
+      attempt,
+      JSON.stringify({
+        work: workStore.getWorkInternal(work.workItemId),
+        executions: workStore.listDagExecutions(work.workItemId),
+      }),
+    );
+    const workspace = workStore.getWorkspaceForResource(attempt!.workAttemptId, "workspace")!;
+    workStore.assignWorkspaceOwner(
+      workspace.workspaceId,
+      "worker",
+      "/srv/work/" + workspace.workspaceKey,
+      12,
+      "a".repeat(40),
+    );
+    tasks.complete(implementation, "implementation complete", 13, {
+      repositoryUrl: "https://example.test/repo.git",
+      repositoryBranch: "main",
+      commitSha: "a".repeat(40),
+    });
+    assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 14), true);
+    const originalAttempt = workStore.getActiveAttempt(work.workItemId)!;
+    const beforeReplan = workStore.getWorkInternal(work.workItemId);
+    workStore.finishWorkAttempt(
+      work.workItemId,
+      originalAttempt.workAttemptId,
+      "alice",
+      "team",
+      beforeReplan.stateRevision,
+      "succeeded",
+      "waiting_review",
+      15,
+    );
+    const waitingForReview = workStore.getWorkInternal(work.workItemId);
+    const policyReplanAttempt = workStore.createWorkAttempt(
+      work.workItemId,
+      "alice",
+      "team",
+      waitingForReview.stateRevision,
+      {
+        reason: "policy_replan",
+        expertId: "ota",
+        deploymentId: "ota-ro",
+        deploymentConfigVersion: 1,
+        parentWorkAttemptId: originalAttempt.workAttemptId,
+      },
+      16,
+    );
+    assert.equal(policyReplanAttempt.workspaceId, null);
+    assert.equal(
+      resolveReviewWorkspace(workStore, policyReplanAttempt, "workspace")?.workspaceId,
+      workspace.workspaceId,
+    );
+    assert.equal(workStore.getActiveAttempt(work.workItemId)?.workAttemptId, policyReplanAttempt.workAttemptId);
+    assert.equal(workStore.getActiveAttempt(work.workItemId)?.workspaceId, null);
+    assert.equal(
+      workStore.getWorkspaceForResource(policyReplanAttempt.workAttemptId, "workspace")?.workspaceId,
+      workspace.workspaceId,
+    );
+    const activeDag = workStore.getDagRevision(
+      work.workItemId,
+      workStore.getWorkInternal(work.workItemId).currentDagRevision,
+    );
+    assert.equal(activeDag.graph.nodes.find((node) => node.id === "final-review")?.resource, "workspace");
+    assert.deepEqual(workStore.evaluateDagCompletion(work.workItemId).readyNodeIds, ["final-review"]);
+    const currentForReview = workStore.getWorkInternal(work.workItemId);
+    const reviewNode = activeDag.graph.nodes.find((node) => node.id === "final-review")!;
+    const reviewClaim = workStore.claimDagNode(
+      work.workItemId,
+      "alice",
+      "team",
+      "final-review",
+      "review-test",
+      currentForReview.stateRevision,
+      currentForReview.currentDagRevision,
+      17,
+      30_000,
+    );
+    const runningReview = workStore.startDagNodeExecution(
+      reviewClaim.nodeExecutionId,
+      "review-test",
+      reviewClaim.fence,
+      18,
+    );
+    assert.equal(tasks.getByIdempotency("alice", "team", "dag:" + reviewClaim.idempotencyKey), null);
+    assert.equal(workStore.getActiveAttempt(work.workItemId)?.workAttemptId, policyReplanAttempt.workAttemptId);
+    assert.equal(workStore.getActiveAttempt(work.workItemId)?.workspaceId, null);
+    const originalGetDagContext = workStore.getDagContext.bind(workStore);
+    workStore.getDagContext = ((workItemId: string) => {
+      const context = originalGetDagContext(workItemId);
+      return {
+        ...context,
+        evidence: [
+          ...context.evidence,
+          {
+            type: "unit_test",
+            subject: currentForReview.currentSubjectRevision,
+            passed: true,
+            stale: false,
+            sourceExecutionId: "verification-execution-123",
+            contractVersion: "1",
+          },
+        ],
+      };
+    }) as WorkOrchestrationStore["getDagContext"];
+    const reviewAdapter = createExpertTaskDagAdapters(workStore, tasks, dispatch).find(
+      (adapter) => adapter.kind === "review",
+    )!;
+    const reviewResult = await reviewAdapter.execute({
+      work: workStore.getWork(work.workItemId, "alice", "team"),
+      node: reviewNode,
+      execution: runningReview,
+      dagRevision: currentForReview.currentDagRevision,
+      signal: new AbortController().signal,
+    });
+    assert.ok("kind" in reviewResult && reviewResult.kind === "deferred");
+    assert.match(reviewResult.externalRef, /^expert-task/);
+    const reviewer = tasks.claim("worker", 19, 30_000, "shared-reviewer", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    })!;
+    assert.ok(reviewer, JSON.stringify(workStore.listDagExecutions(work.workItemId)));
+    const reviewerTask = tasks.get(reviewer.taskId, "alice", "team");
+    assert.equal(reviewerTask.workAttemptId, policyReplanAttempt.workAttemptId);
+    assert.equal(reviewerTask.workspaceKey, workspace.workspaceKey);
+    assert.equal(reviewer.deploymentSnapshot?.deploymentId, "shared-reviewer-ro");
+    assert.equal(reviewerTask.sourceClient, "work_dag_shared_review");
+    assert.equal(reviewer.executionWorkspaceAccess, "read-only");
+    assert.match(reviewer.problem, /Subject revision/);
+    assert.match(reviewer.problem, /Execution summary/);
+    assert.match(reviewer.problem, /Current verification evidence/);
+    assert.match(reviewer.problem, /"type":"unit_test","status":"passed","source":"dynamic_dag"/);
+    assert.match(reviewer.problem, /verification-execution-123/);
   } finally {
     workStore.close();
     tasks.close();
