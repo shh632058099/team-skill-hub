@@ -328,7 +328,7 @@ export async function startServer(
       ...createExpertTaskDagAdapters(work, tasks, dispatch),
       ...createControlDagAdapters(work, publications),
       ...createDeliveryDagAdapters(work, publications, changeRequests, orchestrator),
-      ...createExternalActionDagAdapters(externalActions),
+      ...createExternalActionDagAdapters(externalActions, work),
     ]);
     const dagPolicyContextResolver = new WorkDagPolicyContextResolver(
       work,

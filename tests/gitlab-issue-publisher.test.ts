@@ -171,6 +171,35 @@ test("final report includes verification, review outcome and every associated MR
   }
 });
 
+test("publishes results when the webhook Issue URL uses a host alias but source scope matches the configured GitLab API", async () => {
+  const f = setup();
+  try {
+    const work = {
+      ...makeWork("completed"),
+      sourceScope: "http://gitlab.localhost:8929/42",
+      sourceUrl: "http://localhost:8929/firmware/ota/issues/1",
+    } as WorkItemRecord;
+    const aliasApi = {
+      ...f.api,
+      origin: "http://gitlab.localhost:8929",
+    } as unknown as GitLabIssueApi;
+    const dir = mkdtempSync(path.join(os.tmpdir(), "gitlab-issue-publisher-alias-"));
+    const publisher = new GitLabIssuePublisher(aliasApi, path.join(dir, "outbox.sqlite"));
+    try {
+      await publisher.publishResult(work, { summary: "CRC optimization complete" });
+      assert.equal(f.api.notes.length, 1);
+      assert.match(f.api.notes[0]!.body, /CRC optimization complete/);
+      assert.ok(f.api.issue.labels.includes("skillhub-completed"));
+      assert.ok(f.api.issue.labels.includes("skillhub-run"));
+    } finally {
+      publisher.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } finally {
+    f.close();
+  }
+});
+
 test("rejects a WorkItem whose source origin or Issue identity does not match the configured API", async () => {
   const f = setup();
   try {

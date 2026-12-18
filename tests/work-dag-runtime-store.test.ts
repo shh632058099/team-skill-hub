@@ -7,6 +7,10 @@ import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import { evaluatePredicate, type DagGraph } from "../src/expert-platform/work-dag.js";
 import { WORK_DAG_POLICY_VALIDATOR_VERSION } from "../src/expert-platform/work-dag-policy.js";
+import {
+  workDagPolicyContextDigest,
+  workflowOnlyDagPolicyContext,
+} from "../src/expert-platform/work-dag-policy-context.js";
 
 function setup(withWorkCompletionApproval = false) {
   const dir = mkdtempSync(join(tmpdir(), "work-dag-runtime-"));
@@ -91,6 +95,19 @@ test("accepted proposal installs immutable revision and creates executions once"
       ],
     );
 
+    const workBeforeExecution = store.getWorkInternal(workId);
+    const claim = store.claimDagNode(workId, "a", "s", "a", "worker", workBeforeExecution.stateRevision, 1, 105, 1000);
+    const running = store.startDagNodeExecution(claim.nodeExecutionId, "worker", claim.fence, 106);
+    const completed = store.reconcileDagNodeResult(
+      claim.nodeExecutionId,
+      "worker",
+      running.fence,
+      { status: "succeeded", facts: [{ key: "agent.completed", value: true }] },
+      107,
+    );
+    assert.equal(completed.state, "succeeded");
+    const firstRevisionContractDigest = store.getDagRevision(workId, 1).outputContractSnapshot?.digest;
+
     const nextInput = store.getDagPlannerInput(workId);
     const second = store.submitDagProposal(
       {
@@ -111,14 +128,16 @@ test("accepted proposal installs immutable revision and creates executions once"
     assert.equal(second.status, "accepted");
     assert.equal(second.acceptedRevision, 2);
     assert.deepEqual(
-      store.listDagExecutions(workId).map((e) => [e.nodeId, e.generation]),
+      store.listDagExecutions(workId).map((e) => [e.nodeId, e.generation, e.state]),
       [
-        ["a", 1],
-        ["b", 1],
-        ["c", 1],
+        ["a", 1, "succeeded"],
+        ["b", 1, "pending"],
+        ["c", 1, "pending"],
       ],
     );
     assert.equal(store.getDagRevision(workId, 1).graph.nodes.length, 2);
+    assert.equal(store.getDagRevision(workId, 1).outputContractSnapshot?.digest, firstRevisionContractDigest);
+    assert.equal(store.getDagRevision(workId, 2).outputContractSnapshot?.digest.length, 64);
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -430,6 +449,22 @@ test("resource output provenance and requirement bindings survive store restart"
       10,
     );
     store.setCurrentSubjectRevision(workId, "a", "s", updated.work.stateRevision, "workspace:base", 11);
+    const workflow = store.getWorkflow("dynamic-test").definition;
+    const policyContext = workflowOnlyDagPolicyContext("dynamic-test", 1, workflow);
+    policyContext.verificationStepContracts = [
+      { stepId: "unit", evidenceType: "unit_test", timeoutMs: 30_000, inputDigest: "a".repeat(64) },
+    ];
+    policyContext.digest = workDagPolicyContextDigest(policyContext);
+    const policyWork = store.getWorkInternal(workId);
+    store.bindRequirementPolicyContext(
+      workId,
+      "a",
+      "s",
+      policyWork.stateRevision,
+      policyWork.currentRequirementRevision,
+      policyContext,
+      12,
+    );
     const input = store.getDagPlannerInput(workId);
     store.submitDagProposal({
       workItemId: workId,
@@ -507,6 +542,15 @@ test("resource output provenance and requirement bindings survive store restart"
             passed: true,
             subjectRevision: "workspace:base",
             verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            verificationStepId: "unit",
+            executionContractId: "verify:unit",
+            executionContractDigest: store.getDagRevision(workId, 1).outputContractSnapshot!.executionContracts![
+              "verify:unit"
+            ]!.digest,
+            providerId: store.getDagRevision(workId, 1).outputContractSnapshot!.executionContracts!["verify:unit"]!
+              .providerId,
+            providerVersion: store.getDagRevision(workId, 1).outputContractSnapshot!.executionContracts!["verify:unit"]!
+              .providerVersion,
             environmentRevision: environmentBinding.revision,
             environmentImageRef: environmentBinding.imageRef,
             environmentImageDigest: environmentBinding.imageDigest,

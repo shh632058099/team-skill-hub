@@ -8,9 +8,18 @@ import {
   type DagScalar,
 } from "./work-dag.js";
 import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
+import type { WorkRequirement } from "./work-dag-requirements.js";
+import { createVerificationExecutionContractFromMetadata } from "./config-verification-provider.js";
+import {
+  createCapabilityDescriptor,
+  createCapabilityProviderDescriptor,
+  createExecutionContractSnapshot,
+  type ExecutionContractSnapshot,
+} from "./capability-provider.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
 
-export const WORK_DAG_OUTPUT_CONTRACT_VERSION = "work-dag-output-contracts@1";
+export const WORK_DAG_OUTPUT_CONTRACT_VERSION = "work-dag-output-contracts@2";
+const LEGACY_WORK_DAG_OUTPUT_CONTRACT_VERSION = "work-dag-output-contracts@1";
 
 export type WorkDagOutputValueType = "string" | "number" | "boolean" | "null";
 export type WorkDagOutputScope = "global" | "work" | "attempt" | "execution" | "resource" | "event";
@@ -21,6 +30,9 @@ export interface WorkDagOutputProducer {
   kind: DagKind | "platform";
   capability?: string;
   resource: string | null;
+  providerId?: string;
+  providerVersion?: string;
+  executionContractId?: string;
 }
 
 export interface WorkDagOutputValidity {
@@ -70,6 +82,8 @@ export interface WorkDagOutputContractSnapshot {
   facts: Record<string, WorkDagOutputContract>;
   evidence: Record<string, WorkDagOutputContract>;
   artifacts: Record<string, WorkDagOutputContract>;
+  /** Immutable provider contracts pinned to each verification node/step. Absent only on legacy v1 snapshots. */
+  executionContracts?: Record<string, ExecutionContractSnapshot>;
 }
 
 export interface CreateWorkDagOutputContractSnapshotInput {
@@ -78,6 +92,7 @@ export interface CreateWorkDagOutputContractSnapshotInput {
   obligations?: readonly DagObligation[];
   requirementIds?: readonly string[];
   workflowRequiredEvidence?: readonly string[];
+  requirements?: readonly WorkRequirement[];
 }
 
 const FACT_KEY = /^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
@@ -135,7 +150,14 @@ function producerForNode(node: DagNode, primaryResource: string | null): WorkDag
 }
 
 function producerKey(producer: WorkDagOutputProducer): string {
-  return [producer.kind, producer.capability ?? "", producer.resource ?? ""].join("|");
+  return [
+    producer.kind,
+    producer.capability ?? "",
+    producer.resource ?? "",
+    producer.providerId ?? "",
+    producer.providerVersion ?? "",
+    producer.executionContractId ?? "",
+  ].join("|");
 }
 
 function addContract(
@@ -146,6 +168,7 @@ function addContract(
   if (previous) {
     const { producers: _previousProducers, digest: _previousDigest, ...previousSemantics } = previous;
     const { producers: _nextProducers, ...nextSemantics } = input;
+    nextSemantics.consumers = [...new Set(nextSemantics.consumers)].sort();
     if (stableDigest(previousSemantics) !== stableDigest(nextSemantics)) {
       throw new Error("DAG_OUTPUT_CONTRACT_CONFLICT");
     }
@@ -178,13 +201,14 @@ function addNodeFact(
     consumers?: WorkDagOutputConsumer[];
     maySatisfyRequirement?: boolean;
     cardinality?: "latest_state" | "append_only_event";
+    producers?: WorkDagOutputProducer[];
   },
 ): void {
   addContract(facts, {
     kind: "fact",
     key,
     ...(options.valueType ? { valueType: options.valueType } : {}),
-    producers: nodes.map((node) => producerForNode(node, primaryResource)),
+    producers: options.producers ?? nodes.map((node) => producerForNode(node, primaryResource)),
     consumers: options.consumers ?? PLANNER_ONLY,
     scope: options.scope,
     validity: options.validity,
@@ -231,12 +255,13 @@ function addEvidence(
     maySatisfyRequirement?: boolean;
     requiresSubjectBinding?: boolean;
     requiresResourceBinding?: boolean;
+    producers?: WorkDagOutputProducer[];
   } = {},
 ): void {
   addContract(evidence, {
     kind: "evidence",
     key,
-    producers: nodes.map((node) => producerForNode(node, primaryResource)),
+    producers: options.producers ?? nodes.map((node) => producerForNode(node, primaryResource)),
     consumers: options.consumers ?? [...SATISFACTION, "node_requirement", "edge_predicate"],
     scope: options.scope ?? "resource",
     validity: options.validity ?? RESOURCE_EVIDENCE,
@@ -260,12 +285,13 @@ function addArtifact(
     maySatisfyRequirement?: boolean;
     requiresSubjectBinding?: boolean;
     requiresResourceBinding?: boolean;
+    producers?: WorkDagOutputProducer[];
   } = {},
 ): void {
   addContract(artifacts, {
     kind: "artifact",
     key,
-    producers: nodes.map((node) => producerForNode(node, primaryResource)),
+    producers: options.producers ?? nodes.map((node) => producerForNode(node, primaryResource)),
     consumers: options.consumers ?? SATISFACTION,
     scope: options.scope ?? "resource",
     validity: options.validity ?? RESOURCE_DECISION,
@@ -475,14 +501,92 @@ export function createWorkDagOutputContractSnapshot(
       if (type && type !== "*") verificationTypes.add(type);
     }
   }
+  const verificationBindings: Array<{
+    node: DagNode;
+    step: NonNullable<WorkDagPolicyContext["verificationStepContracts"]>[number];
+    resourceIdentity: string;
+    resourceKind: "git_repository" | "workspace";
+    executionContractId: string;
+    providerId: string;
+    providerVersion: string;
+  }> = [];
+  for (const node of verifiers) {
+    const canonicalResource = canonicalResourceIdentity(node.resource ?? "workspace", primaryResource);
+    const resourcePolicy = canonicalResource?.startsWith("repo:")
+      ? canonicalResource === primaryResource
+        ? input.policyContext?.repository
+        : input.policyContext?.resourcePolicies?.[canonicalResource]?.repository
+      : input.policyContext?.repository;
+    const configuredSteps =
+      resourcePolicy?.verificationStepContracts ?? input.policyContext?.verificationStepContracts ?? [];
+    const requiredFrameworks = new Set(
+      (input.requirements ?? [])
+        .filter(
+          (requirement) =>
+            requirement.strength === "required" &&
+            requirement.satisfaction.kind === "evidence" &&
+            requirement.satisfaction.type === node.capability &&
+            canonicalResourceIdentity(requirement.resource ?? "workspace", primaryResource) === canonicalResource,
+        )
+        .flatMap((requirement) =>
+          (requirement.executionConstraints ?? [])
+            .filter((constraint) => constraint.strength === "required" && constraint.dimension === "method.framework")
+            .map((constraint) => constraint.value),
+        ),
+    );
+    const selectedSteps = configuredSteps.filter(
+      (step) =>
+        (step.evidenceType === node.capability || step.stepId === node.capability) &&
+        (requiredFrameworks.size === 0 || (step.method && requiredFrameworks.has(step.method.framework))),
+    );
+    const resourceIdentity = canonicalResource ?? "workspace";
+    const resourceKind = resourceIdentity.startsWith("repo:") ? "git_repository" : "workspace";
+    for (const step of selectedSteps) {
+      const capabilitySuffix = step.evidenceType === "build" ? "build" : "test";
+      const providerId = `builtin.verification.${step.method?.framework ?? "command"}.${capabilitySuffix}`;
+      verificationBindings.push({
+        node,
+        step,
+        resourceIdentity,
+        resourceKind,
+        executionContractId: `${node.id}:${step.stepId}`,
+        providerId,
+        providerVersion: "1.0.0",
+      });
+    }
+  }
+
   for (const type of [...verificationTypes].sort()) {
+    const bindings = verificationBindings.filter((binding) => binding.step.evidenceType === type);
+    const providerProducers: WorkDagOutputProducer[] = bindings.map((binding) => ({
+      kind: "verification",
+      capability: binding.node.capability,
+      resource: canonicalResource(binding.node.resource, primaryResource),
+      providerId: binding.providerId,
+      providerVersion: binding.providerVersion,
+      executionContractId: binding.executionContractId,
+    }));
     addEvidence(
       evidence,
       type,
       verifiers.filter((node) => node.capability === type),
       primaryResource,
       { kind: "pattern", value: "^team-skill-hub-worker@1\\|policy:[a-f0-9]{16}$" },
+      ...(providerProducers.length ? [{ producers: providerProducers }] : []),
     );
+  }
+
+  const executionContracts: Record<string, ExecutionContractSnapshot> = {};
+  for (const binding of verificationBindings) {
+    const outputContract = evidence[binding.step.evidenceType];
+    if (!outputContract) continue;
+    const contract = createVerificationExecutionContractFromMetadata(
+      binding.step,
+      binding.resourceIdentity,
+      binding.resourceKind,
+      outputContract.digest,
+    );
+    executionContracts[binding.executionContractId] = contract;
   }
 
   addArtifact(artifacts, "git_commit", prepares, primaryResource);
@@ -498,9 +602,83 @@ export function createWorkDagOutputContractSnapshot(
 
   for (const node of nodes.filter((item) => item.kind === "external_action")) {
     const policy = input.policyContext?.externalActionPolicies?.[node.capability];
-    const outputs = policy?.outputs;
-    if (!outputs) continue;
-    for (const [key, valueType] of Object.entries(outputs.facts ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!policy) continue;
+    const outputs = {
+      facts: Object.fromEntries(Object.entries(policy.outputs?.facts ?? {}).sort(([a], [b]) => a.localeCompare(b))),
+      artifacts: [...new Set(policy.outputs?.artifacts ?? [])].sort(),
+    };
+    if (
+      !policy.providerId ||
+      !policy.providerVersion ||
+      !policy.providerDescriptorDigest ||
+      !policy.capabilityDescriptorDigest
+    ) {
+      // Older policy fixtures and persisted revisions may predate provider pinning.
+      // Keep their legacy node-bound output semantics; newly registered providers always carry full metadata.
+      for (const [key, valueType] of Object.entries(outputs.facts)) {
+        if (FACT_KEY.test(key))
+          addNodeFact(facts, key, [node], primaryResource, {
+            valueType,
+            scope: "resource",
+            validity: RESOURCE_DECISION,
+            consumers: SATISFACTION,
+            maySatisfyRequirement: true,
+          });
+      }
+      for (const type of outputs.artifacts) {
+        if (ARTIFACT_TYPE.test(type)) addArtifact(artifacts, type, [node], primaryResource);
+      }
+      continue;
+    }
+    const capability = createCapabilityDescriptor({
+      id: policy.capabilityId ?? "external.action.execute",
+      version: policy.capabilityVersion ?? 1,
+      inputSchemaRef: policy.inputSchemaRef ?? "work-dag-external-action@1",
+      resourceKinds: ["external_resource"],
+    });
+    const provider = createCapabilityProviderDescriptor({
+      id: policy.providerId,
+      providerClass: "plugin",
+      version: policy.providerVersion,
+      executionTarget: policy.providerExecutionTarget ?? "hub",
+      capabilities: [capability.id],
+      permissions: policy.providerPermissions ?? ["external.action.execute"],
+      sideEffectClass: policy.providerSideEffectClass ?? (policy.mutates ? "external_mutation" : "read_only"),
+      idempotency: policy.providerIdempotency ?? "non_retryable",
+    });
+    if (
+      capability.digest !== policy.capabilityDescriptorDigest ||
+      provider.digest !== policy.providerDescriptorDigest
+    ) {
+      throw new Error("DAG_EXTERNAL_ACTION_PROVIDER_POLICY_TAMPERED");
+    }
+    const executionContractId = `${node.id}:external-action`;
+    const executionContract = createExecutionContractSnapshot({
+      id: `external-action.${node.id}`,
+      version: 1,
+      capability,
+      provider,
+      method: {},
+      inputSchemaRef: capability.inputSchemaRef,
+      inputDigest: stableDigest({
+        capability: node.capability,
+        mutates: policy.mutates,
+        resourcePrefix: policy.resourcePrefix ?? null,
+      }),
+      outputContractDigest: stableDigest(outputs),
+      resourceIdentity: canonicalResource(node.resource, primaryResource),
+      timeoutMs: 3_600_000,
+    });
+    executionContracts[executionContractId] = executionContract;
+    const providerProducer: WorkDagOutputProducer = {
+      kind: "external_action",
+      capability: node.capability,
+      resource: canonicalResource(node.resource, primaryResource),
+      providerId: executionContract.providerId,
+      providerVersion: executionContract.providerVersion,
+      executionContractId,
+    };
+    for (const [key, valueType] of Object.entries(outputs.facts)) {
       if (!FACT_KEY.test(key)) continue;
       addNodeFact(facts, key, [node], primaryResource, {
         valueType,
@@ -508,13 +686,15 @@ export function createWorkDagOutputContractSnapshot(
         validity: RESOURCE_DECISION,
         consumers: SATISFACTION,
         maySatisfyRequirement: true,
+        producers: [providerProducer],
       });
     }
-    for (const type of [...new Set(outputs.artifacts ?? [])].sort()) {
+    for (const type of outputs.artifacts) {
       if (ARTIFACT_TYPE.test(type)) {
         addArtifact(artifacts, type, [node], primaryResource, {
           requiresSubjectBinding: false,
           requiresResourceBinding: false,
+          producers: [providerProducer],
         });
       }
     }
@@ -531,6 +711,7 @@ export function createWorkDagOutputContractSnapshot(
     primaryResource,
     requirementIds,
     ...contracts,
+    executionContracts: Object.fromEntries(Object.entries(executionContracts).sort(([a], [b]) => a.localeCompare(b))),
   };
   return {
     ...snapshotWithoutDigest,
@@ -557,8 +738,15 @@ export function getArtifactContract(
 }
 
 export function verifyWorkDagOutputContractSnapshot(context: WorkDagOutputContractSnapshot): boolean {
-  if (context.version !== WORK_DAG_OUTPUT_CONTRACT_VERSION || !context.digest) return false;
+  if (
+    (context.version !== WORK_DAG_OUTPUT_CONTRACT_VERSION &&
+      context.version !== LEGACY_WORK_DAG_OUTPUT_CONTRACT_VERSION) ||
+    !context.digest
+  ) {
+    return false;
+  }
   const { digest, ...payload } = context;
+  if (context.version === LEGACY_WORK_DAG_OUTPUT_CONTRACT_VERSION && "executionContracts" in context) return false;
   return digest === stableDigest(payload);
 }
 
@@ -573,13 +761,27 @@ function producerMatches(
   contract: WorkDagOutputContract,
   node: DagNode,
   context: WorkDagOutputContractSnapshot,
+  providerIdentity?: {
+    providerId?: string;
+    providerVersion?: string;
+    executionContractId?: string;
+    executionContractDigest?: string;
+  },
 ): boolean {
   const resource = canonicalResource(node.resource, context.primaryResource);
   return contract.producers.some(
     (producer) =>
       producer.kind === node.kind &&
       (producer.capability === undefined || producer.capability === "*" || producer.capability === node.capability) &&
-      producer.resource === resource,
+      producer.resource === resource &&
+      (producer.executionContractId === undefined ||
+        (providerIdentity?.executionContractId === producer.executionContractId &&
+          providerIdentity.providerId === producer.providerId &&
+          providerIdentity.providerVersion === producer.providerVersion &&
+          context.executionContracts?.[producer.executionContractId]?.providerId === producer.providerId &&
+          context.executionContracts?.[producer.executionContractId]?.providerVersion === producer.providerVersion &&
+          providerIdentity.executionContractDigest ===
+            context.executionContracts?.[producer.executionContractId]?.digest)),
   );
 }
 
@@ -602,13 +804,21 @@ export function validateNodeOutputs(
   for (const fact of result.facts ?? []) {
     const contract = getFactContract(fact.key, context);
     if (!contract) return ["DAG_OUTPUT_FACT_CONTRACT_UNKNOWN"];
-    if (!producerMatches(contract, node, context)) return ["DAG_OUTPUT_FACT_PRODUCER_FORBIDDEN"];
+    if (!producerMatches(contract, node, context, result)) return ["DAG_OUTPUT_FACT_PRODUCER_FORBIDDEN"];
     if (!valueMatches(contract.valueType, fact.value)) return ["DAG_OUTPUT_FACT_VALUE_INVALID"];
   }
   for (const item of result.evidence ?? []) {
     const contract = getEvidenceContract(item.type, context);
     if (!contract) return ["DAG_OUTPUT_EVIDENCE_CONTRACT_UNKNOWN"];
-    if (!producerMatches(contract, node, context)) return ["DAG_OUTPUT_EVIDENCE_PRODUCER_FORBIDDEN"];
+    if (
+      !producerMatches(contract, node, context, {
+        providerId: item.providerId,
+        providerVersion: item.providerVersion,
+        executionContractId: item.executionContractId,
+        executionContractDigest: item.executionContractDigest,
+      })
+    )
+      return ["DAG_OUTPUT_EVIDENCE_PRODUCER_FORBIDDEN"];
     if (!verifierIdentityMatches(contract, item.verifierIdentity.trim())) {
       return ["DAG_OUTPUT_EVIDENCE_VERIFIER_UNTRUSTED"];
     }
@@ -645,7 +855,7 @@ export function validateNodeOutputs(
   for (const item of result.artifacts ?? []) {
     const contract = getArtifactContract(item.type, context);
     if (!contract) return ["DAG_OUTPUT_ARTIFACT_CONTRACT_UNKNOWN"];
-    if (!producerMatches(contract, node, context)) return ["DAG_OUTPUT_ARTIFACT_PRODUCER_FORBIDDEN"];
+    if (!producerMatches(contract, node, context, result)) return ["DAG_OUTPUT_ARTIFACT_PRODUCER_FORBIDDEN"];
     if (contract.requiresSubjectBinding && !item.subjectRevision?.trim()) {
       return ["DAG_OUTPUT_ARTIFACT_BINDING_REQUIRED"];
     }
@@ -654,4 +864,102 @@ export function validateNodeOutputs(
     }
   }
   return [];
+}
+
+export function buildProviderExecutionDiagnostics(input: {
+  graph: DagGraph;
+  requirements: readonly WorkRequirement[];
+  policyObligations?: readonly DagObligation[];
+  snapshot: WorkDagOutputContractSnapshot | null;
+  evidence: readonly {
+    evidenceId: string;
+    type: string;
+    passed: boolean;
+    sourceExecutionId: string;
+    verificationStepId?: string | null;
+    executionContractId?: string | null;
+    executionContractDigest?: string | null;
+    providerId?: string | null;
+    providerVersion?: string | null;
+    stale?: boolean;
+  }[];
+}) {
+  const contracts = input.snapshot?.executionContracts ?? {};
+  return Object.entries(contracts)
+    .sort(([left], [right]) => left.localeCompare(right))
+    .flatMap(([executionContractId, contract]) => {
+      const separator = executionContractId.lastIndexOf(":");
+      if (separator <= 0) return [];
+      const nodeId = executionContractId.slice(0, separator);
+      const stepId = executionContractId.slice(separator + 1);
+      const node = input.graph.nodes.find((candidate) => candidate.id === nodeId);
+      if (!node) return [];
+      const userObligationIds = input.requirements
+        .filter((requirement) => {
+          if (requirement.strength !== "required" || requirement.satisfaction.kind !== "evidence") return false;
+          if (requirement.satisfaction.type !== node.capability) return false;
+          if (
+            requirement.resource &&
+            canonicalResourceIdentity(requirement.resource, input.snapshot?.primaryResource ?? null) !==
+              canonicalResourceIdentity(node.resource ?? "workspace", input.snapshot?.primaryResource ?? null)
+          )
+            return false;
+          const requiredFrameworks = (requirement.executionConstraints ?? [])
+            .filter((constraint) => constraint.strength === "required" && constraint.dimension === "method.framework")
+            .map((constraint) => constraint.value);
+          return requiredFrameworks.length === 0 || requiredFrameworks.includes(contract.method.framework ?? "");
+        })
+        .map((requirement) => requirement.id)
+        .sort();
+      const policyObligationIds = (input.policyObligations ?? [])
+        .filter((obligation) => {
+          if (obligation.satisfaction.kind !== "evidence" || obligation.satisfaction.type !== node.capability)
+            return false;
+          return (
+            !obligation.resource ||
+            canonicalResourceIdentity(obligation.resource, input.snapshot?.primaryResource ?? null) ===
+              canonicalResourceIdentity(node.resource ?? "workspace", input.snapshot?.primaryResource ?? null)
+          );
+        })
+        .map((obligation) => obligation.id)
+        .sort();
+      const obligationIds = [...new Set([...userObligationIds, ...policyObligationIds])].sort();
+      const evidence = input.evidence
+        .filter(
+          (item) =>
+            item.executionContractId === executionContractId &&
+            item.executionContractDigest === contract.digest &&
+            item.providerId === contract.providerId &&
+            item.providerVersion === contract.providerVersion,
+        )
+        .map((item) => ({
+          evidenceId: item.evidenceId,
+          type: item.type,
+          passed: item.passed,
+          sourceExecutionId: item.sourceExecutionId,
+          stepId: item.verificationStepId ?? stepId,
+          providerId: item.providerId ?? null,
+          providerVersion: item.providerVersion ?? null,
+          executionContractDigest: item.executionContractDigest ?? null,
+          stale: item.stale ?? false,
+        }));
+      return [
+        {
+          nodeId,
+          nodeKind: node.kind,
+          capability: node.capability,
+          obligationIds,
+          userObligationIds,
+          policyObligationIds,
+          capabilityId: contract.capabilityId,
+          providerId: contract.providerId,
+          providerVersion: contract.providerVersion,
+          executionContractId,
+          executionContractDigest: contract.digest,
+          method: contract.method,
+          stepId,
+          evidence,
+        },
+      ];
+    });
 }

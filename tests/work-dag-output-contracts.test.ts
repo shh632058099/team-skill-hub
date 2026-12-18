@@ -7,13 +7,16 @@ import {
   getFactContract,
   workDagOutputContractCompatibilityDigest,
   validateNodeOutputs,
+  verifyWorkDagOutputContractSnapshot,
+  buildProviderExecutionDiagnostics,
 } from "../src/expert-platform/work-dag-output-contracts.js";
 import {
   workflowOnlyDagPolicyContext,
   withExternalActionCapabilities,
 } from "../src/expert-platform/work-dag-policy-context.js";
 import { workDagRelevantPolicyDigest } from "../src/expert-platform/work-dag-policy-context.js";
-import type { DagGraph } from "../src/expert-platform/work-dag.js";
+import { stableDigest, type DagGraph } from "../src/expert-platform/work-dag.js";
+import { ExternalActionRegistry } from "../src/expert-platform/work-dag-external-adapters.js";
 import type { DagNodeResult } from "../src/expert-platform/work-dag-runtime.js";
 
 const TEST_ENVIRONMENT_IMAGE_DIGEST = "sha256:" + "1".repeat(64);
@@ -449,5 +452,333 @@ test("repository-authorized custom verification evidence is bound to its verific
       contracts,
     ),
     ["DAG_OUTPUT_ARTIFACT_BINDING_REQUIRED"],
+  );
+});
+
+test("output contract snapshot pins immutable CTest Execution Contract for semantic unit-test Evidence", () => {
+  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const policyContext = {
+    ...base,
+    repository: {
+      repositoryId: "repo-a",
+      policyDigest: "repo-policy",
+      verificationCapabilities: ["unit_test"],
+      verificationMethods: [{ stepId: "unit", evidenceType: "unit_test", framework: "ctest" }],
+      verificationStepContracts: [
+        {
+          stepId: "unit",
+          evidenceType: "unit_test",
+          timeoutMs: 30_000,
+          inputDigest: "a".repeat(64),
+          method: { framework: "ctest" },
+        },
+      ],
+      requiredEvidence: ["unit_test"],
+      publicationPermissions: [],
+    },
+  };
+  const graph: DagGraph = {
+    nodes: [
+      {
+        id: "verify",
+        kind: "verification",
+        capability: "unit_test",
+        subject: "s1",
+        resource: "workspace",
+        mutates: false,
+        requirements: [],
+      },
+    ],
+    edges: [],
+  };
+  const requirement = {
+    id: "user:intent:unit_test",
+    source: "user" as const,
+    strength: "required" as const,
+    condition: { kind: "always" as const },
+    satisfaction: { kind: "evidence" as const, type: "unit_test" },
+    executionConstraints: [
+      {
+        id: "method.framework",
+        strength: "required" as const,
+        dimension: "method.framework",
+        operator: "equals" as const,
+        value: "ctest",
+      },
+    ],
+  };
+  const snapshot = createWorkDagOutputContractSnapshot({ graph, policyContext, requirements: [requirement] });
+  const executionContract = snapshot.executionContracts?.["verify:unit"];
+  assert.ok(executionContract);
+  assert.equal(executionContract.capabilityId, "verification.test");
+  assert.equal(executionContract.providerId, "builtin.verification.ctest.test");
+  assert.deepEqual(executionContract.method, { framework: "ctest" });
+  assert.equal(executionContract.outputContractDigest, getEvidenceContract("unit_test", snapshot)?.digest);
+  assert.equal(executionContract.resourceIdentity, "repo:repo-a");
+  const evidenceContract = getEvidenceContract("unit_test", snapshot)!;
+  assert.ok(
+    evidenceContract.producers.some(
+      (producer) =>
+        producer.providerId === "builtin.verification.ctest.test" && producer.executionContractId === "verify:unit",
+    ),
+  );
+  const output = {
+    status: "succeeded" as const,
+    evidence: [
+      {
+        type: "unit_test",
+        passed: true,
+        subjectRevision: "s1",
+        resourceIdentity: "repo:repo-a",
+        verifierIdentity: "team-skill-hub-worker@1|policy:0123456789abcdef",
+        verificationStepId: "unit",
+        providerId: executionContract.providerId,
+        providerVersion: executionContract.providerVersion,
+        executionContractId: "verify:unit",
+        executionContractDigest: executionContract.digest,
+        ...TEST_EVIDENCE_ENVIRONMENT,
+      },
+    ],
+  };
+  assert.deepEqual(validateNodeOutputs(graph.nodes[0]!, output, snapshot), []);
+  assert.deepEqual(
+    validateNodeOutputs(
+      graph.nodes[0]!,
+      {
+        ...output,
+        evidence: [{ ...output.evidence[0]!, providerId: "untrusted.provider" }],
+      },
+      snapshot,
+    ),
+    ["DAG_OUTPUT_EVIDENCE_PRODUCER_FORBIDDEN"],
+  );
+  assert.equal(verifyWorkDagOutputContractSnapshot(snapshot), true);
+});
+
+test("legacy v1 output contract snapshots remain verifiable without execution contracts", () => {
+  const current = snapshot();
+  const { executionContracts: _executionContracts, digest: _digest, ...legacyPayload } = current;
+  const legacy = {
+    ...legacyPayload,
+    version: "work-dag-output-contracts@1",
+  };
+  const legacySnapshot = { ...legacy, digest: stableDigest(legacy) };
+  assert.equal(verifyWorkDagOutputContractSnapshot(legacySnapshot), true);
+  assert.equal(verifyWorkDagOutputContractSnapshot(current), true);
+});
+
+test("provider execution diagnostics join requirement, capability, pinned contract, step and Evidence", () => {
+  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const policyContext = {
+    ...base,
+    repository: {
+      repositoryId: "repo-a",
+      policyDigest: "repo-policy",
+      verificationCapabilities: ["unit_test"],
+      verificationMethods: [{ stepId: "unit", evidenceType: "unit_test", framework: "ctest" }],
+      verificationStepContracts: [
+        {
+          stepId: "unit",
+          evidenceType: "unit_test",
+          timeoutMs: 30_000,
+          inputDigest: "a".repeat(64),
+          method: { framework: "ctest" },
+        },
+      ],
+      requiredEvidence: ["unit_test"],
+      publicationPermissions: [],
+    },
+  };
+  const graph: DagGraph = {
+    nodes: [
+      {
+        id: "verify",
+        kind: "verification",
+        capability: "unit_test",
+        subject: "s1",
+        resource: "workspace",
+        mutates: false,
+        requirements: [],
+      },
+    ],
+    edges: [],
+  };
+  const requirement = {
+    id: "user:intent:unit_test",
+    source: "user" as const,
+    strength: "required" as const,
+    condition: { kind: "always" as const },
+    satisfaction: { kind: "evidence" as const, type: "unit_test" },
+    executionConstraints: [
+      {
+        id: "method.framework",
+        strength: "required" as const,
+        dimension: "method.framework",
+        operator: "equals" as const,
+        value: "ctest",
+      },
+    ],
+  };
+  const snapshot = createWorkDagOutputContractSnapshot({ graph, policyContext, requirements: [requirement] });
+  const contract = snapshot.executionContracts?.["verify:unit"]!;
+  const view = buildProviderExecutionDiagnostics({
+    graph,
+    requirements: [requirement],
+    policyObligations: [
+      {
+        id: "workflow:required:unit_test",
+        condition: { kind: "always" },
+        satisfaction: { kind: "evidence", type: "unit_test" },
+      },
+    ],
+    snapshot,
+    evidence: [
+      {
+        evidenceId: "evidence-1",
+        type: "unit_test",
+        passed: true,
+        sourceExecutionId: "execution-1",
+        verificationStepId: "unit",
+        executionContractId: "verify:unit",
+        executionContractDigest: contract.digest,
+        providerId: contract.providerId,
+        providerVersion: contract.providerVersion,
+        stale: false,
+      },
+      {
+        evidenceId: "forged-evidence",
+        type: "unit_test",
+        passed: true,
+        sourceExecutionId: "execution-forged",
+        verificationStepId: "unit",
+        executionContractId: "verify:unit",
+        executionContractDigest: "0".repeat(64),
+        providerId: "untrusted.provider",
+        providerVersion: "99.0.0",
+        stale: false,
+      },
+    ],
+  });
+  assert.equal(view.length, 1);
+  assert.deepEqual(view[0]?.obligationIds, ["user:intent:unit_test", "workflow:required:unit_test"]);
+  assert.deepEqual(view[0]?.userObligationIds, ["user:intent:unit_test"]);
+  assert.deepEqual(view[0]?.policyObligationIds, ["workflow:required:unit_test"]);
+  assert.equal(view[0]?.capabilityId, "verification.test");
+  assert.equal(view[0]?.providerId, "builtin.verification.ctest.test");
+  assert.equal(view[0]?.executionContractId, "verify:unit");
+  assert.equal(view[0]?.stepId, "unit");
+  assert.equal(
+    view[0]?.evidence.length,
+    1,
+    "diagnostics must not associate evidence from a different provider/contract",
+  );
+  assert.equal(view[0]?.evidence[0]?.evidenceId, "evidence-1");
+  assert.equal(view[0]?.evidence[0]?.stale, false);
+});
+
+test("external plugin provider and its declared outputs are pinned in the accepted DAG Execution Contract", () => {
+  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const registry = new ExternalActionRegistry();
+  registry.register({
+    capability: "ticket.create",
+    mutates: true,
+    resourcePrefix: "external:tickets",
+    outputs: { facts: { "ticket.created": "boolean" }, artifacts: ["external_ticket"] },
+    execute: async () => ({ status: "succeeded" }),
+  });
+  const policyContext = withExternalActionCapabilities(base, registry.listPolicies());
+  const graph: DagGraph = {
+    nodes: [
+      {
+        id: "ticket",
+        kind: "external_action",
+        capability: "ticket.create",
+        subject: null,
+        resource: "external:tickets",
+        mutates: true,
+        requirements: [],
+      },
+    ],
+    edges: [],
+  };
+  const snapshot = createWorkDagOutputContractSnapshot({ graph, policyContext });
+  const contract = snapshot.executionContracts?.["ticket:external-action"];
+  assert.ok(contract);
+  const provider = registry.resolveProvider("ticket.create").descriptor();
+  assert.equal(contract.providerClass, "plugin");
+  assert.equal(contract.providerId, provider.id);
+  assert.equal(contract.providerVersion, provider.version);
+  assert.equal(contract.providerDescriptorDigest, provider.digest);
+  assert.equal(contract.capabilityId, "external.action.execute");
+  assert.equal(contract.resourceIdentity, "external:tickets");
+  assert.equal(
+    contract.outputContractDigest,
+    stableDigest({
+      facts: { "ticket.created": "boolean" },
+      artifacts: ["external_ticket"],
+    }),
+  );
+  assert.ok(
+    getFactContract("ticket.created", snapshot)?.producers.some(
+      (producer) => producer.executionContractId === "ticket:external-action",
+    ),
+  );
+  assert.ok(
+    getArtifactContract("external_ticket", snapshot)?.producers.some(
+      (producer) => producer.executionContractId === "ticket:external-action",
+    ),
+  );
+});
+
+test("external plugin execution contracts keep same output key isolated to each resource and provider", () => {
+  const registry = new ExternalActionRegistry();
+  for (const tenant of ["tenant-a", "tenant-b"]) {
+    registry.register({
+      capability: `ticket.create.${tenant}`,
+      mutates: false,
+      resourcePrefix: `external:${tenant}`,
+      outputs: { facts: { "ticket.created": "boolean" } },
+      execute: async () => ({ status: "succeeded", facts: [{ key: "ticket.created", value: true }] }),
+    });
+  }
+  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const policyContext = withExternalActionCapabilities(base, registry.listPolicies());
+  const graph: DagGraph = {
+    nodes: [
+      {
+        id: "tenant-a-ticket",
+        kind: "external_action",
+        capability: "ticket.create.tenant-a",
+        subject: null,
+        resource: "external:tenant-a",
+        mutates: false,
+        requirements: [],
+      },
+      {
+        id: "tenant-b-ticket",
+        kind: "external_action",
+        capability: "ticket.create.tenant-b",
+        subject: null,
+        resource: "external:tenant-b",
+        mutates: false,
+        requirements: [],
+      },
+    ],
+    edges: [],
+  };
+  const snapshot = createWorkDagOutputContractSnapshot({ graph, policyContext });
+  const tenantA = snapshot.executionContracts?.["tenant-a-ticket:external-action"];
+  const tenantB = snapshot.executionContracts?.["tenant-b-ticket:external-action"];
+  assert.ok(tenantA && tenantB);
+  assert.equal(tenantA.resourceIdentity, "external:tenant-a");
+  assert.equal(tenantB.resourceIdentity, "external:tenant-b");
+  assert.notEqual(tenantA.providerId, tenantB.providerId);
+  const producers = getFactContract("ticket.created", snapshot)?.producers ?? [];
+  assert.deepEqual(
+    producers.map((producer) => [producer.resource, producer.providerId, producer.executionContractId]),
+    [
+      ["external:tenant-a", tenantA.providerId, "tenant-a-ticket:external-action"],
+      ["external:tenant-b", tenantB.providerId, "tenant-b-ticket:external-action"],
+    ],
   );
 });

@@ -47,6 +47,13 @@ test("policy context is derived from pinned deployment and repository capabiliti
                 timeoutMs: 60_000,
                 evidenceType: "build",
               },
+              {
+                id: "unit",
+                type: "command",
+                argv: ["ctest", "--test-dir", "build"],
+                timeoutMs: 60_000,
+                evidenceType: "unit_test",
+              },
             ],
           },
           publicationPolicy: {
@@ -104,13 +111,19 @@ test("policy context is derived from pinned deployment and repository capabiliti
     assert.equal(context.routingIssue, undefined);
     assert.equal(context.deployment?.deploymentId, "ota-ro");
     assert.equal(context.repository?.repositoryId, "repo");
-    assert.deepEqual(context.repository?.verificationCapabilities, ["build"]);
-    assert.deepEqual(context.executorCapabilities.verification, ["build"]);
+    assert.deepEqual(context.repository?.verificationCapabilities, ["build", "unit", "unit_test"]);
+    assert.deepEqual(context.repository?.verificationMethods, [
+      { stepId: "unit", evidenceType: "unit_test", framework: "ctest" },
+    ]);
+    assert.deepEqual(context.executorCapabilities.verification, ["build", "unit", "unit_test"]);
     assert.deepEqual(context.executorCapabilities.publication, ["prepare"]);
     assert.deepEqual(context.executorCapabilities.change_request, []);
     assert.ok(context.resourcePolicies);
     const resourcePolicies = context.resourcePolicies;
-    assert.deepEqual(resourcePolicies["repo:repo"]?.executorCapabilities.verification, ["build"]);
+    assert.deepEqual(resourcePolicies["repo:repo"]?.executorCapabilities.verification, ["build", "unit", "unit_test"]);
+    assert.deepEqual(resourcePolicies["repo:repo"]?.repository.verificationMethods, [
+      { stepId: "unit", evidenceType: "unit_test", framework: "ctest" },
+    ]);
     assert.deepEqual(resourcePolicies["repo:repo-b"]?.executorCapabilities.verification, []);
     assert.notEqual(
       resourcePolicies["repo:repo"]?.repository.policyDigest,

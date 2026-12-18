@@ -240,7 +240,10 @@ function issueCoordinates(
   if (
     !scope ||
     scope[1] !== api.origin ||
-    sourceUrl.origin !== api.origin ||
+    // GitLab webhook URLs may use a browser-facing host alias (for example,
+    // localhost) while the configured API origin is the canonical service host.
+    // The URL is only used to extract the Issue IID; all API requests use the
+    // trusted origin from sourceScope/configuration above.
     !Number.isSafeInteger(projectId) ||
     projectId <= 0 ||
     !Number.isSafeInteger(issueIid) ||

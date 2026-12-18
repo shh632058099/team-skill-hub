@@ -1,3 +1,8 @@
+import type {
+  CapabilityExecutionTarget,
+  CapabilityIdempotency,
+  CapabilitySideEffectClass,
+} from "./capability-provider.js";
 import type { ExpertDispatchService, ResolvedDispatch } from "./expert-dispatch-service.js";
 import type { ExpertModelConfig, ExpertStore } from "./expert-store.js";
 import type { ExpertTaskStore } from "./task-store.js";
@@ -16,6 +21,14 @@ export interface WorkDagRepositoryPolicyContext {
   repositoryId: string;
   policyDigest: string;
   verificationCapabilities: string[];
+  verificationMethods?: Array<{ stepId: string; evidenceType: string; framework: string }>;
+  verificationStepContracts?: Array<{
+    stepId: string;
+    evidenceType: string;
+    timeoutMs: number;
+    inputDigest: string;
+    method?: { framework: string };
+  }>;
   requiredEvidence?: string[];
   publicationPermissions: string[];
 }
@@ -43,6 +56,17 @@ export interface WorkDagExternalActionPolicyContext {
   mutates: boolean;
   resourcePrefix?: string;
   outputs?: WorkDagExternalActionOutputContracts;
+  capabilityId?: string;
+  capabilityVersion?: number;
+  capabilityDescriptorDigest?: string;
+  inputSchemaRef?: string;
+  providerId?: string;
+  providerVersion?: string;
+  providerDescriptorDigest?: string;
+  providerExecutionTarget?: CapabilityExecutionTarget;
+  providerPermissions?: string[];
+  providerSideEffectClass?: CapabilitySideEffectClass;
+  providerIdempotency?: CapabilityIdempotency;
 }
 export interface WorkDagPolicyLimits {
   maxReplans: number;
@@ -67,6 +91,13 @@ export interface WorkDagPolicyContext {
   deployment: WorkDagDeploymentPolicyContext | null;
   executorCapabilities: Record<DagKind, string[]>;
   externalActionPolicies?: Record<string, WorkDagExternalActionPolicyContext>;
+  verificationStepContracts?: Array<{
+    stepId: string;
+    evidenceType: string;
+    timeoutMs: number;
+    inputDigest: string;
+    method?: { framework: string };
+  }>;
   resourcePolicies?: Record<string, WorkDagResourcePolicyContext>;
   limits: WorkDagPolicyLimits;
   usage: WorkDagPolicyUsage;
@@ -198,6 +229,19 @@ export function withExternalActionCapabilities(
               },
             }
           : {}),
+        ...(policy.capabilityId ? { capabilityId: policy.capabilityId } : {}),
+        ...(policy.capabilityVersion !== undefined ? { capabilityVersion: policy.capabilityVersion } : {}),
+        ...(policy.capabilityDescriptorDigest ? { capabilityDescriptorDigest: policy.capabilityDescriptorDigest } : {}),
+        ...(policy.inputSchemaRef ? { inputSchemaRef: policy.inputSchemaRef } : {}),
+        ...(policy.providerId ? { providerId: policy.providerId } : {}),
+        ...(policy.providerVersion ? { providerVersion: policy.providerVersion } : {}),
+        ...(policy.providerDescriptorDigest ? { providerDescriptorDigest: policy.providerDescriptorDigest } : {}),
+        ...(policy.providerExecutionTarget
+          ? { providerExecutionTarget: structuredClone(policy.providerExecutionTarget) }
+          : {}),
+        ...(policy.providerPermissions ? { providerPermissions: [...new Set(policy.providerPermissions)].sort() } : {}),
+        ...(policy.providerSideEffectClass ? { providerSideEffectClass: policy.providerSideEffectClass } : {}),
+        ...(policy.providerIdempotency ? { providerIdempotency: policy.providerIdempotency } : {}),
       }))
       .filter((policy) => policy.capability)
       .sort((left, right) => left.capability.localeCompare(right.capability))
@@ -301,7 +345,7 @@ export function workflowOnlyDagPolicyContext(
     deployment: null,
     executorCapabilities: defaultCapabilities(),
     externalActionPolicies: {},
-
+    verificationStepContracts: configuredVerificationStepContracts(workflow),
     limits: limits(workflow),
     usage,
   });
@@ -320,6 +364,50 @@ function configuredVerificationCapabilities(workflow: WorkflowDefinition, resolv
     ...(resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []),
   ]);
   return [...new Set(steps.flatMap((step) => [step.id, step.evidenceType]))].sort();
+}
+
+function configuredVerificationMethods(
+  workflow: WorkflowDefinition,
+  resolved: ResolvedDispatch,
+): Array<{ stepId: string; evidenceType: string; framework: string }> {
+  return normalizeVerificationPolicy([
+    ...workflow.validation.required,
+    ...(resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []),
+  ])
+    .filter((step) => step.method?.framework)
+    .map((step) => ({ stepId: step.id, evidenceType: step.evidenceType, framework: step.method!.framework }))
+    .sort(
+      (left, right) =>
+        left.evidenceType.localeCompare(right.evidenceType) ||
+        left.framework.localeCompare(right.framework) ||
+        left.stepId.localeCompare(right.stepId),
+    );
+}
+
+function configuredVerificationStepContracts(
+  workflow: WorkflowDefinition,
+  resolved?: ResolvedDispatch,
+): Array<{
+  stepId: string;
+  evidenceType: string;
+  timeoutMs: number;
+  inputDigest: string;
+  method?: { framework: string };
+}> {
+  return normalizeVerificationPolicy([
+    ...workflow.validation.required,
+    ...(resolved?.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []),
+  ])
+    .map((step) => ({
+      stepId: step.id,
+      evidenceType: step.evidenceType,
+      timeoutMs: step.timeoutMs,
+      inputDigest: stableDigest(step),
+      ...(step.method ? { method: { framework: step.method.framework } } : {}),
+    }))
+    .sort(
+      (left, right) => left.evidenceType.localeCompare(right.evidenceType) || left.stepId.localeCompare(right.stepId),
+    );
 }
 
 function configuredPublicationCapabilities(resolved: ResolvedDispatch): {
@@ -372,6 +460,8 @@ function resolvedResourcePolicy(
       publicationPolicy: repositorySnapshot.publicationPolicy ?? null,
     }),
     verificationCapabilities,
+    verificationMethods: configuredVerificationMethods(workflow, resolved),
+    verificationStepContracts: configuredVerificationStepContracts(workflow, resolved),
     requiredEvidence: repositoryRequiredEvidence(resolved),
     publicationPermissions: publication.permissions,
   };
@@ -656,6 +746,7 @@ export class WorkDagPolicyContextResolver {
       repository: primaryPolicy?.repository ?? null,
       deployment: primaryPolicy?.deployment ?? null,
       executorCapabilities: primaryCapabilities,
+      verificationStepContracts: configuredVerificationStepContracts(workflow.definition, resolved),
       externalActionPolicies: Object.fromEntries(
         this.externalActionPolicies
           .map((policy) => structuredClone(policy))

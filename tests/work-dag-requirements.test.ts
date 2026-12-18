@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
+import { resolveWorkIntentDeterministically } from "../src/expert-platform/work-requirement-resolver.js";
 import { getEvidenceContract } from "../src/expert-platform/work-dag-output-contracts.js";
 import { canonicalResourceIdentity } from "../src/expert-platform/work-dag.js";
 import {
@@ -16,6 +17,7 @@ import {
 import {
   classifyRequirementUpdateImpact,
   effectiveObligations,
+  effectiveRequirementDigest,
   normalizeWorkRequirements,
   outputRequirementSemanticsDigest,
   policyObligations,
@@ -35,6 +37,33 @@ type TestEnvironmentBinding = {
   identity: string;
   workerId: string;
 };
+
+function verificationEvidenceProvenance(
+  store: WorkOrchestrationStore,
+  workItemId: string,
+  nodeId: string,
+  stepId: string,
+): {
+  verificationStepId: string;
+  executionContractId: string;
+  executionContractDigest: string;
+  providerId: string;
+  providerVersion: string;
+} {
+  const revision = store.getWorkInternal(workItemId).currentDagRevision;
+  const executionContractId = `${nodeId}:${stepId}`;
+  const contract = store.getDagRevision(workItemId, revision).outputContractSnapshot?.executionContracts?.[
+    executionContractId
+  ];
+  assert.ok(contract, `missing pinned verification contract ${executionContractId}`);
+  return {
+    verificationStepId: stepId,
+    executionContractId,
+    executionContractDigest: contract.digest,
+    providerId: contract.providerId,
+    providerVersion: contract.providerVersion,
+  };
+}
 
 function bindInitialPolicyContext(store: WorkOrchestrationStore, workItemId: string): void {
   const current = store.getWorkInternal(workItemId);
@@ -62,6 +91,13 @@ function bindInitialPolicyContext(store: WorkOrchestrationStore, workItemId: str
       ...basePolicy.executorCapabilities,
       verification: ["ctest", "integration_test", "unit_test"],
     },
+    verificationStepContracts: ["ctest", "integration_test", "unit_test"].map((evidenceType) => ({
+      stepId: evidenceType === "unit_test" ? "unit" : evidenceType,
+      evidenceType,
+      timeoutMs: 1000,
+      inputDigest: "a".repeat(64),
+      ...(evidenceType === "ctest" ? { method: { framework: "ctest" } } : {}),
+    })),
     digest: "",
   };
   policyContext.digest = workDagPolicyContextDigest(policyContext as any);
@@ -845,6 +881,7 @@ test("evidence becomes stale when the requirement semantics for its type changes
             passed: true,
             subjectRevision: TEST_SUBJECT_REVISION,
             verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...verificationEvidenceProvenance(store, work.workItemId, "verify", "ctest"),
             ...evidenceEnvironmentFields(environmentBinding),
           },
         ],
@@ -983,6 +1020,7 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
             passed: true,
             subjectRevision: TEST_SUBJECT_REVISION,
             verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...verificationEvidenceProvenance(store, work.workItemId, "verify", "ctest"),
             ...evidenceEnvironmentFields(environmentBinding),
           },
         ],
@@ -1168,6 +1206,7 @@ test("in-flight evidence keeps the requirement semantics of its accepted DAG rev
             passed: true,
             subjectRevision: TEST_SUBJECT_REVISION,
             verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...verificationEvidenceProvenance(store, work.workItemId, "verify", "unit"),
             ...evidenceEnvironmentFields(environmentBinding),
           },
         ],
@@ -1348,6 +1387,7 @@ test("pending execution claimed after a noop requirement update binds evidence t
             passed: true,
             subjectRevision: TEST_SUBJECT_REVISION,
             verifierIdentity: TRUSTED_VERIFIER_IDENTITY,
+            ...verificationEvidenceProvenance(store, work.workItemId, "verify", "unit"),
             ...evidenceEnvironmentFields(environmentBinding),
           },
         ],
@@ -1448,6 +1488,69 @@ test("requirement semantics changes produce a different effective identity", () 
   }
 });
 
+test("CTest intent is a required execution-method constraint on semantic unit-test outcome", () => {
+  const ctest = resolveWorkIntentDeterministically("You must run ctest before completion.");
+  const requirement = ctest.requirements.find((item) => item.satisfaction.kind === "evidence");
+  assert.equal(requirement?.satisfaction.kind, "evidence");
+  assert.equal(requirement?.satisfaction.kind === "evidence" ? requirement.satisfaction.type : null, "unit_test");
+  assert.deepEqual(requirement?.executionConstraints, [
+    {
+      id: "method.framework",
+      strength: "required",
+      dimension: "method.framework",
+      operator: "equals",
+      value: "ctest",
+    },
+  ]);
+
+  const generic = resolveWorkIntentDeterministically("You must run unit tests before completion.");
+  const genericRequirement = generic.requirements.find((item) => item.satisfaction.kind === "evidence");
+  assert.equal(
+    genericRequirement?.satisfaction.kind === "evidence" ? genericRequirement.satisfaction.type : null,
+    "unit_test",
+  );
+  assert.equal(genericRequirement?.executionConstraints, undefined);
+});
+
+test("invalid execution method constraints are rejected during requirement normalization", () => {
+  const valid = resolveWorkIntentDeterministically("You must run ctest before completion.").requirements[0]!;
+  assert.throws(
+    () =>
+      normalizeWorkRequirements([
+        {
+          ...valid,
+          executionConstraints: [{ ...valid.executionConstraints![0]!, operator: "contains" as never }],
+        },
+      ]),
+    /INVALID_WORK_REQUIREMENT_EXECUTION_CONSTRAINT/,
+  );
+  assert.throws(
+    () =>
+      normalizeWorkRequirements([
+        {
+          ...valid,
+          executionConstraints: [valid.executionConstraints![0]!, valid.executionConstraints![0]!],
+        },
+      ]),
+    /INVALID_WORK_REQUIREMENT_EXECUTION_CONSTRAINT/,
+  );
+});
+
+test("execution method constraints participate in RequirementSnapshot effective digest", () => {
+  const generic = resolveWorkIntentDeterministically("You must run unit tests before completion.").requirements;
+  const ctest = resolveWorkIntentDeterministically("You must run ctest before completion.").requirements;
+  const genericStore = normalizeWorkRequirements(generic);
+  const ctestStore = normalizeWorkRequirements(ctest);
+  assert.notDeepEqual(genericStore, ctestStore);
+  const workflow = { validation: { requiredEvidence: [] }, completion: { require: [] } } as any;
+  assert.notEqual(
+    effectiveRequirementDigest("test", 1, workflow, genericStore),
+    effectiveRequirementDigest("test", 1, workflow, ctestStore),
+  );
+  const impact = classifyRequirementUpdateImpact(workflow, genericStore, ctestStore);
+  assert.deepEqual(impact.kinds, ["execution_contract_changed"]);
+});
+
 test("initial RequirementSnapshot durably resolves explicit hard verification intent", () => {
   const dir = mkdtempSync(join(tmpdir(), "work-intent-resolve-"));
   const file = join(dir, "runtime.db");
@@ -1472,7 +1575,13 @@ test("initial RequirementSnapshot durably resolves explicit hard verification in
           item.strength === "required" &&
           item.condition.kind === "always" &&
           item.satisfaction.kind === "evidence" &&
-          item.satisfaction.type === "ctest",
+          item.satisfaction.type === "unit_test" &&
+          item.executionConstraints?.some(
+            (constraint: any) =>
+              constraint.dimension === "method.framework" &&
+              constraint.value === "ctest" &&
+              constraint.strength === "required",
+          ),
       ),
     );
     const revision = snapshot.revision;
@@ -1893,7 +2002,12 @@ test("non-code-change condition words do not negate an explicit ctest requiremen
       const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
       assert.ok(
         snapshot.requirements.some(
-          (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "ctest",
+          (item) =>
+            item.satisfaction.kind === "evidence" &&
+            item.satisfaction.type === "unit_test" &&
+            item.executionConstraints?.some(
+              (constraint) => constraint.dimension === "method.framework" && constraint.value === "ctest",
+            ),
         ),
       );
       assert.deepEqual(snapshot.unresolved, []);

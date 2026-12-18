@@ -1147,7 +1147,8 @@ export class WorkOrchestrationStore {
         "  evidence_type TEXT NOT NULL, passed INTEGER NOT NULL CHECK(passed IN (0,1)), subject_revision TEXT, resource_identity TEXT,",
         "  verifier_identity TEXT NOT NULL, artifact_ref TEXT, source_execution_id TEXT NOT NULL, requirement_semantics_digest TEXT NOT NULL DEFAULT '',",
         "  contract_version TEXT NOT NULL DEFAULT '', contract_digest TEXT NOT NULL DEFAULT '', relevant_policy_digest TEXT NOT NULL DEFAULT '',",
-        "  environment_revision INTEGER, environment_image_ref TEXT, environment_image_digest TEXT, environment_identity TEXT, created_at INTEGER NOT NULL",
+        "  environment_revision INTEGER, environment_image_ref TEXT, environment_image_digest TEXT, environment_identity TEXT,",
+        "  verification_step_id TEXT, execution_contract_id TEXT, execution_contract_digest TEXT, provider_id TEXT, provider_version TEXT, created_at INTEGER NOT NULL",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_work_dag_evidence_item ON work_dag_evidence(work_item_id,evidence_type,created_at);",
         "CREATE TABLE IF NOT EXISTS work_dag_artifacts (",
@@ -1336,6 +1337,11 @@ export class WorkOrchestrationStore {
       ["environment_image_ref", "TEXT"],
       ["environment_image_digest", "TEXT"],
       ["environment_identity", "TEXT"],
+      ["verification_step_id", "TEXT"],
+      ["execution_contract_id", "TEXT"],
+      ["execution_contract_digest", "TEXT"],
+      ["provider_id", "TEXT"],
+      ["provider_version", "TEXT"],
     ] as const) {
       if (!dagEvidenceColumns.has(name)) {
         this.db.exec("ALTER TABLE work_dag_evidence ADD COLUMN " + name + " " + type);
@@ -5293,6 +5299,11 @@ export class WorkOrchestrationStore {
       environmentImageRef: row.environment_image_ref == null ? null : String(row.environment_image_ref),
       environmentImageDigest: row.environment_image_digest == null ? null : String(row.environment_image_digest),
       environmentIdentity: row.environment_identity == null ? null : String(row.environment_identity),
+      verificationStepId: row.verification_step_id == null ? null : String(row.verification_step_id),
+      executionContractId: row.execution_contract_id == null ? null : String(row.execution_contract_id),
+      executionContractDigest: row.execution_contract_digest == null ? null : String(row.execution_contract_digest),
+      providerId: row.provider_id == null ? null : String(row.provider_id),
+      providerVersion: row.provider_version == null ? null : String(row.provider_version),
       createdAt: Number(row.created_at),
     }));
   }
@@ -6106,6 +6117,7 @@ export class WorkOrchestrationStore {
           .filter((requirement) => requirement.strength === "required")
           .map((requirement) => requirement.id),
         workflowRequiredEvidence: workflow.definition.validation.requiredEvidence,
+        requirements: snapshot.requirements,
       });
       const validationCodes: string[] = [];
       if (current.orchestrationEngine !== "dynamic-dag") validationCodes.push("PLAN_DYNAMIC_DAG_NOT_ENABLED");
@@ -6124,6 +6136,7 @@ export class WorkOrchestrationStore {
         outputContracts: outputContractSnapshot,
         runtime: dagContext,
         executions: dagExecutions,
+        requirements: snapshot.requirements,
       });
       validationCodes.push(...validation.codes);
       if (validation.routingIssue) validationCodes.push(validation.routingIssue);
@@ -7102,7 +7115,7 @@ export class WorkOrchestrationStore {
       for (const { item, metadata } of evidenceBindings) {
         this.db
           .prepare(
-            "INSERT INTO work_dag_evidence(evidence_id,work_item_id,evidence_type,passed,subject_revision,resource_identity,verifier_identity,artifact_ref,source_execution_id,requirement_semantics_digest,contract_version,contract_digest,relevant_policy_digest,environment_revision,environment_image_ref,environment_image_digest,environment_identity,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO work_dag_evidence(evidence_id,work_item_id,evidence_type,passed,subject_revision,resource_identity,verifier_identity,artifact_ref,source_execution_id,requirement_semantics_digest,contract_version,contract_digest,relevant_policy_digest,environment_revision,environment_image_ref,environment_image_digest,environment_identity,verification_step_id,execution_contract_id,execution_contract_digest,provider_id,provider_version,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           )
           .run(
             item.evidenceId?.trim() || randomUUID(),
@@ -7122,6 +7135,11 @@ export class WorkOrchestrationStore {
             item.environmentImageRef ?? null,
             item.environmentImageDigest ?? null,
             item.environmentIdentity ?? null,
+            item.verificationStepId ?? null,
+            item.executionContractId ?? null,
+            item.executionContractDigest ?? null,
+            item.providerId ?? null,
+            item.providerVersion ?? null,
             now,
           );
       }

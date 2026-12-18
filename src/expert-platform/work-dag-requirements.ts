@@ -5,12 +5,22 @@ import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
 export type WorkRequirementSource = "user" | "source";
 export type WorkRequirementStrength = "required" | "preferred";
 
+export interface WorkExecutionConstraint {
+  id: string;
+  strength: WorkRequirementStrength;
+  dimension: string;
+  operator: "equals";
+  value: string;
+}
+
 export interface WorkRequirement {
   id: string;
   source: WorkRequirementSource;
   strength: WorkRequirementStrength;
   condition: DagPredicate;
   satisfaction: DagPredicate;
+  /** Required/preferred execution method, independent from the outcome predicate. */
+  executionConstraints?: WorkExecutionConstraint[];
   /** Canonical resource scope; null is explicit Work scope, undefined is legacy-unpinned. */
   resource?: string | null;
 }
@@ -313,7 +323,37 @@ export function normalizeWorkRequirements(value: readonly WorkRequirement[]): Wo
     ids.add(raw.id);
     validateRequirementPredicate(raw.condition);
     validateRequirementPredicate(raw.satisfaction);
-    return structuredClone(raw);
+    if (raw.executionConstraints !== undefined) {
+      if (!Array.isArray(raw.executionConstraints) || raw.executionConstraints.length > 20) {
+        throw new Error("INVALID_WORK_REQUIREMENT_EXECUTION_CONSTRAINT");
+      }
+      const constraintIds = new Set<string>();
+      for (const constraint of raw.executionConstraints) {
+        if (
+          !constraint ||
+          typeof constraint !== "object" ||
+          !ID.test(constraint.id) ||
+          constraintIds.has(constraint.id) ||
+          (constraint.strength !== "required" && constraint.strength !== "preferred") ||
+          !/^[a-z][a-z0-9._-]{0,127}$/.test(constraint.dimension) ||
+          constraint.operator !== "equals" ||
+          typeof constraint.value !== "string" ||
+          !constraint.value.trim() ||
+          constraint.value.length > 200 ||
+          constraint.value.trim() !== constraint.value
+        ) {
+          throw new Error("INVALID_WORK_REQUIREMENT_EXECUTION_CONSTRAINT");
+        }
+        constraintIds.add(constraint.id);
+      }
+    }
+    const normalized: WorkRequirement = structuredClone(raw);
+    if (normalized.executionConstraints) {
+      normalized.executionConstraints.sort(
+        (left, right) => left.dimension.localeCompare(right.dimension) || left.id.localeCompare(right.id),
+      );
+    }
+    return normalized;
   });
 }
 
@@ -515,6 +555,26 @@ export function classifyRequirementUpdateImpact(
       return stableDigest(previous) !== stableDigest(next);
     })
     .sort();
+  let executionConstraintChanged = false;
+  let nonExecutionRequirementChanged = false;
+  for (const id of changedRequirementIds) {
+    const previous = previousById.get(id);
+    const next = nextById.get(id);
+    if (!previous && next) continue;
+    if (!previous || !next || !("satisfaction" in previous) || !("satisfaction" in next)) {
+      nonExecutionRequirementChanged = true;
+      continue;
+    }
+    const previousSemantic = { ...previous };
+    const nextSemantic = { ...next };
+    delete previousSemantic.executionConstraints;
+    delete nextSemantic.executionConstraints;
+    if (stableDigest(previousSemantic) !== stableDigest(nextSemantic)) {
+      nonExecutionRequirementChanged = true;
+    } else if (stableDigest(previous.executionConstraints ?? []) !== stableDigest(next.executionConstraints ?? [])) {
+      executionConstraintChanged = true;
+    }
+  }
 
   const previousObligations = effectiveObligations(
     workflow,
@@ -535,13 +595,12 @@ export function classifyRequirementUpdateImpact(
     .sort();
 
   const kinds: RequirementUpdateImpactKind[] = [];
-  if (
-    changedRequirementIds.some((id) => previousById.has(id) || !nextById.has(id)) ||
-    removedRequiredObligationIds.length > 0
-  ) {
+  if (nonExecutionRequirementChanged || removedRequiredObligationIds.length > 0) {
     kinds.push("semantics_changed");
   }
-  if (addedRequiredObligationIds.length > 0) kinds.push("execution_contract_changed");
+  if (executionConstraintChanged || addedRequiredObligationIds.length > 0) {
+    kinds.push("execution_contract_changed");
+  }
   if (kinds.length === 0) kinds.push("compatible_stricter");
 
   return {
@@ -650,6 +709,14 @@ export function effectiveRequirementDigest(
     policyDigest: policy.policyDigest,
     originalRequestDigest,
     policyContextDigest,
+    requirements: normalizeWorkRequirements(requirements)
+      .map((requirement) => ({
+        id: requirement.id,
+        executionConstraints: [...(requirement.executionConstraints ?? [])].sort(
+          (left, right) => left.dimension.localeCompare(right.dimension) || left.id.localeCompare(right.id),
+        ),
+      }))
+      .sort((left, right) => left.id.localeCompare(right.id)),
     obligations: effectiveObligations(workflow, requirements, unresolved, pinnedPolicyObligations),
   });
 }

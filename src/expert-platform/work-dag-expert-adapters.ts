@@ -8,7 +8,14 @@ import type {
   WorkspaceRecord,
 } from "./work-orchestration-store.js";
 import type { VerificationPolicyStep } from "./verification-policy.js";
-import { normalizeVerificationPolicy } from "./verification-policy.js";
+import { getEvidenceContract } from "./work-dag-output-contracts.js";
+import { CapabilityProviderRegistry } from "./capability-provider-registry.js";
+import {
+  assertVerificationExecutionContractBinding,
+  createVerificationCapabilityDescriptor,
+  createVerificationProviderRegistration,
+} from "./config-verification-provider.js";
+import { normalizeVerificationPolicy, selectVerificationPolicySteps } from "./verification-policy.js";
 import {
   requirementPromptContext,
   requirementRoutingProblems,
@@ -16,7 +23,7 @@ import {
 } from "./work-dag-requirements.js";
 import type { DagDeferredExecution, WorkDagExecutionContext, WorkDagExecutorAdapter } from "./work-dag-engine.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
-import { subjectForResource } from "./work-dag.js";
+import { stableDigest, subjectForResource } from "./work-dag.js";
 import { agentOutcomeProtocolInstructions } from "./agent-execution-outcome.js";
 
 function nodeWorkspaceAccess(context: WorkDagExecutionContext): "read-only" | "read-write" {
@@ -101,10 +108,13 @@ function verificationSteps(
   workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>,
   resolved: ResolvedDispatch,
   capability: string,
+  requiredMethod?: Readonly<Record<string, string>>,
+  includeRepositoryPolicy = false,
 ): VerificationPolicyStep[] {
   const combined = [
     ...workflow.definition.validation.required,
-    ...(workflow.definition.change?.mode === "code_change" ||
+    ...(includeRepositoryPolicy ||
+    workflow.definition.change?.mode === "code_change" ||
     workflow.definition.change?.mode === "conditional_code_change"
       ? (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [])
       : []),
@@ -116,10 +126,11 @@ function verificationSteps(
     unique.set(step.id, step);
   }
   const all = [...unique.values()];
-  if (capability === "verification" || capability === "all") return all;
-  const selected = all.filter((step) => step.id === capability || step.evidenceType === capability);
-  if (selected.length === 0) throw new Error("VERIFICATION_CAPABILITY_NOT_CONFIGURED");
-  return selected;
+  if (capability === "verification" || capability === "all") {
+    if (requiredMethod) throw new Error("VERIFICATION_METHOD_SCOPE_INVALID");
+    return all;
+  }
+  return selectVerificationPolicySteps(all, capability, requiredMethod);
 }
 
 function taskKey(context: WorkDagExecutionContext): string {
@@ -252,11 +263,14 @@ class ExpertTaskDagAdapterBase {
     protected readonly dispatch: ExpertDispatchService,
   ) {}
 
-  protected workspaceForAttempt(attempt: WorkAttemptRecord, resourceKey: string): WorkspaceRecord | null {
-    if (resourceKey === "workspace") {
-      return attempt.workspaceId ? this.workStore.getWorkspace(attempt.workspaceId) : null;
-    }
-    return this.workStore.getWorkspaceForResource(attempt.workAttemptId, resourceKey);
+  protected workspaceForAttempt(
+    attempt: WorkAttemptRecord,
+    resourceKey: string,
+    repositoryId?: string,
+  ): WorkspaceRecord | null {
+    const workspace = this.workStore.getWorkspaceForResource(attempt.workAttemptId, resourceKey);
+    if (workspace && repositoryId && workspace.repositoryId !== repositoryId) return null;
+    return workspace;
   }
 
   protected taskMatchesResource(
@@ -266,7 +280,7 @@ class ExpertTaskDagAdapterBase {
   ): boolean {
     const resource = repositoryResource(context);
     if (task.repositoryId !== (resource.repositoryId ?? null)) return false;
-    const workspace = this.workspaceForAttempt(attempt, resource.resourceKey);
+    const workspace = this.workspaceForAttempt(attempt, resource.resourceKey, resource.repositoryId);
     if (!workspace) return false;
     return task.workspaceKey === workspace.workspaceKey;
   }
@@ -359,7 +373,7 @@ class ExpertTaskDagAdapterBase {
         nodeWorkspaceAccess(context),
       );
       const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
-      if (!this.workspaceForAttempt(attempt, resource.resourceKey)) {
+      if (!this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
         this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
           resourceKey: resource.resourceKey,
           repositoryId: resolved.repositoryId,
@@ -416,7 +430,7 @@ class ExpertTaskDagAdapterBase {
       },
     );
     const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
-    if (!this.workspaceForAttempt(attempt, resource.resourceKey)) {
+    if (!this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
         resourceKey: resource.resourceKey,
         repositoryId: resolved.repositoryId,
@@ -442,7 +456,7 @@ class ExpertTaskDagAdapterBase {
   ): TaskRecord {
     const resource = repositoryResource(context);
     const workspace =
-      this.workspaceForAttempt(attempt, resource.resourceKey) ??
+      this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId) ??
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
         resourceKey: resource.resourceKey,
         repositoryId: resolved.repositoryId,
@@ -613,7 +627,7 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
     if (!task && !expectsKeyedTask && attempt.taskId) {
       const primary = this.tasks.get(attempt.taskId, context.work.principalId, context.work.scope);
       const resource = repositoryResource(context);
-      const targetWorkspace = this.workspaceForAttempt(attempt, resource.resourceKey);
+      const targetWorkspace = this.workspaceForAttempt(attempt, resource.resourceKey, resource.repositoryId);
       const canReusePrimary =
         this.taskMatchesResource(context, attempt, primary) && !this.taskHasOtherActiveDagExecution(context, primary);
       if (!canReusePrimary && this.correlationPinsTask(context, primary)) {
@@ -708,7 +722,82 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
   async execute(context: WorkDagExecutionContext): Promise<DagDeferredExecution> {
     const { attempt, resolved } = this.ensureAttempt(context);
     const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
-    const validationSnapshot = verificationSteps(workflow, resolved, context.node.capability);
+    const requirementSnapshot = this.workStore.getRequirementSnapshot(
+      context.work.workItemId,
+      executionRequirementRevision(this.workStore, context),
+    );
+    const matchingRequirements = requirementSnapshot.requirements.filter(
+      (requirement) =>
+        requirement.strength === "required" &&
+        requirement.satisfaction.kind === "evidence" &&
+        requirement.satisfaction.type === context.node.capability,
+    );
+    const requiredMethods = matchingRequirements
+      .filter(
+        (requirement) =>
+          requirement.strength === "required" &&
+          requirement.satisfaction.kind === "evidence" &&
+          requirement.satisfaction.type === context.node.capability,
+      )
+      .flatMap((requirement) => requirement.executionConstraints ?? [])
+      .filter((constraint) => constraint.strength === "required");
+    const requiredMethodEntries = new Map<string, string>();
+    for (const constraint of requiredMethods) {
+      const previous = requiredMethodEntries.get(constraint.dimension);
+      if (previous !== undefined && previous !== constraint.value) {
+        throw new Error("VERIFICATION_METHOD_CONSTRAINT_CONFLICT");
+      }
+      requiredMethodEntries.set(constraint.dimension, constraint.value);
+    }
+    const requiredMethod = requiredMethodEntries.size > 0 ? Object.fromEntries(requiredMethodEntries) : undefined;
+    const validationSnapshot = verificationSteps(
+      workflow,
+      resolved,
+      context.node.capability,
+      requiredMethod,
+      matchingRequirements.length > 0,
+    );
+    const dagRevision = this.workStore.getDagRevision(context.work.workItemId, context.dagRevision);
+    const outputContractSnapshot = dagRevision.outputContractSnapshot;
+    if (!outputContractSnapshot) throw new Error("VERIFICATION_OUTPUT_CONTRACT_SNAPSHOT_MISSING");
+    const resourceIdentity =
+      context.node.resource === "workspace" || context.node.resource == null
+        ? (outputContractSnapshot.primaryResource ?? "workspace")
+        : context.node.resource;
+    const resourceKind = resourceIdentity.startsWith("repo:") ? "git_repository" : "workspace";
+    const registrations = validationSnapshot.map((step) => createVerificationProviderRegistration(step, resourceKind));
+    const uniqueRegistrations = [
+      ...new Map(registrations.map((registration) => [registration.descriptor.id, registration])).values(),
+    ];
+    const providerRegistry = new CapabilityProviderRegistry(uniqueRegistrations);
+    for (const step of validationSnapshot) {
+      const outputContract = getEvidenceContract(step.evidenceType, outputContractSnapshot);
+      if (!outputContract || !outputContract.maySatisfyRequirement) {
+        throw new Error("VERIFICATION_OUTPUT_CONTRACT_NOT_AUTHORIZED");
+      }
+      const executionContract = outputContractSnapshot.executionContracts?.[`${context.node.id}:${step.id}`];
+      const registration = createVerificationProviderRegistration(step, resourceKind);
+      const capability = createVerificationCapabilityDescriptor(step.evidenceType, resourceKind);
+      const resolvedProvider = providerRegistry.resolve({
+        capability,
+        resourceKind,
+        ...(step.method ? { requiredMethod: { framework: step.method.framework } } : {}),
+        policy: {
+          allowedProviderIds: [registration.descriptor.id],
+          allowedCapabilities: [capability.id],
+          allowedPermissions: registration.descriptor.permissions,
+        },
+      });
+      if (!executionContract) throw new Error("VERIFICATION_EXECUTION_CONTRACT_MISMATCH");
+      assertVerificationExecutionContractBinding({
+        contract: executionContract,
+        step,
+        resourceIdentity,
+        outputContractDigest: outputContract.digest,
+        capability,
+        provider: resolvedProvider.provider,
+      });
+    }
     this.submitTask(
       context,
       attempt,
@@ -748,20 +837,35 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
           ],
         };
       }
-      const evidence = task.verificationResults.map((result) => ({
-        type: result.evidenceType,
-        passed: result.status === "passed",
-        subjectRevision: subject ?? result.subjectRevision,
-        verifierIdentity: result.verifierIdentity,
-        ...(result.environmentRevision === undefined || !result.environmentImageRef || !result.environmentImageDigest
-          ? {}
-          : {
-              environmentRevision: result.environmentRevision,
-              environmentImageRef: result.environmentImageRef,
-              environmentImageDigest: result.environmentImageDigest,
-              environmentIdentity: result.environmentIdentity,
-            }),
-      }));
+      const acceptedDagRevision = this.workStore.getDagRevision(context.work.workItemId, context.dagRevision);
+      const acceptedOutputContractSnapshot = acceptedDagRevision.outputContractSnapshot;
+      const evidence = task.verificationResults.map((result) => {
+        const executionContractId = `${context.node.id}:${result.stepId}`;
+        const executionContract = acceptedOutputContractSnapshot?.executionContracts?.[executionContractId];
+        return {
+          type: result.evidenceType,
+          passed: result.status === "passed",
+          subjectRevision: subject ?? result.subjectRevision,
+          verifierIdentity: result.verifierIdentity,
+          verificationStepId: result.stepId,
+          ...(executionContract
+            ? {
+                executionContractId,
+                providerId: executionContract.providerId,
+                providerVersion: executionContract.providerVersion,
+                executionContractDigest: executionContract.digest,
+              }
+            : {}),
+          ...(result.environmentRevision === undefined || !result.environmentImageRef || !result.environmentImageDigest
+            ? {}
+            : {
+                environmentRevision: result.environmentRevision,
+                environmentImageRef: result.environmentImageRef,
+                environmentImageDigest: result.environmentImageDigest,
+                environmentIdentity: result.environmentIdentity,
+              }),
+        };
+      });
       const failed = task.validationSnapshot.some((step) => {
         const result = task.verificationResults.find((candidate) => candidate.stepId === step.id);
         return !result || result.status !== "passed";

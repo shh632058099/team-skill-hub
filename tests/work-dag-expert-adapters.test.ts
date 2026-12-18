@@ -8,6 +8,8 @@ import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
 import { ExpertDispatchService } from "../src/expert-platform/expert-dispatch-service.js";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import { WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
+import { stableDigest } from "../src/expert-platform/work-dag.js";
+import { normalizeVerificationPolicy } from "../src/expert-platform/verification-policy.js";
 import { createExpertTaskDagAdapters } from "../src/expert-platform/work-dag-expert-adapters.js";
 import {
   workDagPolicyContextDigest,
@@ -23,12 +25,30 @@ function repositoryPolicyContext(
 ) {
   const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
   const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+  const configuredSteps = evidenceTypes.map((evidenceType) => ({
+    id: evidenceType === "unit_test" ? "unit" : evidenceType,
+    type: "command",
+    argv: evidenceType === "unit_test" ? ["ctest"] : ["true"],
+    timeoutMs: 1000,
+    evidenceType,
+  }));
+  const normalizedSteps = normalizeVerificationPolicy(configuredSteps);
   const context = {
     ...base,
     repository: {
       repositoryId: "repo",
       policyDigest: "repo-policy-v1",
       verificationCapabilities: [...new Set(["unit", ...evidenceTypes])].sort(),
+      verificationMethods: normalizedSteps
+        .filter((step) => step.method?.framework)
+        .map((step) => ({ stepId: step.id, evidenceType: step.evidenceType, framework: step.method!.framework })),
+      verificationStepContracts: normalizedSteps.map((step) => ({
+        stepId: step.id,
+        evidenceType: step.evidenceType,
+        timeoutMs: step.timeoutMs,
+        inputDigest: stableDigest(step),
+        ...(step.method ? { method: { framework: step.method.framework } } : {}),
+      })),
       requiredEvidence: [...evidenceTypes].sort(),
       publicationPermissions: [],
     },
@@ -1392,6 +1412,156 @@ test("agent dispatch after an abandoned Attempt creates a policy_replan Attempt 
   }
 });
 
+test("policy_replan on the same repository reuses the parent workspace", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-replan-same-repo-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const workStore = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({
+      id: "new-expert",
+      displayName: "New Expert",
+      capabilities: ["analysis"],
+      keywords: ["analysis"],
+      active: true,
+    });
+    experts.putDeployment({
+      id: "new-deployment",
+      expertId: "new-expert",
+      repositoryIds: ["repo-new"],
+      repositories: [{ id: "repo-new", url: "https://example.test/new.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const base = workStore.getWorkflow("investigation").definition;
+    workStore.putWorkflow("dynamic-policy-replan", 1, {
+      ...structuredClone(base),
+      validation: { requiredEvidence: [], required: [] },
+      review: { required: false },
+      publication: { required: false, mode: "work_branch", approvalRequired: false },
+      completion: { require: ["no_unresolved_blocker"] },
+      graph: { mode: "dynamic-dag" },
+    });
+    const work = workStore.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "policy-replan-attempt",
+      sourceType: "mcp",
+      title: "analysis",
+      description: "analysis",
+      workflowId: "dynamic-policy-replan",
+      expertId: "new-expert",
+      deploymentId: "new-deployment",
+      repositoryId: "repo-new",
+    });
+    workStore.ensureRequirementSnapshot(work.workItemId);
+    const input = workStore.getDagPlannerInput(work.workItemId);
+    const proposal = workStore.submitDagProposal({
+      workItemId: work.workItemId,
+      principalId: "alice",
+      scope: "team",
+      expectedWorkRevision: input.frozen.workRevision,
+      expectedDagRevision: 0,
+      expectedRequirementRevision: input.frozen.requirementRevision,
+      plannerIdentity: "p",
+      plannerVersion: "1",
+      plannerInputDigest: input.digest,
+      reasonCode: "initial",
+      graph: {
+        nodes: [
+          {
+            id: "agent",
+            kind: "agent",
+            capability: "analysis",
+            subject: null,
+            resource: "workspace",
+            mutates: false,
+            requirements: [],
+          },
+        ],
+        edges: [],
+      },
+    });
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+
+    let current = workStore.getWorkInternal(work.workItemId);
+    const oldAttempt = workStore.createWorkAttempt(
+      work.workItemId,
+      "alice",
+      "team",
+      current.stateRevision,
+      {
+        reason: "initial",
+        expertId: "legacy-expert",
+        deploymentId: "legacy-deployment",
+        deploymentConfigVersion: 1,
+      },
+      10,
+    );
+    const oldWorkspace = workStore.ensureWorkspace(work.workItemId, oldAttempt.workAttemptId, {
+      resourceKey: "workspace",
+      repositoryId: "repo-new",
+      repositoryUrl: "https://example.test/new.git",
+      branch: "main",
+    });
+    current = workStore.getWorkInternal(work.workItemId);
+    workStore.finishWorkAttempt(
+      work.workItemId,
+      oldAttempt.workAttemptId,
+      "alice",
+      "team",
+      current.stateRevision,
+      "cancelled",
+      "queued",
+      11,
+    );
+
+    const scheduler = new WorkDagScheduler(
+      workStore,
+      createExpertTaskDagAdapters(workStore, tasks, new ExpertDispatchService(experts, tasks)),
+    );
+    assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 12), true);
+    const attempts = workStore.listAttempts(work.workItemId);
+    assert.equal(attempts.length, 2);
+    assert.equal(attempts[1]?.reason, "policy_replan");
+    assert.equal(attempts[1]?.parentWorkAttemptId, oldAttempt.workAttemptId);
+    assert.equal(attempts[1]?.expertId, "new-expert");
+    assert.equal(attempts[1]?.deploymentId, "new-deployment");
+    const newWorkspace = workStore.getWorkspaceForResource(attempts[1]!.workAttemptId, "workspace");
+    assert.equal(
+      newWorkspace?.workspaceId,
+      oldWorkspace.workspaceId,
+      "same-repository policy replan must retain the parent workspace",
+    );
+    assert.equal(newWorkspace.repositoryId, "repo-new");
+    assert.equal(newWorkspace.repositoryUrl, "https://example.test/new.git");
+    assert.equal(newWorkspace.workspaceId, oldWorkspace.workspaceId);
+    assert.equal(newWorkspace.workspaceKey, oldWorkspace.workspaceKey);
+    const execution = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "agent")!;
+    const task = tasks.getByIdempotency("alice", "team", "dag:" + execution.idempotencyKey)!;
+    assert.equal(task.workAttemptId, attempts[1]!.workAttemptId);
+    assert.equal(task.repositoryId, "repo-new");
+    assert.equal(task.workspaceKey, oldWorkspace.workspaceKey);
+  } finally {
+    workStore.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("agent adapter refuses a second DAG agent turn after the WorkAttempt turn budget is exhausted", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-agent-turn-budget-"));
   const file = join(dir, "runtime.db");
@@ -1756,6 +1926,24 @@ test("verification failure context reaches the repair continuation Worker prompt
     const failed = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "verify")!;
     assert.equal(failed.state, "failed");
     assert.equal(failed.result?.summary, "VERIFICATION_ENVIRONMENT:unit:VERIFICATION_EXIT_127");
+    const failedEvidence = workStore.listDagEvidence(work.workItemId).find((item) => item.type === "unit_test");
+    assert.ok(failedEvidence);
+    assert.equal(failedEvidence.verificationStepId, "unit");
+    assert.equal(failedEvidence.executionContractId, "verify:unit");
+    assert.equal(failedEvidence.providerId, "builtin.verification.ctest.test");
+    assert.equal(failedEvidence.providerVersion, "1.0.0");
+    assert.match(failedEvidence.executionContractDigest ?? "", /^[a-f0-9]{64}$/);
+    const reopenedStore = new WorkOrchestrationStore(file);
+    try {
+      const reopenedEvidence = reopenedStore.listDagEvidence(work.workItemId).find((item) => item.type === "unit_test");
+      assert.equal(reopenedEvidence?.executionContractId, "verify:unit");
+      assert.equal(reopenedEvidence?.providerId, "builtin.verification.ctest.test");
+      assert.equal(reopenedEvidence?.executionContractDigest, failedEvidence.executionContractDigest);
+      const acceptedRevision = reopenedStore.getDagRevision(work.workItemId, failed.createdDagRevision);
+      assert.ok(acceptedRevision.outputContractSnapshot?.executionContracts?.["verify:unit"]);
+    } finally {
+      reopenedStore.close();
+    }
 
     let currentWork = workStore.getWorkInternal(work.workItemId);
     const currentSnapshot = workStore.getRequirementSnapshot(work.workItemId, currentWork.currentRequirementRevision);

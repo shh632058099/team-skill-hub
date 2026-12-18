@@ -250,6 +250,10 @@ test("validator requires satisfaction path for unresolved conditions unless an a
     planning: { maxReplans: 5, replanPolicy: ["on_failure"] },
   };
   const noReplanPolicy = workflowOnlyDagPolicyContext("wf", 1, noReplanWorkflow);
+  noReplanPolicy.verificationStepContracts = [
+    { stepId: "build", evidenceType: "build", timeoutMs: 30_000, inputDigest: "a".repeat(64) },
+  ];
+  noReplanPolicy.digest = workDagPolicyContextDigest(noReplanPolicy);
   const noReplanContracts = createWorkDagOutputContractSnapshot({
     graph,
     policyContext: noReplanPolicy,
@@ -280,6 +284,10 @@ test("validator requires satisfaction path for unresolved conditions unless an a
     planning: { maxReplans: 5, replanPolicy: ["always_after_agent_turn"] },
   };
   const replanPolicy = workflowOnlyDagPolicyContext("wf", 1, replanWorkflow);
+  replanPolicy.verificationStepContracts = [
+    { stepId: "build", evidenceType: "build", timeoutMs: 30_000, inputDigest: "a".repeat(64) },
+  ];
+  replanPolicy.digest = workDagPolicyContextDigest(replanPolicy);
   const replanContracts = createWorkDagOutputContractSnapshot({
     graph,
     policyContext: replanPolicy,
@@ -1020,4 +1028,144 @@ test("outstanding obligations with no runnable execution are deadlocked", () => 
     false,
   );
   assert.equal(detectPlanDeadlock({ outstandingObligations: [], ready: [], running: [], waiting: [] }), false);
+});
+
+test("validator rejects required CTest method when only a different test framework is configured", () => {
+  const wf = workflow("readonly", ["unit_test"]);
+  const base = workflowOnlyDagPolicyContext("test", 1, wf);
+  const policyContext = {
+    ...base,
+    repository: {
+      repositoryId: "repo-a",
+      policyDigest: "repo-policy",
+      verificationCapabilities: ["unit_test"],
+      verificationMethods: [{ stepId: "pytest", evidenceType: "unit_test", framework: "pytest" }],
+      requiredEvidence: [],
+      publicationPermissions: [],
+    },
+    executorCapabilities: { ...base.executorCapabilities, verification: ["unit_test"] },
+    verificationStepContracts: [
+      {
+        stepId: "pytest",
+        evidenceType: "unit_test",
+        timeoutMs: 30_000,
+        inputDigest: "a".repeat(64),
+        method: { framework: "pytest" },
+      },
+    ],
+  };
+  policyContext.digest = workDagPolicyContextDigest(policyContext);
+  const graph: DagGraph = {
+    nodes: [
+      {
+        id: "test",
+        kind: "verification",
+        capability: "unit_test",
+        subject: null,
+        resource: "workspace",
+        mutates: false,
+        requirements: [],
+      },
+    ],
+    edges: [],
+  };
+  const requirement = {
+    id: "user:intent:unit_test",
+    source: "user" as const,
+    strength: "required" as const,
+    condition: { kind: "always" as const },
+    satisfaction: { kind: "evidence" as const, type: "unit_test" },
+    executionConstraints: [
+      {
+        id: "method.framework",
+        strength: "required" as const,
+        dimension: "method.framework",
+        operator: "equals" as const,
+        value: "ctest",
+      },
+    ],
+  };
+  const result = validateDagProposal(graph, wf, [requirement], { policyContext, requirements: [requirement] });
+  assert.ok(result.codes.includes("PLAN_VERIFICATION_METHOD_UNAVAILABLE"), JSON.stringify(result));
+
+  policyContext.repository.verificationMethods = [{ stepId: "ctest", evidenceType: "unit_test", framework: "ctest" }];
+  policyContext.verificationStepContracts = [
+    {
+      stepId: "ctest",
+      evidenceType: "unit_test",
+      timeoutMs: 30_000,
+      inputDigest: "b".repeat(64),
+      method: { framework: "ctest" },
+    },
+  ];
+  policyContext.digest = workDagPolicyContextDigest(policyContext);
+  const accepted = validateDagProposal(graph, wf, [requirement], { policyContext, requirements: [requirement] });
+  assert.equal(accepted.codes.includes("PLAN_VERIFICATION_METHOD_UNAVAILABLE"), false, JSON.stringify(accepted));
+});
+
+test("validator rejects contradictory required framework constraints before execution", () => {
+  const wf = workflow("readonly", ["unit_test"]);
+  const base = workflowOnlyDagPolicyContext("test", 1, wf);
+  const policyContext = {
+    ...base,
+    repository: {
+      repositoryId: "repo-a",
+      policyDigest: "repo-policy",
+      verificationCapabilities: ["unit_test"],
+      verificationMethods: [
+        { stepId: "ctest", evidenceType: "unit_test", framework: "ctest" },
+        { stepId: "pytest", evidenceType: "unit_test", framework: "pytest" },
+      ],
+      requiredEvidence: [],
+      publicationPermissions: [],
+    },
+    executorCapabilities: { ...base.executorCapabilities, verification: ["unit_test"] },
+    verificationStepContracts: [
+      {
+        stepId: "ctest",
+        evidenceType: "unit_test",
+        timeoutMs: 30_000,
+        inputDigest: "a".repeat(64),
+        method: { framework: "ctest" },
+      },
+      {
+        stepId: "pytest",
+        evidenceType: "unit_test",
+        timeoutMs: 30_000,
+        inputDigest: "b".repeat(64),
+        method: { framework: "pytest" },
+      },
+    ],
+  };
+  policyContext.digest = workDagPolicyContextDigest(policyContext);
+  const graph: DagGraph = {
+    nodes: [
+      {
+        id: "test",
+        kind: "verification",
+        capability: "unit_test",
+        subject: null,
+        resource: "workspace",
+        mutates: false,
+        requirements: [],
+      },
+    ],
+    edges: [],
+  };
+  const requirement = {
+    id: "user:intent:unit_test",
+    source: "user" as const,
+    strength: "required" as const,
+    condition: { kind: "always" as const },
+    satisfaction: { kind: "evidence" as const, type: "unit_test" },
+    executionConstraints: ["ctest", "pytest"].map((framework) => ({
+      id: "method." + framework,
+      strength: "required" as const,
+      dimension: "method.framework",
+      operator: "equals" as const,
+      value: framework,
+    })),
+  };
+  const result = validateDagProposal(graph, wf, [requirement], { policyContext, requirements: [requirement] });
+  assert.ok(result.codes.includes("PLAN_VERIFICATION_METHOD_CONFLICT"), JSON.stringify(result));
 });

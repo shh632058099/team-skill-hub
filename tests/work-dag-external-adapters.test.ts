@@ -3,9 +3,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { DagExternalOutcomeUnknownError, WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
+import {
+  DagExternalOutcomeUnknownError,
+  WorkDagScheduler,
+  type WorkDagExecutionContext,
+} from "../src/expert-platform/work-dag-engine.js";
 import {
   ExternalActionRegistry,
+  assertExternalActionExecutionContractBinding,
+  externalActionCapabilityDescriptor,
   createExternalActionDagAdapters,
 } from "../src/expert-platform/work-dag-external-adapters.js";
 import {
@@ -14,6 +20,11 @@ import {
 } from "../src/expert-platform/work-dag-policy-context.js";
 import { validateDagProposal } from "../src/expert-platform/work-dag-policy.js";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
+import {
+  createCapabilityDescriptor,
+  createExecutionContractSnapshot,
+} from "../src/expert-platform/capability-provider.js";
+import { stableDigest } from "../src/expert-platform/work-dag.js";
 
 function externalWorkflow(store: WorkOrchestrationStore) {
   const base = store.getWorkflow("investigation").definition;
@@ -156,25 +167,37 @@ test("registered external action executes through normal DAG claim and reconcili
     });
     store.ensureRequirementSnapshot(work.workItemId);
     const registry = new ExternalActionRegistry();
+    let reconciled = false;
     registry.register({
       capability: "ticket.create",
       mutates: true,
       outputs: { facts: { "ticket.created": "boolean" }, artifacts: ["external_ticket"] },
       correlationRef: (context) => "ticket:" + context.execution.idempotencyKey,
-      execute: async () => ({
-        status: "succeeded",
-        summary: "TICKET-1",
-        facts: [{ key: "ticket.created", value: true }],
-        artifacts: [
-          {
-            artifactId: "ticket:TICKET-1",
-            type: "external_ticket",
-            ref: "TICKET-1",
-            subjectRevision: null,
-          },
-        ],
+      execute: async (context) => ({
+        kind: "deferred",
+        externalRef: "ticket:" + context.execution.idempotencyKey,
       }),
+      reconcile: async () => {
+        reconciled = true;
+        return {
+          status: "succeeded",
+          summary: "TICKET-1",
+          facts: [{ key: "ticket.created", value: true }],
+          artifacts: [
+            {
+              artifactId: "ticket:TICKET-1",
+              type: "external_ticket",
+              ref: "TICKET-1",
+              subjectRevision: null,
+            },
+          ],
+        };
+      },
     });
+    const provider = registry.resolveProvider("ticket.create");
+    assert.equal(provider.descriptor().providerClass, "plugin");
+    assert.equal(provider.descriptor().sideEffectClass, "external_mutation");
+    assert.equal(provider.descriptor().idempotency, "reconcile_before_retry");
 
     const basePolicy = workflowOnlyDagPolicyContext("external-only", 1, store.getWorkflow("external-only").definition);
     const policy = withExternalActionCapabilities(basePolicy, registry.listPolicies());
@@ -218,8 +241,12 @@ test("registered external action executes through normal DAG claim and reconcili
     });
     assert.equal(proposal.status, "accepted");
 
-    const scheduler = new WorkDagScheduler(store, createExternalActionDagAdapters(registry));
+    const scheduler = new WorkDagScheduler(store, createExternalActionDagAdapters(registry, store));
     assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 10), true);
+    const pendingExecution = store.listDagExecutions(work.workItemId)[0]!;
+    assert.equal(pendingExecution.state, "running");
+    assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 11), true);
+    assert.equal(reconciled, true);
     const execution = store.listDagExecutions(work.workItemId)[0]!;
     assert.equal(execution.state, "succeeded");
     assert.equal(
@@ -303,7 +330,7 @@ test("correlated external action without handler reconciliation becomes outcome-
     });
     assert.equal(proposal.status, "accepted");
 
-    const scheduler = new WorkDagScheduler(store, createExternalActionDagAdapters(registry), 1000);
+    const scheduler = new WorkDagScheduler(store, createExternalActionDagAdapters(registry, store), 1000);
     const startedAt = Date.now();
     assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "owner-1", startedAt), true);
     let execution = store.listDagExecutions(work.workItemId)[0]!;
@@ -395,7 +422,7 @@ test("unknown non-idempotent external action outcome blocks dependent mutation",
     });
     assert.equal(proposal.status, "accepted");
 
-    const scheduler = new WorkDagScheduler(store, [...createExternalActionDagAdapters(registry)]);
+    const scheduler = new WorkDagScheduler(store, [...createExternalActionDagAdapters(registry, store)]);
     assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 20), true);
     const execution = store.listDagExecutions(work.workItemId).find((item) => item.nodeId === "deploy")!;
     assert.equal(execution.state, "external_outcome_unknown");
@@ -404,4 +431,147 @@ test("unknown non-idempotent external action outcome blocks dependent mutation",
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("external-action plugin preserves explicit external_outcome_unknown results for reconciliation", async () => {
+  const registry = new ExternalActionRegistry();
+  registry.register({
+    capability: "deploy.explicit-unknown",
+    mutates: true,
+    execute: async () => ({ status: "external_outcome_unknown", summary: "remote outcome is uncertain" }),
+    reconcile: async () => ({ status: "external_outcome_unknown", summary: "still uncertain" }),
+  });
+  const provider = registry.resolveProvider("deploy.explicit-unknown");
+  const signal = new AbortController().signal;
+  const context = {
+    work: { workItemId: "work-1", activeWorkAttemptId: "attempt-1" },
+    node: { mutates: true, resource: "external:prod" },
+    execution: {
+      nodeExecutionId: "execution-1",
+      subjectRevision: null,
+      resourceIdentity: "external:prod",
+      startEnvironment: null,
+    },
+    dagRevision: 1,
+    signal,
+  } as unknown as WorkDagExecutionContext;
+  const providerContext = {
+    workItemId: "work-1",
+    attemptId: "attempt-1",
+    nodeExecutionId: "execution-1",
+    dagRevision: 1,
+    subjectRevision: null,
+    resourceIdentity: "external:prod",
+    environmentIdentity: null,
+    policyContextDigest: "policy-digest",
+  };
+  const result = await provider.execute(context, providerContext, signal);
+  assert.equal(result.status, "external_outcome_unknown");
+  assert.equal(result.output, undefined);
+  assert.ok(provider.reconcile);
+  const reconciled = await provider.reconcile(context, providerContext);
+  assert.equal(reconciled?.status, "external_outcome_unknown");
+  assert.equal(reconciled?.output, undefined);
+});
+
+test("external-action dispatch rejects provider policy and output contract drift under the same IDs and versions", () => {
+  const capability = externalActionCapabilityDescriptor();
+  const original = new ExternalActionRegistry();
+  original.register({
+    capability: "ticket.create",
+    mutates: false,
+    resourcePrefix: "external:tenant-a",
+    outputs: { facts: { "ticket.created": "boolean" } },
+    execute: async () => ({ status: "succeeded" }),
+  });
+  const originalPolicy = original.getPolicy("ticket.create");
+  const originalProvider = original.resolveProvider("ticket.create").descriptor();
+  assert.ok(originalPolicy);
+  const outputContract = {
+    facts: originalPolicy.outputs?.facts ?? {},
+    artifacts: originalPolicy.outputs?.artifacts ?? [],
+  };
+  const contract = createExecutionContractSnapshot({
+    id: "external-action.ticket-create",
+    version: 1,
+    capability,
+    provider: originalProvider,
+    method: {},
+    inputSchemaRef: capability.inputSchemaRef,
+    inputDigest: stableDigest({
+      capability: originalPolicy.capability,
+      mutates: originalPolicy.mutates,
+      resourcePrefix: originalPolicy.resourcePrefix ?? null,
+    }),
+    outputContractDigest: stableDigest(outputContract),
+    resourceIdentity: "external:tenant-a",
+    timeoutMs: 3_600_000,
+  });
+  assert.doesNotThrow(() =>
+    assertExternalActionExecutionContractBinding({
+      contract,
+      capability,
+      provider: originalProvider,
+      policy: originalPolicy,
+      resourceIdentity: "external:tenant-a",
+    }),
+  );
+
+  const changedPrefix = new ExternalActionRegistry();
+  changedPrefix.register({
+    capability: "ticket.create",
+    mutates: false,
+    resourcePrefix: "external:tenant",
+    outputs: { facts: { "ticket.created": "boolean" } },
+    execute: async () => ({ status: "succeeded" }),
+  });
+  assert.throws(
+    () =>
+      assertExternalActionExecutionContractBinding({
+        contract,
+        capability,
+        provider: changedPrefix.resolveProvider("ticket.create").descriptor(),
+        policy: changedPrefix.getPolicy("ticket.create")!,
+        resourceIdentity: "external:tenant-a",
+      }),
+    /EXTERNAL_ACTION_EXECUTION_CONTRACT_MISMATCH/,
+  );
+
+  const changedOutput = new ExternalActionRegistry();
+  changedOutput.register({
+    capability: "ticket.create",
+    mutates: false,
+    resourcePrefix: "external:tenant-a",
+    outputs: { facts: { "ticket.created": "string" } },
+    execute: async () => ({ status: "succeeded" }),
+  });
+  assert.throws(
+    () =>
+      assertExternalActionExecutionContractBinding({
+        contract,
+        capability,
+        provider: changedOutput.resolveProvider("ticket.create").descriptor(),
+        policy: changedOutput.getPolicy("ticket.create")!,
+        resourceIdentity: "external:tenant-a",
+      }),
+    /EXTERNAL_ACTION_EXECUTION_CONTRACT_MISMATCH/,
+  );
+
+  const changedCapability = createCapabilityDescriptor({
+    id: capability.id,
+    version: capability.version,
+    inputSchemaRef: capability.inputSchemaRef,
+    resourceKinds: ["workspace"],
+  });
+  assert.throws(
+    () =>
+      assertExternalActionExecutionContractBinding({
+        contract,
+        capability: changedCapability,
+        provider: originalProvider,
+        policy: originalPolicy,
+        resourceIdentity: "external:tenant-a",
+      }),
+    /EXTERNAL_ACTION_EXECUTION_CONTRACT_MISMATCH/,
+  );
 });

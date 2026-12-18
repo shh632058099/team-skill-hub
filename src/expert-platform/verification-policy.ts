@@ -4,6 +4,7 @@ export interface VerificationPolicyStep {
   argv: string[];
   timeoutMs: number;
   evidenceType: string;
+  method?: { framework: string };
 }
 
 export interface VerificationRunResult {
@@ -148,6 +149,26 @@ export function normalizeVerificationPolicy(value: unknown): VerificationPolicyS
     const evidenceType = typeof record.evidenceType === "string" ? record.evidenceType.trim() : "";
     const timeoutMs = Number(record.timeoutMs);
     const argv = record.argv;
+    const rawMethod = record.method;
+    let method: { framework: string } | undefined;
+    if (rawMethod !== undefined) {
+      if (!rawMethod || typeof rawMethod !== "object" || Array.isArray(rawMethod)) {
+        throw new Error("INVALID_VERIFICATION_POLICY");
+      }
+      const methodRecord = rawMethod as Record<string, unknown>;
+      const framework = methodRecord.framework;
+      if (
+        Object.keys(methodRecord).length !== 1 ||
+        typeof framework !== "string" ||
+        !/^[a-z][a-z0-9._-]{0,63}$/.test(framework)
+      ) {
+        throw new Error("INVALID_VERIFICATION_POLICY");
+      }
+      method = { framework };
+    } else if (Array.isArray(argv) && typeof argv[0] === "string") {
+      const executable = argv[0].split(/[\\/]/).pop()?.toLowerCase();
+      if (executable === "ctest" || executable === "ctest.exe") method = { framework: "ctest" };
+    }
     if (
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(id) ||
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(type) ||
@@ -170,6 +191,23 @@ export function normalizeVerificationPolicy(value: unknown): VerificationPolicyS
       evidenceType,
       timeoutMs,
       argv: argv.map((part) => String(part)),
+      ...(method ? { method } : {}),
     };
   });
+}
+
+export function selectVerificationPolicySteps(
+  steps: readonly VerificationPolicyStep[],
+  evidenceType: string,
+  requiredMethod?: Readonly<Record<string, string>>,
+): VerificationPolicyStep[] {
+  let selected = steps.filter((step) => step.id === evidenceType || step.evidenceType === evidenceType);
+  if (requiredMethod) {
+    selected = selected.filter((step) =>
+      Object.entries(requiredMethod).every(([key, value]) => step.method?.[key as "framework"] === value),
+    );
+    if (selected.length === 0) throw new Error("VERIFICATION_METHOD_NOT_CONFIGURED");
+  }
+  if (selected.length === 0) throw new Error("VERIFICATION_CAPABILITY_NOT_CONFIGURED");
+  return selected.map((step) => structuredClone(step));
 }

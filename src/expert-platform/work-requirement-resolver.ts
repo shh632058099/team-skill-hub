@@ -179,20 +179,49 @@ export function resolveWorkIntentDeterministically(originalRequest: string): Res
           ? ({ kind: "fact", key: "workspace.changed", equals: true } as const)
           : ({ kind: "always" } as const);
       for (const evidenceType of matched) {
-        if (seenEvidence.has(evidenceType)) continue;
-        seenEvidence.add(evidenceType);
+        const outcomeType = evidenceType === "ctest" ? "unit_test" : evidenceType;
+        const methodConstraint =
+          evidenceType === "ctest"
+            ? [
+                {
+                  id: "method.framework",
+                  strength: "required" as const,
+                  dimension: "method.framework",
+                  operator: "equals" as const,
+                  value: "ctest",
+                },
+              ]
+            : undefined;
+        const existing = requirements.find(
+          (requirement) =>
+            requirement.satisfaction.kind === "evidence" && requirement.satisfaction.type === outcomeType,
+        );
+        if (existing) {
+          if (methodConstraint) {
+            existing.executionConstraints = [
+              ...(existing.executionConstraints ?? []).filter((constraint) => constraint.id !== "method.framework"),
+              ...methodConstraint,
+            ];
+          }
+          continue;
+        }
+        if (seenEvidence.has(outcomeType)) continue;
+        seenEvidence.add(outcomeType);
         requirements.push({
-          id: "user:intent:" + evidenceType,
+          id: "user:intent:" + outcomeType,
           source: "user",
           strength: "required",
           condition: evidenceCondition,
-          satisfaction: { kind: "evidence", type: evidenceType },
+          satisfaction: { kind: "evidence", type: outcomeType },
+          ...(methodConstraint ? { executionConstraints: methodConstraint } : {}),
         });
       }
       continue;
     }
-    // Functional API behavior belongs to the Agent's implementation scope; it is not a
-    // separate orchestration gate. Unknown workflow/execution gates still fail closed.
+    // Functional behavior clauses describe what the Agent must implement, not a separate
+    // orchestration gate. Keep unknown hard requirements (including release/approval gates
+    // and unknown execution commands) unresolved, but do not turn API behavior into a
+    // requirement that only a user-side event could ever resolve.
     const isFunctionalAcceptanceCriterion =
       FUNCTIONAL_BEHAVIOR_MARKER.test(clause) &&
       FUNCTIONAL_INTERFACE_MARKER.test(clause) &&
@@ -204,7 +233,7 @@ export function resolveWorkIntentDeterministically(originalRequest: string): Res
 
   return {
     resolverIdentity: "builtin-intent-resolver",
-    resolverVersion: "typed-v13",
+    resolverVersion: "typed-v14",
     originalRequest: request,
     originalRequestDigest: stableDigest(request),
     requirements,

@@ -25,6 +25,7 @@ import { normalizeVerificationPolicy, type VerificationPolicyStep } from "./veri
 import { WorkDagShadowProjector } from "./work-dag-shadow-projector.js";
 import type { WorkDagDeliveryTarget } from "./work-dag-delivery-adapters.js";
 import { subjectForResource } from "./work-dag.js";
+import { buildProviderExecutionDiagnostics } from "./work-dag-output-contracts.js";
 import { deterministicWorkspaceFailureCode } from "./executor-failure.js";
 
 export interface SubmitWorkInput extends WorkSubmission {
@@ -2530,6 +2531,18 @@ export class WorkOrchestrator {
       : null;
     const dagEvidence = work.orchestrationEngine === "dynamic-dag" ? this.workStore.listDagEvidence(workItemId) : [];
     const dagContext = work.orchestrationEngine === "dynamic-dag" ? this.workStore.getDagContext(workItemId) : null;
+    const dagEvidenceView = dagEvidence.map((evidence) => ({
+      ...evidence,
+      stale:
+        dagContext?.evidence.find(
+          (item) =>
+            item.type === evidence.type &&
+            item.subject === evidence.subjectRevision &&
+            (item.resource ?? null) === evidence.resourceIdentity &&
+            item.passed === evidence.passed &&
+            item.createdAt === evidence.createdAt,
+        )?.stale ?? true,
+    }));
     const dag =
       work.orchestrationEngine === "dynamic-dag"
         ? {
@@ -2537,6 +2550,25 @@ export class WorkOrchestrator {
             requirementRevision: work.currentRequirementRevision,
             revision:
               work.currentDagRevision > 0 ? this.workStore.getDagRevision(workItemId, work.currentDagRevision) : null,
+            providerExecutionView: buildProviderExecutionDiagnostics({
+              graph:
+                work.currentDagRevision > 0
+                  ? this.workStore.getDagRevision(workItemId, work.currentDagRevision).graph
+                  : { nodes: [], edges: [] },
+              requirements:
+                work.currentRequirementRevision > 0
+                  ? this.workStore.getRequirementSnapshot(workItemId, work.currentRequirementRevision).requirements
+                  : [],
+              policyObligations:
+                work.currentRequirementRevision > 0
+                  ? this.workStore.getRequirementSnapshot(workItemId, work.currentRequirementRevision).policyObligations
+                  : [],
+              snapshot:
+                work.currentDagRevision > 0
+                  ? this.workStore.getDagRevision(workItemId, work.currentDagRevision).outputContractSnapshot
+                  : null,
+              evidence: dagEvidenceView,
+            }),
             revisions: this.workStore.listDagRevisions(workItemId),
             requirementSnapshot:
               work.currentRequirementRevision > 0
@@ -2547,18 +2579,7 @@ export class WorkOrchestrator {
             executions: this.workStore.listDagExecutions(workItemId),
             facts: this.workStore.listDagFacts(workItemId),
             evidence: dagEvidence,
-            evidenceView: dagEvidence.map((evidence) => ({
-              ...evidence,
-              stale:
-                dagContext?.evidence.find(
-                  (item) =>
-                    item.type === evidence.type &&
-                    item.subject === evidence.subjectRevision &&
-                    (item.resource ?? null) === evidence.resourceIdentity &&
-                    item.passed === evidence.passed &&
-                    item.createdAt === evidence.createdAt,
-                )?.stale ?? true,
-            })),
+            evidenceView: dagEvidenceView,
             artifacts: this.workStore.listDagArtifacts(workItemId),
             waits: this.workStore.listDagWaits(workItemId),
             lateResults: this.workStore.listDagLateResults(workItemId),

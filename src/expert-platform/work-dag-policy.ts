@@ -14,6 +14,7 @@ import {
   type DagPredicate,
 } from "./work-dag.js";
 import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
+import type { WorkRequirement } from "./work-dag-requirements.js";
 import {
   createWorkDagOutputContractSnapshot,
   getArtifactContract,
@@ -54,6 +55,9 @@ export type DagPlanValidationCode =
   | "PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE"
   | "PLAN_EXECUTOR_BEHAVIOR_MISMATCH"
   | "PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE"
+  | "PLAN_VERIFICATION_METHOD_UNAVAILABLE"
+  | "PLAN_VERIFICATION_METHOD_CONFLICT"
+  | "PLAN_VERIFICATION_PROVIDER_UNAVAILABLE"
   | "PLAN_POLICY_CONTEXT_DRIFT"
   | "PLAN_REPLAN_LIMIT_REACHED"
   | "PLAN_REWORK_LIMIT_REACHED"
@@ -72,6 +76,7 @@ export interface DagPlanValidationOptions {
   outputContracts?: WorkDagOutputContractSnapshot;
   runtime?: DagContext;
   executions?: readonly DagExecution[];
+  requirements?: readonly WorkRequirement[];
 }
 
 const ALLOWED_KINDS = new Set([
@@ -319,6 +324,25 @@ function effectiveNodeMutates(
   return externalActionPolicy(node, policyContext)?.mutates ?? node.mutates;
 }
 
+function verificationStepsForResource(
+  policyContext: WorkDagPolicyContext,
+  resource: string | null | undefined,
+  primaryResource: string | null,
+): NonNullable<WorkDagPolicyContext["verificationStepContracts"]> {
+  const canonicalResource = canonicalResourceIdentity(resource ?? "workspace", primaryResource);
+  const repositoryPolicy = canonicalResource?.startsWith("repo:")
+    ? canonicalResource === primaryResource
+      ? policyContext.repository
+      : policyContext.resourcePolicies?.[canonicalResource]?.repository
+    : policyContext.repository;
+  return (
+    repositoryPolicy?.verificationStepContracts ??
+    (canonicalResource === primaryResource || !canonicalResource?.startsWith("repo:")
+      ? (policyContext.verificationStepContracts ?? [])
+      : [])
+  );
+}
+
 export function validateDagProposal(
   graph: DagGraph,
   workflow: WorkflowDefinition,
@@ -346,6 +370,38 @@ export function validateDagProposal(
 
   if (graph.nodes.some((node) => !ALLOWED_KINDS.has(node.kind))) codes.add("PLAN_FORBIDDEN_NODE_TYPE");
   const policyContext = options.policyContext;
+  if (policyContext) {
+    const primaryResource = policyContext.repository ? "repo:" + policyContext.repository.repositoryId : null;
+    for (const requirement of options.requirements ?? []) {
+      if (requirement.strength !== "required" || requirement.satisfaction.kind !== "evidence") continue;
+      const evidenceType = requirement.satisfaction.type;
+      const methodConstraints = (requirement.executionConstraints ?? []).filter(
+        (constraint) => constraint.strength === "required" && constraint.dimension === "method.framework",
+      );
+      const configuredSteps = verificationStepsForResource(policyContext, requirement.resource, primaryResource);
+      if (["build", "unit_test", "ctest", "integration_test"].includes(evidenceType)) {
+        if (!configuredSteps.some((step) => step.evidenceType === evidenceType)) {
+          codes.add("PLAN_VERIFICATION_PROVIDER_UNAVAILABLE");
+        }
+      }
+      if (methodConstraints.length === 0) continue;
+      const requiredFrameworks = new Set(
+        methodConstraints
+          .filter((constraint) => constraint.dimension === "method.framework")
+          .map((constraint) => constraint.value),
+      );
+      if (requiredFrameworks.size > 1) {
+        codes.add("PLAN_VERIFICATION_METHOD_CONFLICT");
+        continue;
+      }
+      for (const constraint of methodConstraints) {
+        const supported = configuredSteps.some(
+          (step) => step.evidenceType === evidenceType && step.method?.framework === constraint.value,
+        );
+        if (!supported) codes.add("PLAN_VERIFICATION_METHOD_UNAVAILABLE");
+      }
+    }
+  }
   const outputContracts =
     options.outputContracts ??
     createWorkDagOutputContractSnapshot({
@@ -353,6 +409,7 @@ export function validateDagProposal(
       policyContext,
       obligations,
       workflowRequiredEvidence: workflow.validation.requiredEvidence,
+      requirements: options.requirements,
     });
 
   const runtime: DagContext = {
@@ -726,6 +783,9 @@ export function validateDagProposal(
     "PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE",
     "PLAN_EXECUTOR_BEHAVIOR_MISMATCH",
     "PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE",
+    "PLAN_VERIFICATION_METHOD_UNAVAILABLE",
+    "PLAN_VERIFICATION_METHOD_CONFLICT",
+    "PLAN_VERIFICATION_PROVIDER_UNAVAILABLE",
     "PLAN_POLICY_CONTEXT_DRIFT",
     "PLAN_REPLAN_LIMIT_REACHED",
     "PLAN_REWORK_LIMIT_REACHED",

@@ -83,6 +83,11 @@ export interface DagNodeEvidenceOutput {
   subjectRevision: string | null;
   resourceIdentity?: string | null;
   verifierIdentity: string;
+  verificationStepId?: string;
+  providerId?: string;
+  providerVersion?: string;
+  executionContractId?: string;
+  executionContractDigest?: string;
   artifactRef?: string;
   environmentRevision?: number;
   environmentImageRef?: string;
@@ -91,6 +96,10 @@ export interface DagNodeEvidenceOutput {
 }
 export interface DagNodeResult {
   status: "succeeded" | "failed" | "external_outcome_unknown";
+  providerId?: string;
+  providerVersion?: string;
+  executionContractId?: string;
+  executionContractDigest?: string;
   summary?: string;
   facts?: DagNodeFactOutput[];
   artifacts?: DagNodeArtifactOutput[];
@@ -130,6 +139,11 @@ export interface WorkDagEvidenceRecord {
   environmentImageRef: string | null;
   environmentImageDigest: string | null;
   environmentIdentity: string | null;
+  verificationStepId?: string | null;
+  executionContractId?: string | null;
+  executionContractDigest?: string | null;
+  providerId?: string | null;
+  providerVersion?: string | null;
   createdAt: number;
 }
 
