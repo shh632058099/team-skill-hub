@@ -2333,7 +2333,7 @@ test("active reconciliation isolates one failing WorkItem and continues with lat
   }
 });
 
-test("validator rejection or exhausted replan budget becomes diagnosable blocked state", async () => {
+test("validator rejection uses a safe seed fallback before blocking", async () => {
   const f = fixture(["expert_result"], 1, undefined, "readonly");
   try {
     const badPlanner: any = {
@@ -2363,9 +2363,14 @@ test("validator rejection or exhausted replan budget becomes diagnosable blocked
     );
     await runtime.reconcileWork(f.workId, "a", "s", 100);
     const work = f.store.getWorkInternal(f.workId);
-    assert.equal(work.status, "blocked");
-    assert.equal(work.blockedReason, "DAG_PLAN_REJECTED");
-    assert.match(work.blockedContext ?? "", /PLAN_WORKSPACE_WRITE_NOT_ALLOWED/);
+    assert.equal(work.status, "queued");
+    assert.equal(work.blockedReason, null);
+    const accepted = f.store.listDagProposals(f.workId).find((proposal) => proposal.status === "accepted");
+    assert.equal(accepted?.plannerIdentity, "team-skill-hub-seed-fallback");
+    const recovery = f.store
+      .listEvents(f.workId, 0, 20)
+      .events.find((event) => event.eventType === "dag.planner_recovered");
+    assert.equal(recovery?.details?.mode, "seed_fallback");
   } finally {
     f.store.close();
     rmSync(f.dir, { recursive: true, force: true });
@@ -2405,8 +2410,20 @@ test("explicit rerun reuses the same WorkItem and starts a fresh Planner retry b
       workBeforeRerun.stateRevision,
       "BST Router network recovered",
       102,
-      { deploymentId: "ota-bst-router" },
+      {
+        deploymentId: "ota-bst-router",
+        actor: { kind: "human", id: "a", source: "admin_api" },
+      },
     );
+    const replanEvent = f.store
+      .listEvents(f.workId, 0, 100)
+      .events.find((event) => event.eventType === "dag.replan_requested");
+    assert.ok(replanEvent);
+    assert.equal(replanEvent.actorKind, "human");
+    assert.equal(replanEvent.actorId, "a");
+    assert.equal(replanEvent.actorSource, "admin_api");
+    assert.equal(replanEvent.interventionKind, "manual_replan");
+    assert.equal(replanEvent.interventionRef, request.requestId);
     assert.match(request.reason, /^rerun@\d+: BST Router network recovered$/);
     assert.equal(request.deploymentId, "ota-bst-router");
     assert.equal(f.store.getWorkInternal(f.workId).workItemId, f.workId);
@@ -2586,7 +2603,7 @@ test("explicit rerun rejects an active orchestration lease and a pending replan 
   }
 });
 
-test("Planner output failure diagnostics survive coordinator persistence without storing the full response", async () => {
+test("recovered Planner output failure stores bounded recovery provenance, never raw model output", async () => {
   const f = fixture(["expert_result"], 2);
   try {
     const output = '{"nodes":[],"edges":[],"token":"sensitive-token-value"}';
@@ -2604,14 +2621,18 @@ test("Planner output failure diagnostics survive coordinator persistence without
     );
     await runtime.reconcileWork(f.workId, "a", "s", 100);
     const detail = f.store.listDagFacts(f.workId).find((fact) => fact.key === "planner.failure_detail");
-    assert.equal((detail?.value as any)?.stage, "graph_shape");
-    assert.match((detail?.value as any)?.outputDigest, /^[a-f0-9]{64}$/);
-    assert.doesNotMatch((detail?.value as any)?.outputPreview, /sensitive-token-value/);
-    assert.equal(Buffer.byteLength((detail?.value as any)?.outputPreview ?? "", "utf8") <= 500, true);
+    assert.equal(detail, undefined, "recovered raw response must not be persisted as a failure fact");
     assert.equal(
       f.store.listDagFacts(f.workId).some((fact) => fact.key === "planner.failure"),
-      true,
+      false,
     );
+    const recovery = f.store
+      .listEvents(f.workId, 0, 20)
+      .events.find((event) => event.eventType === "dag.planner_recovered");
+    assert.ok(recovery);
+    assert.equal(recovery?.details?.mode, "seed_fallback");
+    assert.match(JSON.stringify(recovery?.details), /PLANNER_OUTPUT_GRAPH_SHAPE/);
+    assert.doesNotMatch(JSON.stringify(recovery?.details), /sensitive-token-value/);
   } finally {
     f.store.close();
     rmSync(f.dir, { recursive: true, force: true });

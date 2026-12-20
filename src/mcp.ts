@@ -5,6 +5,7 @@ import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { observeReuse } from "./reuse-observability.js";
 import * as z from "zod/v4";
 import type { SkillHubApplicationService } from "./application.js";
+import type { TrustedKnowledgeExecutionScope } from "./knowledge-scope.js";
 import { loadClientIntegrationStatus } from "./client-integration/release.js";
 import { ExpertDispatchService, resolveSkillHubAllowedHosts } from "./expert-platform/expert-dispatch-service.js";
 import { ExpertStore } from "./expert-platform/expert-store.js";
@@ -14,7 +15,13 @@ import { WorkOrchestrator } from "./expert-platform/work-orchestrator.js";
 import { McpWorkAdapter } from "./expert-platform/mcp-work-adapter.js";
 import { WorkPublicationStore } from "./expert-platform/work-publication-store.js";
 import { WorkChangeRequestStore } from "./expert-platform/work-change-request-store.js";
-import { createWorkerAvailabilityProbe } from "./expert-platform/persistent-worker-registry.js";
+import { GitLabChangeRequestExecutor } from "./expert-platform/gitlab-change-request-executor.js";
+import { loadGitLabChangeRequestConfig } from "./expert-platform/gitlab-change-request-config.js";
+import {
+  createWorkerAvailabilityProbe,
+  PersistentWorkerRegistry,
+} from "./expert-platform/persistent-worker-registry.js";
+import { AgentCollaborationService } from "./expert-platform/agent-collaboration-service.js";
 import { workWaitRequiresHumanAction, workWaitShouldContinuePolling } from "./expert-platform/work-wait-policy.js";
 import { WorkDagPlannerCoordinator, WorkDagScheduler } from "./expert-platform/work-dag-engine.js";
 import {
@@ -23,6 +30,9 @@ import {
 } from "./expert-platform/work-dag-policy-context.js";
 import { createWorkDagPlannerFactory } from "./expert-platform/work-dag-model-client.js";
 import { WorkDagRuntime } from "./expert-platform/work-dag-runtime-service.js";
+import { DEFAULT_WORK_PROGRESS_WINDOW_MS } from "./expert-platform/work-progress-diagnostics.js";
+import { mineWorkSkillCandidate, workSkillBundleSubmissionKey } from "./expert-platform/work-skill-mining.js";
+import { projectWorkActivityPage, type WorkActivityCursor } from "./expert-platform/work-activity-projection.js";
 import { createExpertTaskDagAdapters } from "./expert-platform/work-dag-expert-adapters.js";
 import { createControlDagAdapters } from "./expert-platform/work-dag-control-adapters.js";
 import { createDeliveryDagAdapters } from "./expert-platform/work-dag-delivery-adapters.js";
@@ -36,6 +46,7 @@ export interface McpExpertRuntime {
   workChangeRequestStore: WorkChangeRequestStore | null;
   workOrchestrator: WorkOrchestrator | null;
   workDagRuntime?: WorkDagRuntime | null;
+  workerRegistry?: PersistentWorkerRegistry | null;
   mcpWorkAdapter: McpWorkAdapter | null;
 }
 
@@ -51,6 +62,7 @@ function createMcpExpertRuntime(): McpExpertRuntime {
       workChangeRequestStore: null,
       workOrchestrator: null,
       workDagRuntime: null,
+      workerRegistry: null,
       mcpWorkAdapter: null,
     };
   }
@@ -64,9 +76,17 @@ function createMcpExpertRuntime(): McpExpertRuntime {
   const workOrchestrationStore = new WorkOrchestrationStore(expertRuntimeDb);
   const workPublicationStore = new WorkPublicationStore(expertRuntimeDb);
   const workChangeRequestStore = new WorkChangeRequestStore(expertRuntimeDb);
-  const workerAvailability = createWorkerAvailabilityProbe(
-    process.env.EXPERT_WORKER_REGISTRY_DB?.trim() || path.join(path.dirname(expertRuntimeDb), "expert-workers.sqlite"),
-  );
+  const gitLabChangeRequestConfig = loadGitLabChangeRequestConfig(expertStore, process.env);
+  const gitLabChangeRequestExecutor = gitLabChangeRequestConfig.enabled
+    ? new GitLabChangeRequestExecutor(workChangeRequestStore, {
+        instanceOrigin: gitLabChangeRequestConfig.instanceOrigin,
+        apiToken: gitLabChangeRequestConfig.apiToken,
+      })
+    : undefined;
+  const workerRegistryDb =
+    process.env.EXPERT_WORKER_REGISTRY_DB?.trim() || path.join(path.dirname(expertRuntimeDb), "expert-workers.sqlite");
+  const workerRegistry = new PersistentWorkerRegistry(workerRegistryDb);
+  const workerAvailability = createWorkerAvailabilityProbe(workerRegistryDb);
   const workOrchestrator = new WorkOrchestrator(
     workOrchestrationStore,
     expertTaskStore,
@@ -77,7 +97,15 @@ function createMcpExpertRuntime(): McpExpertRuntime {
   );
   const dagScheduler = new WorkDagScheduler(workOrchestrationStore, [
     ...createExpertTaskDagAdapters(workOrchestrationStore, expertTaskStore, expertDispatchService),
-    ...createControlDagAdapters(workOrchestrationStore, workPublicationStore),
+    ...createControlDagAdapters(
+      workOrchestrationStore,
+      workPublicationStore,
+      workChangeRequestStore,
+      gitLabChangeRequestExecutor ? (record) => gitLabChangeRequestExecutor.getStatus(record) : undefined,
+      gitLabChangeRequestExecutor
+        ? (publication) => gitLabChangeRequestExecutor.getPipelineStatus(publication)
+        : undefined,
+    ),
     ...createDeliveryDagAdapters(
       workOrchestrationStore,
       workPublicationStore,
@@ -115,6 +143,7 @@ function createMcpExpertRuntime(): McpExpertRuntime {
     workChangeRequestStore,
     workOrchestrator,
     workDagRuntime,
+    workerRegistry,
     mcpWorkAdapter: new McpWorkAdapter(workOrchestrationStore, workOrchestrator),
   };
 }
@@ -283,6 +312,7 @@ function applyMcpWorkRequirements(
       "mcp-typed-v2",
       Date.now(),
       desiredUnresolved,
+      { kind: "unknown", id: principalId, source: "mcp" },
     );
   }
   return orchestrator.getWork(workItemId, principalId, scope);
@@ -417,6 +447,8 @@ function normalizeOptionalMcpIdentifier(value: string | undefined): string | und
   return value;
 }
 
+const WORKER_MCP_COLLABORATION_TOOLS = new Set(["consult_expert", "recall_expert"]);
+
 const WORKER_MCP_READ_ONLY_TOOLS = new Set([
   "get_server_info",
   "discover",
@@ -471,6 +503,58 @@ function safeExpertActivityMessage(event: {
     return `Worker 正在执行 ${tool} 操作${event.count ? `（${event.count} 次）` : ""}`;
   if (event.type === "agent.protocol_warning" && event.details === "AGENT_OUTCOME_PROTOCOL_MISSING") {
     return "模型已完成本轮工作，但最终响应缺少 Team Skill Hub outcome 标记；已按成功结果容错接受并记录协议告警";
+  }
+  if (event.type === "collaboration.requested" && event.details) {
+    try {
+      const collaboration = JSON.parse(event.details) as {
+        childTaskId?: unknown;
+        mode?: unknown;
+        expertId?: unknown;
+      };
+      const mode = collaboration.mode === "consultation" || collaboration.mode === "recall" ? collaboration.mode : null;
+      const expertId = typeof collaboration.expertId === "string" ? collaboration.expertId.slice(0, 100) : null;
+      const childTaskId = typeof collaboration.childTaskId === "string" ? collaboration.childTaskId : null;
+      if (mode && expertId && childTaskId)
+        return "Agent requested " + mode + " with Expert " + expertId + " (task " + childTaskId + ")";
+    } catch {
+      /* malformed activity details are intentionally hidden */
+    }
+    return "Agent requested a bounded Expert collaboration";
+  }
+  if (event.type === "collaboration.completed" && event.details) {
+    try {
+      const collaboration = JSON.parse(event.details) as {
+        childTaskId?: unknown;
+        mode?: unknown;
+        expertId?: unknown;
+        status?: unknown;
+        summary?: unknown;
+      };
+      const mode = collaboration.mode === "consultation" || collaboration.mode === "recall" ? collaboration.mode : null;
+      const expertId = typeof collaboration.expertId === "string" ? collaboration.expertId.slice(0, 100) : null;
+      const childTaskId = typeof collaboration.childTaskId === "string" ? collaboration.childTaskId : null;
+      const status =
+        collaboration.status === "succeeded" ? "completed" : collaboration.status === "failed" ? "failed" : "cancelled";
+      const summary = typeof collaboration.summary === "string" ? collaboration.summary.slice(0, 300) : "";
+      if (mode && expertId && childTaskId) {
+        return (
+          "Expert " +
+          expertId +
+          " " +
+          mode +
+          " " +
+          status +
+          " (task " +
+          childTaskId +
+          ")" +
+          (summary ? ": " + summary : "") +
+          " — advisory only, not verification Evidence"
+        );
+      }
+    } catch {
+      /* malformed activity details are intentionally hidden */
+    }
+    return "Expert collaboration reached a terminal state; result is advisory only";
   }
   if (event.type === "model.retry" && event.details?.trim()) {
     try {
@@ -616,6 +700,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
     workOrchestrator,
     mcpWorkAdapter,
     workDagRuntime,
+    workerRegistry,
   } = expertRuntime ?? createMcpExpertRuntime();
   return createMcpHandler(({ requestInfo }) => {
     const principal = appService.authenticateRequest(requestInfo?.headers);
@@ -633,14 +718,46 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
     const credential =
       requestHeaders?.get("x-skill-hub-api-key") ??
       requestHeaders?.get("authorization")?.match(/^Bearer\s+(.+)$/i)?.[1];
+    const executionToken = requestHeaders?.get("x-skill-hub-execution-token") ?? undefined;
     const client = requestHeaders?.get("x-skill-hub-client") ?? requestHeaders?.get("user-agent") ?? undefined;
 
     // Tool existence is independent from authorization. All MCP tools are registered for every principal so
     // Admin can build profiles from tools/list. Invocation is still authorized by the credential principal.
     const readOnlyWorker = principal.roles.includes("worker-mcp-readonly");
+    const trustedKnowledgeExecutionScope = (): TrustedKnowledgeExecutionScope | undefined => {
+      if (!readOnlyWorker || !executionToken || !expertTaskStore) return undefined;
+      try {
+        const context = expertTaskStore.getCollaborationContext(executionToken, principal.tenantId);
+        const expertId = context.task.expertId.trim();
+        const workItemId = context.task.workItemId?.trim();
+        if (!expertId || !workItemId) return undefined;
+        return { expertIds: [expertId], workItemIds: [workItemId] };
+      } catch {
+        // Execution scopes are an optional capability; invalid or expired tokens fail closed.
+        return undefined;
+      }
+    };
+    const resolveExpertTaskOwner = (taskId: string): { principalId: string; scope: string } => {
+      if (!expertTaskStore) throw new Error("EXPERT_RUNTIME_UNAVAILABLE");
+      try {
+        expertTaskStore.get(taskId, principal.id, principal.tenantId);
+        return { principalId: principal.id, scope: principal.tenantId };
+      } catch (error) {
+        if (!readOnlyWorker || !executionToken) throw error;
+        const source = expertTaskStore.getCollaborationContext(executionToken, principal.tenantId);
+        const link = expertTaskStore.getCollaborationLinkForChild(taskId);
+        if (!link || link.parentTaskId !== source.task.taskId || link.parentRunId !== source.runId) {
+          throw new Error("TASK_NOT_FOUND_OR_FORBIDDEN");
+        }
+        return { principalId: source.principalId, scope: source.scope };
+      }
+    };
     const registerTool = (name: string, definition: any, handler: (...args: any[]) => Promise<any>) => {
       return server.registerTool(name, definition as any, async (...args: any[]) => {
-        if (readOnlyWorker && !WORKER_MCP_READ_ONLY_TOOLS.has(name)) {
+        if (WORKER_MCP_COLLABORATION_TOOLS.has(name) && !readOnlyWorker) {
+          throw new Error("MCP_TOOL_FORBIDDEN_FOR_PRINCIPAL");
+        }
+        if (readOnlyWorker && !WORKER_MCP_READ_ONLY_TOOLS.has(name) && !WORKER_MCP_COLLABORATION_TOOLS.has(name)) {
           throw new Error("MCP_TOOL_FORBIDDEN_FOR_PRINCIPAL");
         }
         const started = performance.now();
@@ -751,7 +868,9 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
         }),
       },
       async ({ query, top_k, client }) => {
-        const discovery = compactDiscovery(appService.discover(query, { topK: top_k ?? 5, client }, principal));
+        const discovery = compactDiscovery(
+          appService.discover(query, { topK: top_k ?? 5, client }, principal, trustedKnowledgeExecutionScope()),
+        );
         return toolResult(
           workOrchestrator
             ? {
@@ -780,7 +899,14 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
       },
       async ({ query, repositories, top_k, client }) =>
         toolResult(
-          compactDiscovery(appService.discoverScoped(query, { repositories, topK: top_k ?? 5, client }, principal)),
+          compactDiscovery(
+            appService.discoverScoped(
+              query,
+              { repositories, topK: top_k ?? 5, client },
+              principal,
+              trustedKnowledgeExecutionScope(),
+            ),
+          ),
         ),
     );
     registerTool(
@@ -810,6 +936,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             topK: top_k,
           },
           principal,
+          trustedKnowledgeExecutionScope(),
         );
         return toolResult({
           project: result.project,
@@ -990,7 +1117,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
         inputSchema: z.object({}),
       },
       async () => {
-        const documents = appService.listKnowledgeDocuments(principal);
+        const documents = appService.listKnowledgeDocuments(principal, undefined, trustedKnowledgeExecutionScope());
         const grouped = new Map<string, { repository: string; documents: number; chunks: number; paths: string[] }>();
         for (const document of documents) {
           const current = grouped.get(document.repositoryId) ?? {
@@ -1049,6 +1176,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                     variant: applicability.variant,
                   }
                 : undefined,
+              trustedKnowledgeExecutionScope(),
             )
             .map((result) => ({
               repository: result.chunk.repositoryId,
@@ -1075,7 +1203,13 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
         }),
       },
       async ({ repository, path, chunk_index }) => {
-        const result = appService.getKnowledge(repository, path, chunk_index, principal);
+        const result = appService.getKnowledge(
+          repository,
+          path,
+          chunk_index,
+          principal,
+          trustedKnowledgeExecutionScope(),
+        );
         if (result.chunk) {
           return toolResult({
             repository,
@@ -1487,6 +1621,94 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
     );
 
     registerTool(
+      "mine_work_skill_candidate",
+      {
+        description:
+          "Build a deterministic Skill candidate from a completed, owner-visible Dynamic DAG WorkItem. Preview is the default. Submission requires an explicitly selected repository and namespace and creates a pending Skill Bundle review; it never installs or promotes the Skill.",
+        inputSchema: z
+          .object({
+            work_item_id: z.string().min(1),
+            scope: z.enum(["work", "repository"]).default("work"),
+            submit: z.boolean().default(false),
+            repository: z
+              .string()
+              .min(1)
+              .optional()
+              .describe(
+                "Explicit destination repository identifier. For repository scope this must equal the WorkItem's bound repository ID.",
+              ),
+            namespace: z.string().min(1).optional(),
+            skill_path: z.string().min(1).max(80).optional(),
+          })
+          .superRefine((input, ctx) => {
+            if (input.submit && !input.repository)
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["repository"],
+                message: "repository is required for submission",
+              });
+            if (input.submit && !input.namespace)
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["namespace"],
+                message: "namespace is required for submission",
+              });
+            if (input.scope === "repository" && !input.repository)
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ["repository"],
+                message: "repository is required for repository-scoped evidence",
+              });
+          }),
+      },
+      async (input) => {
+        if (!workOrchestrationStore) throw new Error("WORK_RUNTIME_UNAVAILABLE");
+        const candidate = mineWorkSkillCandidate(workOrchestrationStore, {
+          workItemId: input.work_item_id,
+          principalId: principal.id,
+          scope: principal.tenantId,
+          candidateScope: input.scope,
+          ...(input.repository ? { repositoryId: input.repository } : {}),
+          ...(input.skill_path ? { skillPath: input.skill_path } : {}),
+        });
+        const files = candidate.files.map((file) => ({ path: file.path, content: file.content }));
+        const targetPreview =
+          input.repository && input.namespace
+            ? await appService.previewSkillBundle(principal, {
+                repository: input.repository,
+                namespace: input.namespace,
+                importType: "skill",
+                skillPath: candidate.skillPath,
+                submissionMode: "merge",
+                files,
+              })
+            : null;
+        if (!input.submit) {
+          return toolResult({ submitted: false, candidate, targetPreview, reviewRequired: true });
+        }
+        const imported = await appService.submitSkillBundle(principal, {
+          repository: input.repository!,
+          namespace: input.namespace!,
+          importType: "skill",
+          skillPath: candidate.skillPath,
+          submissionMode: "merge",
+          files,
+          sourceType: "mcp",
+          sourceMetadata: {
+            workItemId: candidate.workItemId,
+            scope: candidate.scope,
+            ...(candidate.repositoryId ? { repositoryId: candidate.repositoryId } : {}),
+            subjectRevision: candidate.subjectRevision,
+            dagRevision: String(candidate.dagRevision),
+            evidenceIds: candidate.evidenceIds.join(","),
+          },
+          submissionKey: workSkillBundleSubmissionKey(candidate.submissionKey, input.repository!, input.namespace!),
+        });
+        return toolResult({ submitted: true, candidate, targetPreview, import: imported, reviewRequired: true });
+      },
+    );
+
+    registerTool(
       "sync_skill_repository",
       {
         description: "Synchronize one configured skill repository and activate it only after validation.",
@@ -1697,8 +1919,10 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             "Check the status of an Expert Platform task after submit_expert_task or when the user asks to resume a task. Use its taskId; authorization is checked on every request. If status is queued or running, wait and retry with backoff rather than polling rapidly. If status is succeeded, call get_expert_task_result; if failed or cancelled, report that state accurately.",
           inputSchema: z.object({ taskId: z.string().uuid() }),
         },
-        async ({ taskId }) =>
-          toolResult(expertTaskStore.getStatusWithActivity(taskId, principal.id, principal.tenantId)),
+        async ({ taskId }) => {
+          const owner = resolveExpertTaskOwner(taskId);
+          return toolResult(expertTaskStore.getStatusWithActivity(taskId, owner.principalId, owner.scope));
+        },
       );
 
       registerTool(
@@ -1712,8 +1936,10 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             limit: z.number().int().min(1).max(100).default(50),
           }),
         },
-        async ({ taskId, afterEventId, limit }) =>
-          toolResult(expertTaskStore.ownerEvents(taskId, principal.id, principal.tenantId, afterEventId, limit)),
+        async ({ taskId, afterEventId, limit }) => {
+          const owner = resolveExpertTaskOwner(taskId);
+          return toolResult(expertTaskStore.ownerEvents(taskId, owner.principalId, owner.scope, afterEventId, limit));
+        },
       );
 
       registerTool(
@@ -1729,8 +1955,9 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
           }),
         },
         async ({ taskId, afterEventId, waitMs, limit }, ctx) => {
-          // Check owner before consuming wait capacity.
-          expertTaskStore.get(taskId, principal.id, principal.tenantId);
+          // Check owner or parent-scoped collaboration capability before consuming wait capacity.
+          const owner = resolveExpertTaskOwner(taskId);
+          expertTaskStore.get(taskId, owner.principalId, owner.scope);
           const waitKey = `${principal.tenantId}:${principal.id}`;
           const concurrent = activeExpertWaits.get(waitKey) ?? 0;
           if (concurrent >= 5) throw new Error("WAIT_LIMIT_EXCEEDED");
@@ -1747,8 +1974,8 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               if (signal.aborted) throw new Error("WAIT_CANCELLED");
               const page = expertTaskStore.ownerEvents(
                 taskId,
-                principal.id,
-                principal.tenantId,
+                owner.principalId,
+                owner.scope,
                 cursor,
                 limit - collected.length,
               );
@@ -1777,7 +2004,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 timedOut ||
                 (token === undefined && collected.length > 0)
               ) {
-                const fresh = expertTaskStore.ownerEvents(taskId, principal.id, principal.tenantId, cursor, 1);
+                const fresh = expertTaskStore.ownerEvents(taskId, owner.principalId, owner.scope, cursor, 1);
                 return toolResult({
                   ...page,
                   events: collected,
@@ -1821,7 +2048,8 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
           inputSchema: z.object({ taskId: z.string().uuid() }),
         },
         async ({ taskId }) => {
-          const { task, feedback } = expertDispatchService!.getResult(taskId, principal.id, principal.tenantId);
+          const owner = resolveExpertTaskOwner(taskId);
+          const { task, feedback } = expertDispatchService!.getResult(taskId, owner.principalId, owner.scope);
           return toolResult({
             ...task,
             feedback,
@@ -2046,6 +2274,50 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
           },
         );
 
+        const collaborationService =
+          expertTaskStore && expertDispatchService && expertStore && workOrchestrationStore && workerRegistry
+            ? new AgentCollaborationService(
+                expertTaskStore,
+                expertStore,
+                expertDispatchService,
+                workOrchestrationStore,
+                workerRegistry,
+              )
+            : null;
+        const dispatchCollaboration = async (
+          mode: "consultation" | "recall",
+          input: { expertId: string; question: string; context?: string },
+        ) => {
+          if (!readOnlyWorker || !executionToken) throw new Error("COLLABORATION_CONTEXT_REQUIRED");
+          if (!collaborationService) throw new Error("COLLABORATION_RUNTIME_UNAVAILABLE");
+          return toolResult(
+            collaborationService.execute({
+              mode,
+              tenantId: principal.tenantId,
+              executionToken,
+              ...input,
+            }),
+          );
+        };
+
+        for (const mode of ["consultation", "recall"] as const) {
+          registerTool(
+            mode === "consultation" ? "consult_expert" : "recall_expert",
+            {
+              description:
+                mode === "consultation"
+                  ? "Ask another authorized Expert for a bounded second opinion. This is a non-owning, read-only side-execution; it does not create a WorkItem or DAG node. Follow the returned wait_expert_task/get_expert_task_result steps. Use only explicitly selected repository context."
+                  : "Recall another authorized Expert against the current WorkItem and exact active DAG node execution. The Hub supplies trusted source identity and bounded task context; you may add relevant code/log excerpts as untrusted context. This is advisory, read-only and cannot mutate the WorkItem or DAG. Follow the returned wait_expert_task/get_expert_task_result steps.",
+              inputSchema: z.object({
+                expertId: z.string().trim().min(1).max(200),
+                question: z.string().trim().min(1).max(4000),
+                context: z.string().max(8000).optional(),
+              }),
+            },
+            async (input) => dispatchCollaboration(mode, input),
+          );
+        }
+
         registerTool(
           "update_work_source",
           {
@@ -2101,7 +2373,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
           "get_work",
           {
             description:
-              "Get and reconcile one WorkItem owned by the authenticated principal. Returns current Work state, WorkAttempts, current ExpertTask, Run/Turn history, current Workspace, verification summary, evidence and Completion Gate.",
+              "Get and reconcile one WorkItem owned by the authenticated principal. Returns current Work state, WorkAttempts, current ExpertTask, Run/Turn history, current Workspace, verification summary, evidence, Completion Gate and read-only progress diagnostics.",
             inputSchema: z.object({ workItemId: z.string().uuid() }),
           },
           async ({ workItemId }) => {
@@ -2115,6 +2387,10 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             );
             return toolResult({
               ...detail,
+              progressDiagnostics:
+                workDagRuntime?.inspectProgress(workItemId, principal.id, principal.tenantId, {
+                  progressWindowMs: DEFAULT_WORK_PROGRESS_WINDOW_MS,
+                }) ?? null,
               currentTask: detail.currentTask
                 ? {
                     ...detail.currentTask,
@@ -2143,23 +2419,33 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
           "wait_work",
           {
             description:
-              "MANDATORY follow-up after submit_work. Wait for durable WorkItem progress using a compact incremental response. Start with afterActivityEventId=0, then use the returned followUp.arguments exactly. While followUp.tool=wait_work, you MUST continue calling wait_work and must not return to the user while the Work is still active. Pass nextEventId + nextActivityEventId to stream Worker/model/tool and Reviewer activity; omitting afterActivityEventId preserves legacy Work-only waiting. With an MCP progressToken it emits notifications/progress while waiting. Without a progressToken, activity-aware calls return as soon as a new Work or activity event appears. When the response switches followUp.tool to get_work because terminal=true or humanActionRequired=true, call get_work once for the full Work snapshot, result, Evidence, Workspace and verification details before replying to the user.",
+              "MANDATORY follow-up after submit_work. Wait for durable WorkItem progress using a compact incremental response. Optionally pass timelineCursor {workEventId,expertEventId} for a sanitized merged WorkItem/ExpertTask timeline; when supplied, timeline mode replaces the legacy event arrays and returns its own next cursor.  Start with afterActivityEventId=0, then use the returned followUp.arguments exactly. While followUp.tool=wait_work, you MUST continue calling wait_work and must not return to the user while the Work is still active. Pass nextEventId + nextActivityEventId to stream Worker/model/tool and Reviewer activity; omitting afterActivityEventId preserves legacy Work-only waiting. With an MCP progressToken it emits notifications/progress while waiting. Without a progressToken, activity-aware calls return as soon as a new Work or activity event appears. When the response switches followUp.tool to get_work because terminal=true or humanActionRequired=true, call get_work once for the full Work snapshot, result, Evidence, Workspace and verification details before replying to the user.",
             inputSchema: z.object({
               workItemId: z.string().uuid(),
               afterEventId: z.number().int().min(0).default(0),
               afterActivityEventId: z.number().int().min(0).optional(),
               timeoutMs: z.number().int().min(0).max(30000).default(30000),
               limit: z.number().int().min(1).max(100).default(50),
+              timelineCursor: z
+                .object({
+                  workEventId: z.number().int().min(0),
+                  expertEventId: z.number().int().min(0),
+                })
+                .optional(),
             }),
           },
-          async ({ workItemId, afterEventId, afterActivityEventId, timeoutMs, limit }, ctx) => {
+          async ({ workItemId, afterEventId, afterActivityEventId, timeoutMs, limit, timelineCursor }, ctx) => {
             workOrchestrator.getWork(workItemId, principal.id, principal.tenantId);
             const signal: AbortSignal = ctx.mcpReq.signal;
             const token = ctx.mcpReq._meta?.progressToken;
             const deadline = performance.now() + timeoutMs;
             let cursor = afterEventId;
-            const trackActivity = afterActivityEventId !== undefined || token !== undefined;
+            const trackTimeline = timelineCursor !== undefined;
+            const trackActivity = !trackTimeline && (afterActivityEventId !== undefined || token !== undefined);
             let activityCursor = afterActivityEventId ?? 0;
+            let timelineNextCursor: WorkActivityCursor = timelineCursor ?? { workEventId: 0, expertEventId: 0 };
+            const timelineEvents: ReturnType<typeof projectWorkActivityPage>["events"] = [];
+            let timelineHasMore = false;
             let notificationIndex = 0;
             let lastNotify = Number.NEGATIVE_INFINITY;
             const collected: ReturnType<WorkOrchestrator["getEvents"]>["events"] = [];
@@ -2196,17 +2482,89 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                   role: reviewTaskIds.has(event.taskId) ? ("review" as const) : ("execution" as const),
                 }));
             };
+            const readTimeline = (after: WorkActivityCursor, remaining: number) => {
+              const workPage = workOrchestrator.getEvents(
+                workItemId,
+                principal.id,
+                principal.tenantId,
+                after.workEventId,
+                remaining + 1,
+              );
+              const expertPage = expertTaskStore.ownerWorkEvents(
+                workItemId,
+                principal.id,
+                principal.tenantId,
+                after.expertEventId,
+                Math.min(100, remaining + 1),
+              );
+              const taskRecords = new Map(
+                detail.attempts
+                  .flatMap((attempt) =>
+                    expertTaskStore.listByWorkAttempt(attempt.workAttemptId, principal.id, principal.tenantId),
+                  )
+                  .map((task) => [task.taskId, task]),
+              );
+              const generationCache = new Map<string, ReturnType<ExpertTaskStore["listRuntimeSessionGenerations"]>>();
+              const projected = projectWorkActivityPage(
+                workItemId,
+                after,
+                workPage.events,
+                expertPage.events,
+                remaining,
+                {
+                  tasks: [...taskRecords.values()].map((task) => ({
+                    taskId: task.taskId,
+                    workItemId: task.workItemId,
+                    workAttemptId: task.workAttemptId,
+                    executionRef: task.executionRef,
+                    executionReservationRef: task.executionReservationRef,
+                    runId: task.runId,
+                    runtimeSessionId: task.runtimeSessionId,
+                  })),
+                  executions: workOrchestrationStore!.listDagExecutions(workItemId).map((execution) => ({
+                    nodeExecutionId: execution.nodeExecutionId,
+                    workItemId: execution.workItemId,
+                    idempotencyKey: execution.idempotencyKey,
+                    createdDagRevision: execution.createdDagRevision,
+                    startEnvironment: execution.startEnvironment
+                      ? { workerId: execution.startEnvironment.workerId }
+                      : null,
+                  })),
+                  reviewTaskIds: new Set(
+                    detail.attempts.map((attempt) => attempt.reviewTaskId).filter((id): id is string => Boolean(id)),
+                  ),
+                  sessionForRun: (taskId, runId) => {
+                    let generations = generationCache.get(taskId);
+                    if (!generations) {
+                      try {
+                        generations = expertTaskStore.listRuntimeSessionGenerations(
+                          taskId,
+                          principal.id,
+                          principal.tenantId,
+                        );
+                      } catch {
+                        return undefined;
+                      }
+                      generationCache.set(taskId, generations);
+                    }
+                    const generation = generations.find((item) => item.runIds.includes(runId));
+                    return generation
+                      ? { generation: generation.generation, sessionId: generation.sessionId }
+                      : undefined;
+                  },
+                  workHasMore: workPage.events.length > remaining,
+                  expertHasMore: expertPage.hasMore,
+                },
+              );
+              return projected;
+            };
 
             while (true) {
               if (signal.aborted) throw new Error("WAIT_CANCELLED");
               const workRemaining = Math.max(1, limit - collected.length);
-              const page = workOrchestrator.getEvents(
-                workItemId,
-                principal.id,
-                principal.tenantId,
-                cursor,
-                workRemaining,
-              );
+              const page = trackTimeline
+                ? { events: [], nextEventId: cursor }
+                : workOrchestrator.getEvents(workItemId, principal.id, principal.tenantId, cursor, workRemaining);
               collected.push(...page.events);
               cursor = page.nextEventId;
 
@@ -2222,6 +2580,12 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               const newActivity = trackActivity ? readActivity(activityCursor, activityRemaining) : [];
               activityEvents.push(...newActivity);
               if (newActivity.length) activityCursor = newActivity[newActivity.length - 1]!.eventId;
+              if (trackTimeline && timelineEvents.length < limit) {
+                const timelinePage = readTimeline(timelineNextCursor, Math.max(1, limit - timelineEvents.length));
+                timelineEvents.push(...timelinePage.events);
+                timelineNextCursor = timelinePage.nextCursor;
+                timelineHasMore = timelinePage.hasMore;
+              }
 
               if (
                 token !== undefined &&
@@ -2265,17 +2629,20 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               });
               const active = workWaitShouldContinuePolling(detail.work.status, humanActionRequired);
               const timedOut = performance.now() >= deadline;
-              const hasIncrementalProgress = page.events.length > 0 || newActivity.length > 0;
+              const hasIncrementalProgress =
+                page.events.length > 0 || newActivity.length > 0 || (trackTimeline && timelineEvents.length > 0);
               if (
                 terminal ||
                 !active ||
                 collected.length >= limit ||
                 activityEvents.length >= limit ||
+                (trackTimeline && timelineEvents.length >= limit) ||
                 timedOut ||
                 (token === undefined && hasIncrementalProgress)
               ) {
-                const moreWork = workOrchestrator.getEvents(workItemId, principal.id, principal.tenantId, cursor, 1)
-                  .events.length;
+                const moreWork = trackTimeline
+                  ? 0
+                  : workOrchestrator.getEvents(workItemId, principal.id, principal.tenantId, cursor, 1).events.length;
                 const moreActivity = trackActivity ? readActivity(activityCursor, 1).length : 0;
                 const compactTask = (task: typeof detail.currentTask) =>
                   task
@@ -2339,6 +2706,9 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                     activityEvents.filter((event) => event.type === "model.output").at(-1)?.details ?? null,
                   nextActivityEventId: activityCursor,
                   activityHasMore: moreActivity > 0,
+                  ...(trackTimeline
+                    ? { timeline: { events: timelineEvents, nextCursor: timelineNextCursor, hasMore: timelineHasMore } }
+                    : {}),
                   followUp: active
                     ? {
                         required: true,
@@ -2347,6 +2717,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                           workItemId,
                           afterEventId: cursor,
                           ...(trackActivity ? { afterActivityEventId: activityCursor } : {}),
+                          ...(trackTimeline ? { timelineCursor: timelineNextCursor } : {}),
                           timeoutMs: 30_000,
                         },
                       }
@@ -2399,6 +2770,8 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               subjectRevision,
               decision,
               ...(reason === undefined ? {} : { reason }),
+              actorKind: "unknown",
+              actorSource: "mcp",
             });
             return toolResult(
               await reconcileMcpWork(
@@ -2443,7 +2816,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 approvalScope,
                 decision,
               },
-              { actor: principal.id, role: approvalRole },
+              { actor: principal.id, role: approvalRole, actorKind: "unknown", actorSource: "mcp" },
             );
             return toolResult(
               await reconcileMcpWork(
@@ -2499,6 +2872,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 ...(artifactRef === undefined ? {} : { artifactRef }),
                 ...(environmentIdentity === undefined ? {} : { environmentIdentity }),
                 ...(verifierIdentity === undefined ? {} : { verifierIdentity }),
+                actor: { kind: "unknown", id: principal.id, source: "mcp" },
               }),
             ),
         );
@@ -2558,6 +2932,8 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               principal.tenantId,
               expectedRevision,
               reason,
+              Date.now(),
+              { actor: { kind: "unknown", id: principal.id, source: "mcp" } },
             );
             return toolResult({
               request,
@@ -2584,7 +2960,13 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               .listDagWaits(workItemId)
               .find((item) => item.correlationKey === correlationKey);
             if (!wait) throw new Error("DAG_WAIT_NOT_FOUND");
-            const signaled = workOrchestrationStore!.signalDagWait(correlationKey, payload ?? null, eventId);
+            const signaled = workOrchestrationStore!.signalDagWait(
+              correlationKey,
+              payload ?? null,
+              eventId,
+              Date.now(),
+              { kind: "external", id: principal.id, source: "mcp_external_signal" },
+            );
             return toolResult({
               wait: signaled,
               work: await reconcileMcpWork(
@@ -2625,10 +3007,22 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               reason,
               Date.now(),
               expectedRevision,
+              { kind: "unknown", id: principal.id, source: "mcp" },
             );
             const current = workOrchestrationStore!.getWork(workItemId, principal.id, principal.tenantId);
             if (current.status === "blocked" && current.blockedReason === "DAG_EXTERNAL_OUTCOME_UNKNOWN") {
-              workOrchestrator!.resumeWork(workItemId, principal.id, principal.tenantId, current.stateRevision);
+              workOrchestrator!.resumeWork(
+                workItemId,
+                principal.id,
+                principal.tenantId,
+                current.stateRevision,
+                Date.now(),
+                {
+                  kind: "unknown",
+                  id: principal.id,
+                  source: "mcp",
+                },
+              );
             }
             const detail = await reconcileMcpWork(
               workOrchestrationStore!,
@@ -2652,7 +3046,11 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             }),
           },
           async ({ workItemId, expectedRevision }) => {
-            workOrchestrator.resumeWork(workItemId, principal.id, principal.tenantId, expectedRevision);
+            workOrchestrator.resumeWork(workItemId, principal.id, principal.tenantId, expectedRevision, Date.now(), {
+              kind: "unknown",
+              id: principal.id,
+              source: "mcp",
+            });
             return toolResult(
               await reconcileMcpWork(
                 workOrchestrationStore!,
@@ -2674,7 +3072,13 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             inputSchema: z.object({ workItemId: z.string().uuid() }),
           },
           async ({ workItemId }) =>
-            toolResult(workOrchestrator.cancelWork(workItemId, principal.id, principal.tenantId)),
+            toolResult(
+              workOrchestrator.cancelWork(workItemId, principal.id, principal.tenantId, Date.now(), {
+                kind: "unknown",
+                id: principal.id,
+                source: "mcp",
+              }),
+            ),
         );
       }
 

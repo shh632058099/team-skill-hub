@@ -20,6 +20,51 @@ export type DagKind =
   "agent" | "verification" | "review" | "approval" | "publication" | "change_request" | "wait" | "external_action";
 export type DagState =
   "pending" | "claimed" | "running" | "succeeded" | "failed" | "cancelled" | "superseded" | "external_outcome_unknown";
+export type DagWaitCondition =
+  | { kind: "external_callback" }
+  | { kind: "source_state"; state: "active" | "terminal" }
+  | { kind: "node_succeeded"; nodeId: string }
+  | { kind: "approval_recorded"; approvalScope: "work_completion" | "publish_work_branch" }
+  | { kind: "change_request_merged" }
+  | { kind: "pipeline_succeeded" }
+  | { kind: "environment_mutation_finished"; nodeId: string };
+
+export function isDagWaitCondition(value: unknown): value is DagWaitCondition {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const condition = value as Record<string, unknown>;
+  const keys = Object.keys(condition).sort().join(",");
+  switch (condition.kind) {
+    case "external_callback":
+    case "change_request_merged":
+    case "pipeline_succeeded":
+      return keys === "kind";
+    case "environment_mutation_finished":
+      return (
+        keys === "kind,nodeId" &&
+        typeof condition.nodeId === "string" &&
+        condition.nodeId.length > 0 &&
+        condition.nodeId.length <= 200 &&
+        condition.nodeId.trim() === condition.nodeId
+      );
+    case "source_state":
+      return keys === "kind,state" && (condition.state === "active" || condition.state === "terminal");
+    case "node_succeeded":
+      return (
+        keys === "kind,nodeId" &&
+        typeof condition.nodeId === "string" &&
+        condition.nodeId.length > 0 &&
+        condition.nodeId.length <= 200 &&
+        condition.nodeId.trim() === condition.nodeId
+      );
+    case "approval_recorded":
+      return (
+        keys === "approvalScope,kind" &&
+        (condition.approvalScope === "work_completion" || condition.approvalScope === "publish_work_branch")
+      );
+    default:
+      return false;
+  }
+}
 export interface DagNode {
   id: string;
   kind: DagKind;
@@ -29,6 +74,30 @@ export interface DagNode {
   mutates: boolean;
   requirements: DagPredicate[];
   timeoutMs?: number;
+  waitCondition?: DagWaitCondition;
+}
+
+export function dagWaitConditionForNode(node: DagNode): DagWaitCondition | null {
+  if (node.waitCondition) return node.waitCondition;
+  if (node.capability === "source_active") return { kind: "source_state", state: "active" };
+  if (node.capability === "source_terminal") return { kind: "source_state", state: "terminal" };
+  if (node.capability === "approval_recorded:work_completion") {
+    return { kind: "approval_recorded", approvalScope: "work_completion" };
+  }
+  if (node.capability === "approval_recorded:publish_work_branch") {
+    return { kind: "approval_recorded", approvalScope: "publish_work_branch" };
+  }
+  if (node.capability === "change_request_merged") return { kind: "change_request_merged" };
+  if (node.capability === "pipeline_succeeded") return { kind: "pipeline_succeeded" };
+  if (node.capability.startsWith("environment_mutation_finished:")) {
+    const nodeId = node.capability.slice("environment_mutation_finished:".length).trim();
+    return nodeId ? { kind: "environment_mutation_finished", nodeId } : null;
+  }
+  if (node.capability.startsWith("node_succeeded:")) {
+    const nodeId = node.capability.slice("node_succeeded:".length).trim();
+    return nodeId ? { kind: "node_succeeded", nodeId } : null;
+  }
+  return null;
 }
 export interface DagEdge {
   from: string;
@@ -81,6 +150,7 @@ export interface DagContext {
     stale?: boolean;
   }>;
   evidence: ReadonlyArray<{
+    evidenceId?: string;
     type: string;
     subject: string | null;
     resource?: string | null;
@@ -229,7 +299,83 @@ export function validateGraph(graph: DagGraph): void {
     incoming.set(n.id, 0);
     outgoing.set(n.id, []);
   }
-  for (const n of graph.nodes) for (const p of n.requirements) validatePredicate(p, ids);
+  for (const n of graph.nodes) {
+    for (const p of n.requirements) validatePredicate(p, ids);
+    if (n.waitCondition !== undefined && !isDagWaitCondition(n.waitCondition)) {
+      throw new Error("DAG_INVALID_WAIT_CONDITION");
+    }
+    const waitCondition = dagWaitConditionForNode(n);
+    if (waitCondition !== null) {
+      if (n.kind !== "wait") throw new Error("DAG_INVALID_WAIT_CONDITION");
+      const condition = waitCondition;
+      if (condition.kind === "source_state") {
+        if (condition.state !== "active" && condition.state !== "terminal")
+          throw new Error("DAG_INVALID_WAIT_CONDITION");
+      } else if (condition.kind === "node_succeeded") {
+        if (!condition.nodeId || condition.nodeId === n.id || !ids.has(condition.nodeId)) {
+          throw new Error("DAG_INVALID_WAIT_CONDITION");
+        }
+        incoming.set(n.id, incoming.get(n.id)! + 1);
+        outgoing.get(condition.nodeId)!.push(n.id);
+      } else if (condition.kind === "environment_mutation_finished") {
+        const target = graph.nodes.find((candidate) => candidate.id === condition.nodeId);
+        if (
+          !target ||
+          target.id === n.id ||
+          target.kind !== "agent" ||
+          !target.mutates ||
+          n.mutates ||
+          !n.resource ||
+          target.resource !== n.resource ||
+          target.subject !== n.subject
+        ) {
+          throw new Error("DAG_INVALID_WAIT_CONDITION");
+        }
+      } else if (condition.kind === "approval_recorded") {
+        if (condition.approvalScope !== "work_completion" && condition.approvalScope !== "publish_work_branch") {
+          throw new Error("DAG_INVALID_WAIT_CONDITION");
+        }
+      } else if (condition.kind === "pipeline_succeeded") {
+        const predecessors = graph.edges
+          .filter((edge) => edge.to === n.id)
+          .flatMap((edge) => {
+            const candidate = graph.nodes.find((item) => item.id === edge.from);
+            return candidate?.kind === "publication" ? [candidate] : [];
+          });
+        if (
+          n.mutates ||
+          !n.resource ||
+          !n.subject ||
+          predecessors.length !== 1 ||
+          predecessors[0]!.capability !== "push" ||
+          predecessors[0]!.resource !== n.resource ||
+          predecessors[0]!.subject !== n.subject
+        ) {
+          throw new Error("DAG_INVALID_WAIT_CONDITION");
+        }
+      } else if (condition.kind === "change_request_merged") {
+        const predecessors = graph.edges
+          .filter((edge) => edge.to === n.id)
+          .flatMap((edge) => {
+            const candidate = graph.nodes.find((item) => item.id === edge.from);
+            return candidate?.kind === "change_request" ? [candidate] : [];
+          });
+        if (
+          n.mutates ||
+          !n.resource ||
+          !n.subject ||
+          predecessors.length !== 1 ||
+          predecessors[0]!.capability !== "create" ||
+          predecessors[0]!.resource !== n.resource ||
+          predecessors[0]!.subject !== n.subject
+        ) {
+          throw new Error("DAG_INVALID_WAIT_CONDITION");
+        }
+      } else if (condition.kind !== "external_callback") {
+        throw new Error("DAG_INVALID_WAIT_CONDITION");
+      }
+    }
+  }
   const seen = new Set<string>();
   for (const e of graph.edges) {
     if (!ids.has(e.from) || !ids.has(e.to)) throw new Error("DAG_INVALID_ENDPOINT");

@@ -641,9 +641,14 @@ sudo journalctl -u team-skill-hub-worker@claude-01 -f
 然后：
 
 1. 记录返回的 `workItemId`、状态和实际路由结果。
-2. 调用 `wait_work` 等待状态推进。它默认使用 30 秒 long-poll，并只返回轻量增量状态；首次需要实时 Worker/model/tool 进度时传 `afterActivityEventId=0`，后续每次同时回传上一轮的 `nextEventId` 与 `nextActivityEventId`。支持 MCP progress notification 的客户端会持续收到实时提示；不支持时则在出现新 Work/Activity event 后尽快返回。当 `terminal=true` 或 `humanActionRequired=true` 时，再调用一次 `get_work` 获取完整结果、Evidence、Workspace 与验证详情。3. 确认 WorkAttempt 内创建了 ExpertTask，Worker 执行成功且 Completion Gate 最终满足。
-3. 检查结果是否引用真实文件路径、函数和行号，并确认分析使用了预期仓库/分支/Commit。
-4. 检查仓库没有被修改。只读 Workflow 不应触发工作分支、提交或 PR/MR。
+2. 调用 `wait_work` 等待状态推进。它默认使用 30 秒 long-poll，并只返回轻量增量状态。
+   - 旧式 Worker/Activity 增量仍可使用 `afterActivityEventId=0`，后续回传 `nextEventId` 与 `nextActivityEventId`。
+   - 如需合并 WorkItem 与 ExpertTask 的统一时间线，首次省略 `timelineCursor`，后续回传响应中的 `timeline.nextCursor`；按 `timeline.hasMore` 继续读取。该游标与旧式 Activity 游标相互独立。
+   - 支持 MCP progress notification 的客户端会持续收到实时提示；不支持时则在出现新 Work/Activity event 后尽快返回。
+   - 当 `terminal=true` 或 `humanActionRequired=true` 时，再调用一次 `get_work` 获取完整结果、Evidence、Workspace、验证详情和只读 `progressDiagnostics`。诊断信息不会自动重试或延长租约。
+3. 确认 WorkAttempt 内创建了 ExpertTask，Worker 执行成功且 Completion Gate 最终满足。
+4. 检查结果是否引用真实文件路径、函数和行号，并确认分析使用了预期仓库/分支/Commit。
+5. 检查仓库没有被修改。只读 Workflow 不应触发工作分支、提交或 PR/MR。
 
 ### 通过标准
 

@@ -108,10 +108,11 @@ test("worker presence distinguishes never connected, online, and heartbeat timeo
     registry.enroll("presence-worker", ["ota"]);
     registry.approve("presence-worker");
     assert.equal(registry.get("presence-worker").connectionStatus, "not_connected");
-    registry.recordHeartbeat("presence-worker", 100_000);
+    registry.recordHeartbeat("presence-worker", 100_000, "ota-review");
     const online = registry.get("presence-worker", 110_000, 45_000);
     assert.equal(online.connectionStatus, "online");
     assert.equal(online.lastSeenAt, 100_000);
+    assert.equal(online.lastExpertId, "ota-review");
     const stale = registry.get("presence-worker", 146_000, 45_000);
     assert.equal(stale.connectionStatus, "heartbeat_lost");
     assert.equal(stale.status, "active", "presence must not mutate approval state");

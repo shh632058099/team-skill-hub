@@ -4,7 +4,13 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { WorkerRegistration, WorkerStatus } from "./worker-registry.js";
 
-type Row = { id: string; capabilities_json: string; status: WorkerStatus; last_seen_at?: number | null };
+type Row = {
+  id: string;
+  capabilities_json: string;
+  status: WorkerStatus;
+  last_seen_at?: number | null;
+  last_expert_id?: string | null;
+};
 
 export class PersistentWorkerRegistry {
   private readonly db: DatabaseSync;
@@ -19,12 +25,16 @@ export class PersistentWorkerRegistry {
         capabilities_json TEXT NOT NULL,
         status TEXT NOT NULL CHECK (status IN ('pending','active','revoked')),
         credential_hash TEXT,
-        last_seen_at INTEGER
+        last_seen_at INTEGER,
+        last_expert_id TEXT
       );
     `);
     const columns = this.db.prepare("PRAGMA table_info(expert_workers)").all() as Array<{ name: string }>;
     if (!columns.some((column) => column.name === "last_seen_at")) {
       this.db.exec("ALTER TABLE expert_workers ADD COLUMN last_seen_at INTEGER");
+    }
+    if (!columns.some((column) => column.name === "last_expert_id")) {
+      this.db.exec("ALTER TABLE expert_workers ADD COLUMN last_expert_id TEXT");
     }
   }
 
@@ -70,7 +80,7 @@ export class PersistentWorkerRegistry {
       throw new Error("INVALID_WORKER_PRESENCE_WINDOW");
     }
     const row = this.db
-      .prepare("SELECT id,capabilities_json,status,last_seen_at FROM expert_workers WHERE id=?")
+      .prepare("SELECT id,capabilities_json,status,last_seen_at,last_expert_id FROM expert_workers WHERE id=?")
       .get(id) as Row | undefined;
     if (!row) throw new Error("WORKER_NOT_FOUND");
     const capabilities = JSON.parse(row.capabilities_json) as unknown;
@@ -80,14 +90,23 @@ export class PersistentWorkerRegistry {
     const lastSeenAt = row.last_seen_at == null ? null : Number(row.last_seen_at);
     const connectionStatus =
       lastSeenAt == null ? "not_connected" : now - lastSeenAt <= heartbeatTimeoutMs ? "online" : "heartbeat_lost";
-    return { id: row.id, capabilities, status: row.status, connectionStatus, lastSeenAt };
+    return {
+      id: row.id,
+      capabilities,
+      status: row.status,
+      connectionStatus,
+      lastSeenAt,
+      ...(row.last_expert_id ? { lastExpertId: String(row.last_expert_id) } : {}),
+    };
   }
 
-  recordHeartbeat(id: string, now = Date.now()): void {
+  recordHeartbeat(id: string, now = Date.now(), expertId?: string): void {
     if (!Number.isFinite(now) || now < 0) throw new Error("INVALID_WORKER_HEARTBEAT_TIME");
     const result = this.db
-      .prepare("UPDATE expert_workers SET last_seen_at=? WHERE id=? AND status='active'")
-      .run(Math.trunc(now), id);
+      .prepare(
+        "UPDATE expert_workers SET last_seen_at=?,last_expert_id=COALESCE(?,last_expert_id) WHERE id=? AND status='active'",
+      )
+      .run(Math.trunc(now), expertId?.trim() || null, id);
     if (result.changes === 0) {
       const worker = this.get(id);
       if (worker.status !== "active") throw new Error("WORKER_NOT_ACTIVE");

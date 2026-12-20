@@ -309,6 +309,8 @@ submit_skill_bundle
 
 Hub Server 通常无法访问 Codex / Claude Code 所在机器的本地文件系统，因此 MCP 参数不能只传 `root_path`。Codex 应负责读取本地文件，再把规范化的文件集合传给 MCP tool。
 
+另有受限工作流工具 `mine_work_skill_candidate`：它只接受调用者有权访问且已经完成的 Dynamic DAG WorkItem，从当前有效 Evidence 确定性生成 `SKILL.md` 与 `provenance.json`。默认只预览；显式传入 `submit=true` 时必须同时指定目标 repository 和 namespace，并委托给下方同一 Skill Bundle import service，生成待审核 Import。它不是新的 Candidate/发布协议，不绕过目标目录校验、幂等键或管理员审核。
+
 建议输入：
 
 ```ts
@@ -484,7 +486,7 @@ Bundle Import 必须复用现有 Principal / repository visibility 与 publishin
 
 ## 19. 与现有能力的关系
 
-Skill 侧统一采用 Bundle-first，唯一客户端提交入口是 `submit_skill_bundle`。`import_type=skill` 表示一个明确 Skill root，`import_type=collection` 表示用户明确选择的多 Skill namespace Snapshot；服务端不得根据“文件少”或“只有一个 SKILL.md”把单 Skill降级到另一套 Candidate 协议，也不得因为输入歧义扩大 replacement boundary。
+Skill 侧统一采用 Bundle-first。通用文件导入协议是 `submit_skill_bundle`；`mine_work_skill_candidate` 只是受限的 WorkItem Evidence 挖掘工作流，默认 preview，显式提交时也委托给同一 Bundle import service，不建立第二套 Candidate/发布协议。`import_type=skill` 表示一个明确 Skill root，`import_type=collection` 表示用户明确选择的多 Skill namespace Snapshot；服务端不得根据“文件少”或“只有一个 SKILL.md”把单 Skill降级到另一套 Candidate 协议，也不得因为输入歧义扩大 replacement boundary。
 
 Skill Creator 应直接生成完整 Skill 目录并调用 `submit_skill_bundle`，因此不再存在单独的“单文件 Skill 发布”协议。
 

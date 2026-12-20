@@ -8,7 +8,7 @@ import { WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
 import { createControlDagAdapters } from "../src/expert-platform/work-dag-control-adapters.js";
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 
-function fixture(kind: "approval" | "wait") {
+function fixture(kind: "approval" | "wait", waitCapability = "external_ready", timeoutMs?: number) {
   const dir = mkdtempSync(join(tmpdir(), "dag-control-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   const base = store.getWorkflow("investigation").definition;
@@ -23,6 +23,8 @@ function fixture(kind: "approval" | "wait") {
     scope: "s",
     idempotencyKey: kind,
     sourceType: "mcp",
+    sourceScope: "provider",
+    sourceRef: "work-1",
     title: "t",
     description: "d",
     workflowId: "dynamic-control",
@@ -30,7 +32,7 @@ function fixture(kind: "approval" | "wait") {
   store.ensureRequirementSnapshot(work.workItemId);
   let current = store.getWorkInternal(work.workItemId);
   store.setCurrentSubjectRevision(work.workItemId, "a", "s", current.stateRevision, "subject-1", 10);
-  if (kind === "approval") {
+  if (kind === "approval" || waitCapability === "approval_recorded:work_completion") {
     current = store.getWorkInternal(work.workItemId);
     const attempt = store.createWorkAttempt(
       work.workItemId,
@@ -62,7 +64,8 @@ function fixture(kind: "approval" | "wait") {
       {
         id: kind,
         kind,
-        capability: kind === "approval" ? "work_completion" : "external_ready",
+        capability: kind === "approval" ? "work_completion" : waitCapability,
+        ...(timeoutMs ? { timeoutMs } : {}),
         subject: "subject-1",
         resource: null,
         mutates: false,
@@ -71,6 +74,17 @@ function fixture(kind: "approval" | "wait") {
     ],
     edges: [],
   };
+  if (waitCapability === "node_succeeded:target") {
+    graph.nodes.push({
+      id: "target",
+      kind: "agent",
+      capability: "run",
+      subject: "subject-1",
+      resource: null,
+      mutates: false,
+      requirements: [],
+    });
+  }
   const input = store.getDagPlannerInput(work.workItemId);
   store.submitDagProposal(
     {
@@ -246,6 +260,137 @@ test("running wait can be explicitly superseded and late events remain quarantin
     const late = f.store.signalDagWait(wait.correlationKey, { late: true }, "late-after-supersede", 41);
     assert.equal(late.state, "cancelled");
     assert.notEqual(f.store.getWorkInternal(f.workId).status, "running");
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("deadline fences late signal and emits one durable escalation", async () => {
+  const f = fixture("wait", "external_callback", 60_000);
+  try {
+    const scheduler = new WorkDagScheduler(f.store, createControlDagAdapters(f.store));
+    await scheduler.runOne(f.workId, "a", "s", "hub", 30);
+    const wait = f.store.listDagWaits(f.workId)[0]!;
+    assert.ok(wait.expiresAt);
+    const result = f.store.signalDagWait(wait.correlationKey, { ready: true }, "late-at-deadline", wait.expiresAt!);
+    assert.equal(result.state, "expired");
+    assert.equal(result.signalDigest, null);
+    f.store.expireDagWait(wait.waitId, wait.expiresAt! + 1);
+    f.store.signalDagWait(wait.correlationKey, { ready: true }, "late-at-deadline", wait.expiresAt! + 2);
+    const escalation = f.store.listEvents(f.workId).events.filter((e) => e.eventType === "wait.escalated");
+    assert.equal(escalation.length, 1);
+    assert.equal(escalation[0]?.details?.reason, "WAIT_EXPIRED");
+    assert.equal(escalation[0]?.details?.action, "review_or_replan");
+    assert.equal(f.store.listDagExecutions(f.workId)[0]?.state, "running");
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("source-state wait ignores forged signals and resolves from matching durable state", async () => {
+  const f = fixture("wait", "source_active");
+  try {
+    const scheduler = new WorkDagScheduler(f.store, createControlDagAdapters(f.store));
+    await scheduler.runOne(f.workId, "a", "s", "hub", 30);
+    const wait = f.store.listDagWaits(f.workId)[0]!;
+    assert.throws(
+      () => f.store.signalDagWait(wait.correlationKey, { state: "active" }, "fake"),
+      /DAG_WAIT_CONDITION_NOT_MET/,
+    );
+    const observation = { workItemId: f.workId, sourceType: "mcp", sourceScope: "provider", sourceRef: "work-1" };
+    f.store.recordSourceObservation(
+      { ...observation, state: "terminal", fingerprint: "terminal-1", observedAt: 31 },
+      31,
+    );
+    assert.equal(await scheduler.reconcileOne(f.workId, "a", "s", "hub", 32), false);
+    const active = f.store.recordSourceObservation(
+      { ...observation, state: "active", fingerprint: "active-1", observedAt: 33 },
+      33,
+    );
+    assert.equal(await scheduler.reconcileOne(f.workId, "a", "s", "hub", 34), true);
+    const result = f.store.getDagWaitByExecution(wait.nodeExecutionId)!;
+    assert.equal(result.state, "signaled");
+    assert.deepEqual(result.signalPayload, {
+      kind: "source_state",
+      observationId: active.observationId,
+      state: "active",
+    });
+    assert.equal(f.store.listDagExecutions(f.workId)[0]?.state, "succeeded");
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("recorded approval wait observes decision but never grants approval", async () => {
+  const f = fixture("wait", "approval_recorded:work_completion");
+  try {
+    const scheduler = new WorkDagScheduler(f.store, createControlDagAdapters(f.store));
+    await scheduler.runOne(f.workId, "a", "s", "hub", 30);
+    const wait = f.store.listDagWaits(f.workId)[0]!;
+    assert.throws(
+      () => f.store.signalDagWait(wait.correlationKey, { decision: "approved" }, "fake"),
+      /DAG_WAIT_CONDITION_NOT_MET/,
+    );
+    assert.equal(await scheduler.reconcileOne(f.workId, "a", "s", "hub", 31), false);
+    const work = f.store.getWorkInternal(f.workId);
+    const rejected = f.store.recordApproval(
+      f.workId,
+      "a",
+      "s",
+      {
+        expectedRevision: work.stateRevision,
+        actor: "a",
+        role: "developer",
+        approvalScope: "work_completion",
+        subjectType: "workspace_revision",
+        subjectRevision: "subject-1",
+        decision: "rejected",
+      },
+      32,
+    );
+    assert.equal(await scheduler.reconcileOne(f.workId, "a", "s", "hub", 33), true);
+    assert.deepEqual(f.store.getDagWaitByExecution(wait.nodeExecutionId)?.signalPayload, {
+      kind: "approval_recorded",
+      approvalId: rejected.approvalId,
+      decision: "rejected",
+    });
+    assert.equal(f.store.getDagContext(f.workId).facts["approval.work_completion"], undefined);
+  } finally {
+    f.store.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});
+
+test("node success wait observes a current DAG execution rather than arbitrary callback", async () => {
+  const f = fixture("wait", "node_succeeded:target");
+  try {
+    const scheduler = new WorkDagScheduler(f.store, [
+      ...createControlDagAdapters(f.store),
+      {
+        kind: "agent",
+        async execute() {
+          return { status: "succeeded", summary: "target done" };
+        },
+      },
+    ]);
+    await scheduler.runOne(f.workId, "a", "s", "hub", 30);
+    await scheduler.runOne(f.workId, "a", "s", "hub", 31);
+    const target = f.store.listDagExecutions(f.workId).find((e) => e.nodeId === "target")!;
+    assert.equal(target.state, "succeeded");
+    const wait = f.store.listDagWaits(f.workId)[0]!;
+    assert.throws(
+      () => f.store.signalDagWait(wait.correlationKey, { state: "succeeded" }, "fake"),
+      /DAG_WAIT_CONDITION_NOT_MET/,
+    );
+    assert.equal(await scheduler.reconcileOne(f.workId, "a", "s", "hub", 32), true);
+    assert.deepEqual(f.store.getDagWaitByExecution(wait.nodeExecutionId)?.signalPayload, {
+      kind: "node_succeeded",
+      nodeExecutionId: target.nodeExecutionId,
+      nodeId: "target",
+    });
   } finally {
     f.store.close();
     rmSync(f.dir, { recursive: true, force: true });

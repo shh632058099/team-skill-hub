@@ -96,6 +96,7 @@ valid_from: 2026-01-01
 valid_until: 2027-01-01
 source: ota-runbook
 supersedes: docs/ota/legacy-recovery.md
+conflicts_with: [docs/ota/conflicting-recovery.md]
 review_cycle: 90d
 applicability:
   product: [ota-controller]
@@ -127,6 +128,7 @@ Resume only from a validated safe checkpoint.
       validUntil: "2027-01-01",
       source: "ota-runbook",
       supersedes: "docs/ota/legacy-recovery.md",
+      conflictsWith: ["docs/ota/conflicting-recovery.md"],
       reviewCycleDays: 90,
       applicability: {
         product: ["ota-controller"],
@@ -274,7 +276,7 @@ test("knowledge search hides inactive lifecycle states and penalizes drafts", ()
   }
 });
 
-test("knowledge search filters declared version applicability only when context is supplied", () => {
+test("knowledge search excludes unknown applicability until all constrained context is supplied", () => {
   const index = new KnowledgeIndex();
   try {
     const base = {
@@ -307,7 +309,7 @@ test("knowledge search filters declared version applicability only when context 
         },
       },
     ]);
-    assert.equal(index.search("checkpoint firmware", ["rd-skills"], 10).length, 2);
+    assert.equal(index.search("checkpoint firmware", ["rd-skills"], 10).length, 0);
     const filtered = index.search("checkpoint firmware", ["rd-skills"], 10, undefined, {
       product: "controller",
       branch: "release/3.2",
@@ -645,5 +647,110 @@ test("knowledge FTS search supports Chinese context and repository filtering", a
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("knowledge memory scopes parse all supported identities and reject malformed scope metadata", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "skill-hub-memory-scope-"));
+  try {
+    await mkdir(path.join(root, "docs"), { recursive: true });
+    const kinds = ["repository", "project", "expert", "team", "work"] as const;
+    for (const kind of kinds) {
+      await writeFile(
+        path.join(root, "docs", `${kind}.md`),
+        `---\nmemory_scope:\n  kind: ${kind}\n  id: exact-${kind}-id\n---\n# ${kind} memory\n\nScoped recovery knowledge.`,
+        "utf8",
+      );
+    }
+    await writeFile(
+      path.join(root, "docs", "malformed.md"),
+      "---\nmemory_scope: team\n---\n# malformed scope\n\nMust not fall back to repository-wide visibility.",
+      "utf8",
+    );
+    await writeFile(
+      path.join(root, "docs", "malformed-yaml.md"),
+      "---\nmemory_scope: team\n  id: broken-indent\n---\n# malformed YAML scope\n\nMust not fall back to repository-wide visibility.",
+      "utf8",
+    );
+    await writeFile(
+      path.join(root, "docs", "malformed-quoted-yaml.md"),
+      '---\n"memory_scope": team\n  id: broken-indent\n---\n# malformed quoted YAML scope\n\nMust not fall back to repository-wide visibility.',
+      "utf8",
+    );
+    const documents = await scanKnowledge(root, "rd", "r1");
+    assert.deepEqual(
+      documents.map((item) => item.relativePath),
+      ["docs/expert.md", "docs/project.md", "docs/repository.md", "docs/team.md", "docs/work.md"],
+    );
+    for (const kind of kinds) {
+      assert.deepEqual(documents.find((item) => item.relativePath === `docs/${kind}.md`)?.metadata?.memoryScope, {
+        kind,
+        id: `exact-${kind}-id`,
+      });
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("knowledge search enforces exact trusted memory scope identities and preserves legacy repository ACL", () => {
+  const index = new KnowledgeIndex();
+  try {
+    const scopes = ["repository", "project", "expert", "team", "work"] as const;
+    index.rebuild([
+      ...scopes.map((kind) => ({
+        key: `rd:${kind}.md#0`,
+        documentKey: `rd:${kind}.md`,
+        repositoryId: "rd",
+        revision: "r1",
+        relativePath: `${kind}.md`,
+        title: `Scoped ${kind} memory`,
+        content: "unique recovery memory procedure",
+        chunkIndex: 0,
+        metadata: { memoryScope: { kind, id: `id-${kind}` } },
+      })),
+      {
+        key: "rd:legacy.md#0",
+        documentKey: "rd:legacy.md",
+        repositoryId: "rd",
+        revision: "r1",
+        relativePath: "legacy.md",
+        title: "Legacy repository memory",
+        content: "unique recovery memory procedure",
+        chunkIndex: 0,
+      },
+    ]);
+    const empty = index.search("unique recovery memory", ["rd"], 20, undefined, undefined, {});
+    assert.deepEqual(
+      empty.map((item) => item.chunk.relativePath),
+      ["legacy.md"],
+    );
+    const allowed = index.search("unique recovery memory", ["rd"], 20, undefined, undefined, {
+      repositoryIds: ["id-repository"],
+      projectIds: ["id-project"],
+      expertIds: ["id-expert"],
+      teamIds: ["id-team"],
+      workItemIds: ["id-work"],
+    });
+    assert.deepEqual(
+      new Set(allowed.map((item) => item.chunk.relativePath)),
+      new Set(["repository.md", "project.md", "expert.md", "team.md", "work.md", "legacy.md"]),
+    );
+    const crossScope = index.search("unique recovery memory", ["rd"], 20, undefined, undefined, {
+      teamIds: ["id-expert"],
+    });
+    assert.deepEqual(
+      crossScope.map((item) => item.chunk.relativePath),
+      ["legacy.md"],
+    );
+    const wrongIdentity = index.search("unique recovery memory", ["rd"], 20, undefined, undefined, {
+      teamIds: ["another-team"],
+    });
+    assert.deepEqual(
+      wrongIdentity.map((item) => item.chunk.relativePath),
+      ["legacy.md"],
+    );
+  } finally {
+    index.close();
   }
 });

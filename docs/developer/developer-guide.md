@@ -151,6 +151,8 @@ Omit submission_mode for the default merge; use replace only for an intentional 
 
 Submission creates a pending Artifact Bundle for administrator review. It does not write directly to the formal repository.
 
+For a completed Dynamic DAG WorkItem, `mine_work_skill_candidate` can build a deterministic candidate from current passing evidence. It is owner-scoped and preview-first: without `submit=true` it only returns the candidate (and an optional target-tree preview when repository and namespace are supplied). Submission requires an explicit destination repository and namespace, delegates to the same Skill Bundle import service, and remains pending administrator review. Repository scope is accepted only when it matches the WorkItem's bound repository; Work-scoped evidence is never promoted automatically to repository, expert, or team scope. Raw prompts, model summaries, stdout/stderr, and artifact URLs or contents are excluded.
+
 ## 8. Feed back Knowledge
 
 Knowledge is for current facts such as design details, API behavior, root causes, test conclusions, and project constraints.

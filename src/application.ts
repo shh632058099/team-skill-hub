@@ -10,6 +10,7 @@ import type {
   EvaluationRunResult,
   EvaluationSuite,
   KnowledgeApplicabilityContext,
+  KnowledgeMemoryScopeContext,
   KnowledgeDocument,
   KnowledgeSearchResult,
   PermissionProvider,
@@ -48,6 +49,7 @@ import { EvaluationRunStore, loadEvaluationSnapshot, runEvaluationSuite, scanEva
 import { structuredPatch } from "diff";
 import {
   auditKnowledgeLifecycle,
+  knowledgeMemoryScopeMatches,
   chunksForDocuments,
   KnowledgeIndex,
   normalizeKnowledgeConfig,
@@ -75,6 +77,8 @@ import {
   resolveClientEventSchemaVersion,
 } from "./client-events.js";
 import { resolveProjectContext } from "./project-context.js";
+import { buildKnowledgeMemoryScopeContext, type TrustedKnowledgeExecutionScope } from "./knowledge-scope.js";
+import { auditKnowledgeIntegrity } from "./knowledge-integrity.js";
 import { listDataGovernanceRules } from "./data-governance.js";
 import { parseKnowledgeSummary } from "./knowledge-summary.js";
 import { KnowledgeSubmissionSpecStore } from "./knowledge-submission-spec.js";
@@ -1456,7 +1460,7 @@ export class SkillHubApplicationService {
     return await readFile(target, "utf8");
   }
 
-  listKnowledgeDocuments(principal?: Principal, repositories?: string[]): KnowledgeDocument[] {
+  private listAuthorizedKnowledgeDocuments(principal: Principal, repositories?: string[]): KnowledgeDocument[] {
     const allowed = new Set(this.allowedRepositories(principal).map((repository) => repository.id));
     const requested = repositories?.length ? new Set(repositories) : undefined;
     return [...this.knowledgeDocuments.values()].filter(
@@ -1464,8 +1468,28 @@ export class SkillHubApplicationService {
     );
   }
 
+  listKnowledgeDocuments(
+    principal?: Principal,
+    repositories?: string[],
+    trustedExecutionScope?: TrustedKnowledgeExecutionScope,
+    includeAllScopedForAdmin = false,
+  ): KnowledgeDocument[] {
+    const resolvedPrincipal = this.principal(principal);
+    const documents = this.listAuthorizedKnowledgeDocuments(resolvedPrincipal, repositories);
+    if (includeAllScopedForAdmin && resolvedPrincipal.roles.includes("admin")) return documents;
+    const memoryScopeContext = buildKnowledgeMemoryScopeContext(
+      resolvedPrincipal,
+      this.allowedRepositories(resolvedPrincipal).map((repository) => repository.id),
+      this.config.projects ?? [],
+      trustedExecutionScope,
+    );
+    return documents.filter((document) =>
+      knowledgeMemoryScopeMatches(document.metadata?.memoryScope, memoryScopeContext),
+    );
+  }
+
   getKnowledgeLifecycleAudit(principal?: Principal, repositories?: string[]) {
-    const documents = this.listKnowledgeDocuments(principal, repositories);
+    const documents = this.listAuthorizedKnowledgeDocuments(this.principal(principal), repositories);
     const issues = auditKnowledgeLifecycle(documents);
     const byKind: Record<string, number> = {};
     for (const issue of issues) byKind[issue.kind] = (byKind[issue.kind] ?? 0) + 1;
@@ -1474,6 +1498,21 @@ export class SkillHubApplicationService {
       issues,
       byKind,
     };
+  }
+
+  getKnowledgeIntegrityAudit(principal?: Principal, repositories?: string[]) {
+    const resolvedPrincipal = this.principal(principal);
+    const documents = this.listAuthorizedKnowledgeDocuments(resolvedPrincipal, repositories);
+    const allowedRepositoryIds = this.allowedRepositories(resolvedPrincipal).map((repository) => repository.id);
+    const memoryScopeContext = buildKnowledgeMemoryScopeContext(
+      resolvedPrincipal,
+      allowedRepositoryIds,
+      this.config.projects ?? [],
+    );
+    const findings = auditKnowledgeIntegrity(documents, { memoryScopeContext });
+    const byKind: Record<string, number> = {};
+    for (const finding of findings) byKind[finding.kind] = (byKind[finding.kind] ?? 0) + 1;
+    return { documents: documents.length, findings, byKind };
   }
 
   async createKnowledgeReviewCandidateFromLifecycleIssue(
@@ -1561,10 +1600,24 @@ export class SkillHubApplicationService {
     repositories?: string[],
     principal?: Principal,
     applicability?: KnowledgeApplicabilityContext,
+    trustedExecutionScope?: TrustedKnowledgeExecutionScope,
   ): KnowledgeSearchResult[] {
     const resolvedPrincipal = this.principal(principal);
     const allowedIds = this.allowedRepositories(resolvedPrincipal).map((repository) => repository.id);
-    const results = this.knowledgeIndex.search(query, allowedIds, limit, repositories, applicability);
+    const memoryScopeContext: KnowledgeMemoryScopeContext = buildKnowledgeMemoryScopeContext(
+      resolvedPrincipal,
+      allowedIds,
+      this.config.projects ?? [],
+      trustedExecutionScope,
+    );
+    const results = this.knowledgeIndex.search(
+      query,
+      allowedIds,
+      limit,
+      repositories,
+      applicability,
+      memoryScopeContext,
+    );
     const topScore = results[0]?.score;
     const matchThreshold = this.config.knowledgeMatchMinScore;
     const matched =
@@ -1584,11 +1637,26 @@ export class SkillHubApplicationService {
     return results;
   }
 
-  getKnowledge(repositoryId: string, relativePath: string, chunkIndex?: number, principal?: Principal) {
+  getKnowledge(
+    repositoryId: string,
+    relativePath: string,
+    chunkIndex?: number,
+    principal?: Principal,
+    trustedExecutionScope?: TrustedKnowledgeExecutionScope,
+  ) {
     const resolvedPrincipal = this.principal(principal);
-    const allowed = this.allowedRepositories(resolvedPrincipal).some((repository) => repository.id === repositoryId);
+    const allowedRepositories = this.allowedRepositories(resolvedPrincipal);
+    const allowed = allowedRepositories.some((repository) => repository.id === repositoryId);
     const document = this.knowledgeDocuments.get(`${repositoryId}:${relativePath}`);
-    if (!allowed || !document) throw new Error("Knowledge document not found");
+    const memoryScopeContext = buildKnowledgeMemoryScopeContext(
+      resolvedPrincipal,
+      allowedRepositories.map((repository) => repository.id),
+      this.config.projects ?? [],
+      trustedExecutionScope,
+    );
+    if (!allowed || !document || !knowledgeMemoryScopeMatches(document.metadata?.memoryScope, memoryScopeContext)) {
+      throw new Error("Knowledge document not found");
+    }
     const chunk =
       chunkIndex === undefined
         ? undefined
@@ -1732,6 +1800,7 @@ export class SkillHubApplicationService {
     query: string,
     options: { repositories: string[]; topK?: number; client?: string },
     principal?: Principal,
+    trustedExecutionScope?: TrustedKnowledgeExecutionScope,
   ) {
     const resolvedPrincipal = this.principal(principal);
     const requested = [...new Set(options.repositories.map((id) => id.trim()).filter(Boolean))];
@@ -1744,6 +1813,7 @@ export class SkillHubApplicationService {
       query,
       { topK: options.topK, repositories: requested, client: options.client },
       resolvedPrincipal,
+      trustedExecutionScope,
     );
   }
 
@@ -1756,6 +1826,7 @@ export class SkillHubApplicationService {
       client?: string;
     } = {},
     principal?: Principal,
+    trustedExecutionScope?: TrustedKnowledgeExecutionScope,
   ) {
     const resolvedPrincipal = this.principal(principal);
     const topK = Math.max(1, Math.min(options.topK ?? 5, 20));
@@ -1795,7 +1866,7 @@ export class SkillHubApplicationService {
       (item) => item.score,
     );
     const knowledge = rankPreferred(
-      this.searchKnowledge(query, candidateLimit, repositories, resolvedPrincipal)
+      this.searchKnowledge(query, candidateLimit, repositories, resolvedPrincipal, undefined, trustedExecutionScope)
         .map((item) => ({ ...item, confidence: discoveryConfidence(item.score, item.coverage, 24) }))
         .filter((item) => isDiscoveryRelevant(item.confidence, item.coverage)),
       (item) => item.chunk.repositoryId,
@@ -1919,6 +1990,7 @@ export class SkillHubApplicationService {
       topK?: number;
     },
     principal?: Principal,
+    trustedExecutionScope?: TrustedKnowledgeExecutionScope,
   ) {
     const resolvedPrincipal = this.principal(principal);
     const visibleRepositories = this.allowedRepositories(resolvedPrincipal);
@@ -1975,6 +2047,7 @@ export class SkillHubApplicationService {
         client: input.client,
       },
       resolvedPrincipal,
+      trustedExecutionScope,
     );
     const projectTools = profile?.tools.length
       ? recommendations.tools.filter((item) =>
@@ -2577,7 +2650,7 @@ export class SkillHubApplicationService {
         ).length,
       };
     });
-    const knowledge = this.listKnowledgeDocuments(resolvedPrincipal).map((document) => {
+    const knowledge = this.listAuthorizedKnowledgeDocuments(resolvedPrincipal).map((document) => {
       const activity = usageFor(
         "knowledge",
         (selected) => selected === document.key || selected.startsWith(document.key + "#"),

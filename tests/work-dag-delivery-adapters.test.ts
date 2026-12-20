@@ -579,6 +579,15 @@ test("repo-b change-request retry never reuses repo-a publication or MR", async 
     const subjectA = "workspace:" + "a".repeat(64);
     const subjectB = "workspace:" + "b".repeat(64);
     f.store.setDagResourceSubject(f.workId, "repo:repo-b", subjectB, 21);
+    const current = f.store.getWorkInternal(f.workId);
+    const activeAttempt = f.store.createWorkAttempt(
+      f.workId,
+      "a",
+      "s",
+      current.stateRevision,
+      { reason: "initial", expertId: "test", deploymentId: "test", deploymentConfigVersion: 1 },
+      22,
+    );
     const publicationA: any = {
       publicationId: "pub-a",
       workItemId: f.workId,
@@ -600,7 +609,7 @@ test("repo-b change-request retry never reuses repo-a publication or MR", async 
     const publicationB: any = {
       publicationId: "pub-b",
       workItemId: f.workId,
-      workAttemptId: "attempt-b",
+      workAttemptId: activeAttempt.workAttemptId,
       repositoryId: "repo-b",
       repositoryIdentityRevision: 2,
       publicationPolicyRevision: 1,
@@ -639,7 +648,7 @@ test("repo-b change-request retry never reuses repo-a publication or MR", async 
     const requestB: any = {
       changeRequestId: "cr-b",
       workItemId: f.workId,
-      workAttemptId: "attempt-b",
+      workAttemptId: activeAttempt.workAttemptId,
       publicationId: "pub-b",
       ownerWorkerId: "worker-b",
       repositoryIdentity: "repo-b@2",
@@ -789,11 +798,20 @@ test("publication push and change request nodes consume their existing durable l
 
   const cr = baseFixture({ kind: "publication", capability: "prepare" });
   try {
+    const current = cr.store.getWorkInternal(cr.workId);
+    const activeAttempt = cr.store.createWorkAttempt(
+      cr.workId,
+      "a",
+      "s",
+      current.stateRevision,
+      { reason: "initial", expertId: "test", deploymentId: "test", deploymentConfigVersion: 1 },
+      22,
+    );
     let crState = "pending";
     const publication: any = {
       publicationId: "pub",
       workItemId: cr.workId,
-      workAttemptId: "a1",
+      workAttemptId: activeAttempt.workAttemptId,
       repositoryId: "repo",
       repositoryIdentityRevision: 1,
       publicationPolicyRevision: 1,
@@ -815,7 +833,7 @@ test("publication push and change request nodes consume their existing durable l
     let requestRecord: any = {
       changeRequestId: "cr",
       workItemId: cr.workId,
-      workAttemptId: "a1",
+      workAttemptId: activeAttempt.workAttemptId,
       publicationId: "pub",
       ownerWorkerId: "worker",
       repositoryIdentity: "repo@1",

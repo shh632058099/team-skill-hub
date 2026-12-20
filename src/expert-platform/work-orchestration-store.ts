@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { validatePlannerGuidanceSelection, type PlannerGuidanceMetadata } from "./work-dag-playbooks.js";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import {
@@ -37,10 +38,12 @@ import {
   readyNodes,
   subjectForResource,
   stableDigest,
+  isDagWaitCondition,
   type DagContext,
   type DagExecution,
   type DagGraph,
   type DagNode,
+  type DagWaitCondition,
   type DagObligation,
 } from "./work-dag.js";
 import {
@@ -88,6 +91,9 @@ import {
 
 const MAX_EXECUTION_ENVIRONMENT_PACKAGES = 128;
 const MAX_EXECUTION_ENVIRONMENT_REVISIONS = 32;
+const MAX_WORK_DESIGN_DRAFTS_PER_WORK = 100;
+const MAX_WORK_REQUIREMENT_ASSISTANT_PROPOSALS_PER_WORK = 200;
+const MAX_WORK_DESIGN_DRAFT_BYTES = 64 * 1024;
 
 export type WorkStatus =
   "queued" | "running" | "blocked" | "waiting_review" | "rework" | "completed" | "failed" | "cancelled";
@@ -100,6 +106,41 @@ export type WorkEvidenceSource =
   "agent_reported" | "worker_verified" | "ci_verified" | "human_verified" | "external_verified";
 export type ReviewDecision = "accepted" | "rework" | "rejected";
 export type ApprovalDecision = "approved" | "rejected";
+
+export interface WorkDesignDraftRecord {
+  draftId: string;
+  workItemId: string;
+  principalId: string;
+  scope: string;
+  title: string;
+  currentVersion: number;
+  createdAt: number;
+  updatedAt: number;
+  content: string;
+  contentDigest: string;
+}
+
+export interface WorkDesignDraftRevisionRecord {
+  draftId: string;
+  version: number;
+  content: string;
+  contentDigest: string;
+  createdAt: number;
+}
+
+export interface WorkRequirementAssistantProposalRecord {
+  proposalId: string;
+  workItemId: string;
+  draftId: string;
+  draftVersion: number;
+  expectedWorkRevision: number;
+  expectedRequirementRevision: number;
+  requirements: WorkRequirement[];
+  unresolved: UnresolvedWorkRequirement[];
+  clarificationQuestions: string[];
+  status: "proposed" | "applied" | "stale";
+  createdAt: number;
+}
 
 export interface WorkflowDefinition {
   lifecycle: {
@@ -265,6 +306,7 @@ export interface WorkReworkRequest {
   reviewContext?: string;
   whatShouldChange?: string;
   createdBy: string;
+  actor?: WorkEventActor;
 }
 
 export interface CreateWorkAttemptInput {
@@ -386,6 +428,26 @@ export interface WorkEvidenceRecord {
   createdAt: number;
 }
 
+export type WorkActorKind = "human" | "agent" | "system" | "external" | "unknown";
+
+export interface WorkEventActor {
+  kind: WorkActorKind;
+  id: string | null;
+  source: string | null;
+}
+
+export type WorkInterventionKind =
+  | "review_decision"
+  | "approval_decision"
+  | "manual_replan"
+  | "resume"
+  | "cancel"
+  | "rework"
+  | "user_update"
+  | "evidence_submission"
+  | "manual_resolution"
+  | "external_signal";
+
 export interface ReviewDecisionRecord {
   reviewDecisionId: string;
   workItemId: string;
@@ -450,7 +512,31 @@ export interface WorkEventRecord {
   workAttemptId: string | null;
   eventType: string;
   details: Record<string, unknown> | null;
+  actorKind: WorkActorKind;
+  actorId: string | null;
+  actorSource: string | null;
+  interventionKind: WorkInterventionKind | null;
+  interventionRef: string | null;
   createdAt: number;
+}
+
+export interface WorkInterventionDetail {
+  eventId: number;
+  kind: WorkInterventionKind;
+  eventType: string;
+  actorKind: WorkActorKind;
+  actorId: string | null;
+  actorSource: string | null;
+  reference: string | null;
+  createdAt: number;
+}
+
+export interface WorkInterventionSummary {
+  total: number;
+  byActorKind: { human: number; agent: number; system: number; external: number; unknown: number };
+  byKind: Record<string, number>;
+  truncated: number;
+  details: WorkInterventionDetail[];
 }
 
 type Row = Record<string, unknown>;
@@ -974,6 +1060,11 @@ export class WorkOrchestrationStore {
         "  work_attempt_id TEXT,",
         "  event_type TEXT NOT NULL,",
         "  details TEXT,",
+        "  actor_kind TEXT NOT NULL DEFAULT 'unknown' CHECK(actor_kind IN ('human','agent','system','external','unknown')),",
+        "  actor_id TEXT,",
+        "  actor_source TEXT,",
+        "  intervention_kind TEXT,",
+        "  intervention_ref TEXT,",
         "  created_at INTEGER NOT NULL",
         ");",
 
@@ -1109,6 +1200,24 @@ export class WorkOrchestrationStore {
         "  created_at INTEGER NOT NULL,",
         "  PRIMARY KEY(work_item_id,revision)",
         ");",
+        "CREATE TABLE IF NOT EXISTS work_design_drafts (",
+        "  draft_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
+        "  principal_id TEXT NOT NULL, scope TEXT NOT NULL, title TEXT NOT NULL, current_version INTEGER NOT NULL,",
+        "  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL",
+        ");",
+        "CREATE INDEX IF NOT EXISTS idx_work_design_drafts_item ON work_design_drafts(work_item_id,updated_at DESC,draft_id);",
+        "CREATE TABLE IF NOT EXISTS work_design_draft_revisions (",
+        "  draft_id TEXT NOT NULL REFERENCES work_design_drafts(draft_id) ON DELETE CASCADE, version INTEGER NOT NULL,",
+        "  content TEXT NOT NULL, content_digest TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(draft_id,version)",
+        ");",
+        "CREATE TABLE IF NOT EXISTS work_requirement_assistant_proposals (",
+        "  proposal_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
+        "  draft_id TEXT NOT NULL, draft_version INTEGER NOT NULL, expected_work_revision INTEGER NOT NULL,",
+        "  expected_requirement_revision INTEGER NOT NULL, requirements_json TEXT NOT NULL, unresolved_json TEXT NOT NULL,",
+        "  questions_json TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('proposed','applied','stale')), created_at INTEGER NOT NULL,",
+        "  FOREIGN KEY(draft_id,draft_version) REFERENCES work_design_draft_revisions(draft_id,version) ON DELETE CASCADE",
+        ");",
+        "CREATE INDEX IF NOT EXISTS idx_work_requirement_assistant_proposal_item ON work_requirement_assistant_proposals(work_item_id,created_at DESC);",
         "CREATE TABLE IF NOT EXISTS work_dag_revisions (",
         "  work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
         "  revision INTEGER NOT NULL, parent_revision INTEGER, attempt_id TEXT,",
@@ -1190,7 +1299,7 @@ export class WorkOrchestrationStore {
         "CREATE TABLE IF NOT EXISTS work_dag_waits (",
         "  wait_id TEXT PRIMARY KEY, work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
         "  node_execution_id TEXT NOT NULL UNIQUE, correlation_key TEXT NOT NULL UNIQUE, capability TEXT NOT NULL,",
-        "  state TEXT NOT NULL CHECK(state IN ('waiting','signaled','expired','cancelled')), expires_at INTEGER,",
+        "  state TEXT NOT NULL CHECK(state IN ('waiting','signaled','expired','cancelled')), condition_json TEXT, expires_at INTEGER,",
         "  signal_event_id TEXT, signal_digest TEXT, signal_payload_json TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_work_dag_wait_item ON work_dag_waits(work_item_id,state);",
@@ -1200,6 +1309,49 @@ export class WorkOrchestrationStore {
         ");",
       ].join("\n"),
     );
+    const workEventColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_events)").all() as Array<{ name: string }>).map((column) => column.name),
+    );
+    for (const [name, definition] of [
+      [
+        "actor_kind",
+        "TEXT NOT NULL DEFAULT 'unknown' CHECK(actor_kind IN ('human','agent','system','external','unknown'))",
+      ],
+      ["actor_id", "TEXT"],
+      ["actor_source", "TEXT"],
+      ["intervention_kind", "TEXT"],
+      ["intervention_ref", "TEXT"],
+    ] as const) {
+      if (!workEventColumns.has(name)) this.db.exec(`ALTER TABLE work_events ADD COLUMN ${name} ${definition}`);
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_work_event_intervention_item ON work_events(work_item_id,intervention_kind,actor_kind)",
+    );
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_event_intervention_ref ON work_events(intervention_ref) WHERE intervention_ref IS NOT NULL",
+    );
+    this.db.exec(
+      "UPDATE work_events SET intervention_kind=CASE event_type " +
+        "WHEN 'review.decided' THEN 'review_decision' " +
+        "WHEN 'dag.replan_requested' THEN 'manual_replan' " +
+        "WHEN 'work.resumed' THEN 'resume' " +
+        "WHEN 'work.cancelled' THEN 'cancel' " +
+        "WHEN 'work_attempt.cancelled' THEN 'cancel' " +
+        "WHEN 'requirement.updated' THEN 'user_update' END " +
+        "WHERE intervention_kind IS NULL AND event_type IN ('review.decided','dag.replan_requested','work.resumed','work.cancelled','work_attempt.cancelled','requirement.updated')",
+    );
+    this.db.exec(
+      "UPDATE work_events SET intervention_kind='rework' " +
+        "WHERE event_type='work.rework' AND intervention_kind IS NULL " +
+        "AND NOT EXISTS (SELECT 1 FROM work_events review WHERE review.work_item_id=work_events.work_item_id " +
+        "AND review.event_type='review.decided' AND review.created_at=work_events.created_at)",
+    );
+    this.db.exec(
+      "UPDATE work_events SET intervention_kind='evidence_submission' " +
+        "WHERE event_type='evidence.recorded' AND intervention_kind IS NULL " +
+        "AND EXISTS (SELECT 1 FROM work_evidence evidence WHERE evidence.evidence_id=json_extract(work_events.details,'$.evidenceId') " +
+        "AND evidence.source IN ('human_verified','external_verified'))",
+    );
     const replanRequestColumns = new Set(
       (this.db.prepare("PRAGMA table_info(work_dag_replan_requests)").all() as Array<{ name: string }>).map(
         (column) => column.name,
@@ -1208,6 +1360,13 @@ export class WorkOrchestrationStore {
     if (!replanRequestColumns.has("deployment_id")) {
       this.db.exec("ALTER TABLE work_dag_replan_requests ADD COLUMN deployment_id TEXT");
     }
+    const dagWaitColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_dag_waits)").all() as Array<{ name: string }>).map(
+        (column) => column.name,
+      ),
+    );
+    if (!dagWaitColumns.has("condition_json"))
+      this.db.exec("ALTER TABLE work_dag_waits ADD COLUMN condition_json TEXT");
     this.ensureDefaultWorkflow();
     this.db.exec(
       "INSERT OR IGNORE INTO work_source_control_tokens(token_hash,work_item_id,created_at,expires_at) " +
@@ -1384,6 +1543,10 @@ export class WorkOrchestrationStore {
         "ALTER TABLE work_dag_proposals ADD COLUMN validator_version TEXT NOT NULL DEFAULT 'work-dag-policy@1'",
       );
     }
+    if (!dagRevisionColumns.has("guidance_json"))
+      this.db.exec("ALTER TABLE work_dag_revisions ADD COLUMN guidance_json TEXT");
+    if (!dagProposalColumns.has("guidance_json"))
+      this.db.exec("ALTER TABLE work_dag_proposals ADD COLUMN guidance_json TEXT");
     const dagFactColumns = new Set(
       (this.db.prepare("PRAGMA table_info(work_dag_facts)").all() as Array<{ name: string }>).map(
         (column) => column.name,
@@ -1471,6 +1634,13 @@ export class WorkOrchestrationStore {
     );
     if (!approvalColumns.has("work_attempt_id"))
       this.db.exec("ALTER TABLE work_approvals ADD COLUMN work_attempt_id TEXT");
+    this.db.exec(
+      "INSERT OR IGNORE INTO work_events(work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at) " +
+        "SELECT approval.work_item_id,approval.work_attempt_id,'approval.decided', " +
+        "json_object('approvalId',approval.approval_id,'decision',approval.decision,'approvalScope',approval.approval_scope), " +
+        "'unknown',approval.actor,'legacy_backfill','approval_decision',approval.approval_id,approval.created_at " +
+        "FROM work_approvals approval",
+    );
     this.migrateWorkspaceSchema();
     this.ensureWorkspaceCleanupSchema();
   }
@@ -2456,6 +2626,7 @@ export class WorkOrchestrationStore {
     status: WorkStatus,
     now = Date.now(),
     fence?: WorkOrchestrationFence,
+    actor?: WorkEventActor,
   ): WorkItemRecord {
     if (!WORK_STATUSES.has(status) || !Number.isSafeInteger(expectedRevision) || expectedRevision < 1) {
       throw new Error("INVALID_WORK_TRANSITION");
@@ -2474,7 +2645,15 @@ export class WorkOrchestrationStore {
         )
         .run(status, now, TERMINAL_WORK_STATUSES.has(status) ? now : null, workItemId, expectedRevision);
       if (changed.changes !== 1) throw new Error("STALE_WORK_REVISION");
-      this.event(workItemId, current.activeWorkAttemptId, "work." + status, null, now);
+      this.event(
+        workItemId,
+        current.activeWorkAttemptId,
+        "work." + status,
+        null,
+        now,
+        actor,
+        status === "cancelled" && actor ? { kind: "cancel" } : undefined,
+      );
       const row = this.db.prepare("SELECT * FROM work_items WHERE work_item_id=?").get(workItemId) as Row;
       this.db.exec("COMMIT");
       return this.fromWorkRow(row);
@@ -2527,6 +2706,8 @@ export class WorkOrchestrationStore {
         "work.rework",
         JSON.stringify({ reason: input.reason, originWorkAttemptId, createdBy }),
         now,
+        input.actor,
+        input.actor ? { kind: "rework" } : undefined,
       );
       const row = this.db.prepare("SELECT * FROM work_items WHERE work_item_id=?").get(workItemId) as Row;
       this.db.exec("COMMIT");
@@ -3801,6 +3982,7 @@ export class WorkOrchestrationStore {
       subjectRevision: string;
       environmentIdentity?: string;
       verifierIdentity?: string;
+      actor?: WorkEventActor;
     },
     now = Date.now(),
   ): WorkEvidenceRecord {
@@ -3913,7 +4095,15 @@ export class WorkOrchestrationStore {
           now,
         );
       }
-      this.event(workItemId, input.workAttemptId, "evidence.recorded", JSON.stringify({ evidenceId, type }), now);
+      this.event(
+        workItemId,
+        input.workAttemptId,
+        "evidence.recorded",
+        JSON.stringify({ evidenceId, type }),
+        now,
+        input.actor,
+        input.actor ? { kind: "evidence_submission", ref: evidenceId } : undefined,
+      );
       const row = this.db.prepare("SELECT * FROM work_evidence WHERE evidence_id=?").get(evidenceId) as Row;
       this.db.exec("COMMIT");
       return this.fromEvidenceRow(row);
@@ -3940,6 +4130,9 @@ export class WorkOrchestrationStore {
       decision: ReviewDecision;
       reason?: string;
       actorPrincipalId?: string;
+      actorId?: string;
+      actorKind?: WorkActorKind;
+      actorSource?: string;
     },
     now = Date.now(),
   ): ReviewDecisionRecord {
@@ -3978,6 +4171,12 @@ export class WorkOrchestrationStore {
         "review.decided",
         JSON.stringify({ reviewDecisionId, decision: input.decision }),
         now,
+        {
+          kind: input.actorKind ?? "unknown",
+          id: requiredText(input.actorId, 200) || requiredText(input.actorPrincipalId, 200) || principalId,
+          source: optionalText(input.actorSource, 100),
+        },
+        { kind: "review_decision", ref: reviewDecisionId },
       );
       const row = this.db
         .prepare("SELECT * FROM work_review_decisions WHERE review_decision_id=?")
@@ -4002,6 +4201,8 @@ export class WorkOrchestrationStore {
       subjectType: string;
       subjectRevision: string;
       decision: ApprovalDecision;
+      actorKind?: WorkActorKind;
+      actorSource?: string;
     },
     now = Date.now(),
   ): WorkApprovalRecord {
@@ -4063,6 +4264,15 @@ export class WorkOrchestrationStore {
         )
         .run(now, workItemId, input.expectedRevision);
       if (changed.changes !== 1) throw new Error("STALE_WORK_REVISION");
+      this.event(
+        workItemId,
+        latestSucceededAttempt?.work_attempt_id == null ? null : String(latestSucceededAttempt.work_attempt_id),
+        "approval.decided",
+        JSON.stringify({ approvalId, decision: input.decision, approvalScope }),
+        now,
+        { kind: input.actorKind ?? "unknown", id: actor, source: optionalText(input.actorSource, 100) },
+        { kind: "approval_decision", ref: approvalId },
+      );
       const row = this.db.prepare("SELECT * FROM work_approvals WHERE approval_id=?").get(approvalId) as Row;
       this.db.exec("COMMIT");
       return this.fromApprovalRow(row);
@@ -4082,6 +4292,7 @@ export class WorkOrchestrationStore {
     nextWorkStatus: WorkStatus,
     now = Date.now(),
     fence?: WorkOrchestrationFence,
+    actor?: WorkEventActor,
   ): WorkItemRecord {
     if (!["succeeded", "failed", "cancelled"].includes(attemptStatus) || !WORK_STATUSES.has(nextWorkStatus)) {
       throw new Error("INVALID_WORK_ATTEMPT_FINISH");
@@ -4110,7 +4321,15 @@ export class WorkOrchestrationStore {
           expectedRevision,
         );
       if (changedWork.changes !== 1) throw new Error("STALE_WORK_REVISION");
-      this.event(workItemId, workAttemptId, "work_attempt." + attemptStatus, null, now);
+      this.event(
+        workItemId,
+        workAttemptId,
+        "work_attempt." + attemptStatus,
+        null,
+        now,
+        actor,
+        attemptStatus === "cancelled" && actor ? { kind: "cancel" } : undefined,
+      );
       if (nextWorkStatus === "waiting_review") {
         this.event(
           workItemId,
@@ -4473,6 +4692,7 @@ export class WorkOrchestrationStore {
     options: {
       recordBlockerResolved?: boolean;
       consumeReplanRequest?: { requestId: string; proposalId: string | null };
+      actor?: WorkEventActor;
     } = {},
   ): WorkItemRecord {
     if (
@@ -4513,6 +4733,8 @@ export class WorkOrchestrationStore {
           previousBlockedByRef: current.blockedByRef,
         }),
         now,
+        options.actor,
+        options.actor ? { kind: "resume" } : undefined,
       );
       if (current.orchestrationEngine === "dynamic-dag" && options.recordBlockerResolved !== false) {
         this.db
@@ -4693,7 +4915,7 @@ export class WorkOrchestrationStore {
     const boundedLimit = Math.max(1, Math.min(500, Math.floor(limit)));
     const rows = this.db
       .prepare(
-        "SELECT event_id,work_item_id,work_attempt_id,event_type,details,created_at FROM work_events WHERE work_item_id=? AND event_id>? ORDER BY event_id LIMIT ?",
+        "SELECT event_id,work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at FROM work_events WHERE work_item_id=? AND event_id>? ORDER BY event_id LIMIT ?",
       )
       .all(workItemId, Math.max(0, Math.floor(afterEventId)), boundedLimit) as Row[];
     const events = rows.map((row) => ({
@@ -4702,6 +4924,11 @@ export class WorkOrchestrationStore {
       workAttemptId: row.work_attempt_id == null ? null : String(row.work_attempt_id),
       eventType: String(row.event_type),
       details: row.details ? (JSON.parse(String(row.details)) as Record<string, unknown>) : null,
+      actorKind: String(row.actor_kind ?? "unknown") as WorkActorKind,
+      actorId: row.actor_id == null ? null : String(row.actor_id),
+      actorSource: row.actor_source == null ? null : String(row.actor_source),
+      interventionKind: row.intervention_kind == null ? null : (String(row.intervention_kind) as WorkInterventionKind),
+      interventionRef: row.intervention_ref == null ? null : String(row.intervention_ref),
       createdAt: Number(row.created_at),
     }));
     return {
@@ -4710,7 +4937,199 @@ export class WorkOrchestrationStore {
     };
   }
 
-  adminListWorkItems(input: { limit?: number; offset?: number; status?: WorkStatus; q?: string } = {}): {
+  getWorkInterventionSummary(workItemId: string, detailLimit = 100): WorkInterventionSummary {
+    const boundedLimit = Math.max(1, Math.min(100, Math.floor(detailLimit)));
+    const aggregate = this.db
+      .prepare(
+        "SELECT COUNT(*) AS total, " +
+          "SUM(CASE WHEN actor_kind='human' THEN 1 ELSE 0 END) AS human, " +
+          "SUM(CASE WHEN actor_kind='agent' THEN 1 ELSE 0 END) AS agent, " +
+          "SUM(CASE WHEN actor_kind='system' THEN 1 ELSE 0 END) AS system, " +
+          "SUM(CASE WHEN actor_kind='external' THEN 1 ELSE 0 END) AS external, " +
+          "SUM(CASE WHEN actor_kind='unknown' THEN 1 ELSE 0 END) AS unknown " +
+          "FROM work_events WHERE work_item_id=? AND intervention_kind IS NOT NULL",
+      )
+      .get(workItemId) as Row;
+    const kindRows = this.db
+      .prepare(
+        "SELECT intervention_kind,COUNT(*) AS count FROM work_events WHERE work_item_id=? AND intervention_kind IS NOT NULL GROUP BY intervention_kind",
+      )
+      .all(workItemId) as Row[];
+    const rows = this.db
+      .prepare(
+        "SELECT event_id,event_type,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at " +
+          "FROM work_events WHERE work_item_id=? AND intervention_kind IS NOT NULL ORDER BY event_id LIMIT ?",
+      )
+      .all(workItemId, boundedLimit) as Row[];
+    const total = Number(aggregate.total ?? 0);
+    return {
+      total,
+      byActorKind: {
+        human: Number(aggregate.human ?? 0),
+        agent: Number(aggregate.agent ?? 0),
+        system: Number(aggregate.system ?? 0),
+        external: Number(aggregate.external ?? 0),
+        unknown: Number(aggregate.unknown ?? 0),
+      },
+      byKind: Object.fromEntries(
+        kindRows
+          .map((row): [string, number] => [String(row.intervention_kind), Number(row.count)])
+          .sort(([left], [right]) => left.localeCompare(right)),
+      ),
+      truncated: Math.max(0, total - rows.length),
+      details: rows.map((row) => ({
+        eventId: Number(row.event_id),
+        kind: String(row.intervention_kind) as WorkInterventionKind,
+        eventType: String(row.event_type),
+        actorKind: String(row.actor_kind ?? "unknown") as WorkActorKind,
+        actorId: row.actor_id == null ? null : String(row.actor_id),
+        actorSource: row.actor_source == null ? null : String(row.actor_source),
+        reference: row.intervention_ref == null ? null : String(row.intervention_ref),
+        createdAt: Number(row.created_at),
+      })),
+    };
+  }
+
+  getWorkInterventionAnalyticsSummary() {
+    const completion = this.db
+      .prepare(
+        "SELECT COUNT(*) AS completed_work_items, " +
+          "SUM(CASE WHEN COALESCE(interventions.human_count,0)=0 AND COALESCE(interventions.unknown_count,0)=0 THEN 1 ELSE 0 END) AS autonomous_completed, " +
+          "SUM(CASE WHEN COALESCE(interventions.human_count,0)>0 THEN 1 ELSE 0 END) AS human_assisted_completed, " +
+          "SUM(CASE WHEN COALESCE(interventions.human_count,0)=0 AND COALESCE(interventions.unknown_count,0)>0 THEN 1 ELSE 0 END) AS unknown_completed, " +
+          "SUM(CASE WHEN COALESCE(interventions.human_count,0)>0 AND COALESCE(interventions.unknown_count,0)>0 THEN 1 ELSE 0 END) AS partially_attributed_human_assisted, " +
+          "SUM(CASE WHEN COALESCE(interventions.unknown_count,0)=0 THEN 1 ELSE 0 END) AS fully_attributed " +
+          "FROM work_items work LEFT JOIN (" +
+          "SELECT work_item_id, " +
+          "SUM(CASE WHEN actor_kind='human' THEN 1 ELSE 0 END) AS human_count, " +
+          "SUM(CASE WHEN actor_kind='unknown' THEN 1 ELSE 0 END) AS unknown_count " +
+          "FROM work_events WHERE intervention_kind IS NOT NULL GROUP BY work_item_id" +
+          ") interventions ON interventions.work_item_id=work.work_item_id " +
+          "WHERE work.status='completed'",
+      )
+      .get() as Row;
+    const actorRows = this.db
+      .prepare(
+        "SELECT actor_kind,COUNT(*) AS count FROM work_events WHERE intervention_kind IS NOT NULL GROUP BY actor_kind",
+      )
+      .all() as Row[];
+    const kindRows = this.db
+      .prepare(
+        "SELECT intervention_kind,COUNT(*) AS count FROM work_events WHERE intervention_kind IS NOT NULL GROUP BY intervention_kind",
+      )
+      .all() as Row[];
+    const byActorKind = { human: 0, agent: 0, system: 0, external: 0, unknown: 0 };
+    for (const row of actorRows) {
+      const kind = String(row.actor_kind) as keyof typeof byActorKind;
+      if (Object.hasOwn(byActorKind, kind)) byActorKind[kind] = Number(row.count);
+    }
+    const byKind = Object.fromEntries(
+      kindRows
+        .map((row): [string, number] => [String(row.intervention_kind), Number(row.count)])
+        .sort(([left], [right]) => left.localeCompare(right)),
+    );
+    const statusCounts = this.db
+      .prepare("SELECT status,COUNT(*) AS count FROM work_items GROUP BY status")
+      .all() as Row[];
+    const workItemsByStatus: Record<WorkStatus, number> = {
+      queued: 0,
+      running: 0,
+      blocked: 0,
+      waiting_review: 0,
+      rework: 0,
+      completed: 0,
+      failed: 0,
+      cancelled: 0,
+    };
+    for (const row of statusCounts) {
+      const status = String(row.status) as WorkStatus;
+      if (Object.hasOwn(workItemsByStatus, status)) workItemsByStatus[status] = Number(row.count);
+    }
+    const reviewReworkDecisionCount = Number(
+      (this.db.prepare("SELECT COUNT(*) AS count FROM work_review_decisions WHERE decision='rework'").get() as Row)
+        .count ?? 0,
+    );
+    const completedWorkItems = Number(completion.completed_work_items ?? 0);
+    const autonomousCompletedWorkItems = Number(completion.autonomous_completed ?? 0);
+    const humanAssistedCompletedWorkItems = Number(completion.human_assisted_completed ?? 0);
+    const unknownAttributionCompletedWorkItems = Number(completion.unknown_completed ?? 0);
+    const partiallyAttributedHumanAssistedCompletedWorkItems = Number(
+      completion.partially_attributed_human_assisted ?? 0,
+    );
+    const fullyAttributedCompletedWorkItems = Number(completion.fully_attributed ?? 0);
+    const classifiedCompletedWorkItems = autonomousCompletedWorkItems + humanAssistedCompletedWorkItems;
+    const totalInterventions = Object.values(byActorKind).reduce((total, count) => total + count, 0);
+    return {
+      semantics: "observed_only" as const,
+      completion: {
+        completedWorkItems,
+        autonomousCompletedWorkItems,
+        humanAssistedCompletedWorkItems,
+        unknownAttributionCompletedWorkItems,
+        partiallyAttributedHumanAssistedCompletedWorkItems,
+        fullyAttributedCompletedWorkItems,
+        classifiedCompletedWorkItems,
+        autonomousCompletionRate:
+          classifiedCompletedWorkItems > 0 ? autonomousCompletedWorkItems / classifiedCompletedWorkItems : null,
+        humanAssistedCompletionRate:
+          classifiedCompletedWorkItems > 0 ? humanAssistedCompletedWorkItems / classifiedCompletedWorkItems : null,
+        attributionCoverageRate: completedWorkItems > 0 ? fullyAttributedCompletedWorkItems / completedWorkItems : null,
+        classificationCoverageRate: completedWorkItems > 0 ? classifiedCompletedWorkItems / completedWorkItems : null,
+      },
+      interventions: { total: totalInterventions, byActorKind, byKind },
+      operations: {
+        workItemsByStatus,
+        reviewReworkDecisionCount,
+        stallDiagnostics: {
+          available: false as const,
+          reason: "aggregate_stall_count_requires_current_per-WorkItem_DAG_progress_diagnostics",
+        },
+      },
+    };
+  }
+
+  adminListDagArtifacts(input: { limit?: number; offset?: number; q?: string } = {}) {
+    const limit = Math.max(1, Math.min(100, Math.floor(input.limit ?? 50)));
+    const offset = Math.max(0, Math.floor(input.offset ?? 0));
+    const query = input.q?.trim();
+    const where = query
+      ? " WHERE a.artifact_id LIKE ? OR a.artifact_type LIKE ? OR a.artifact_ref LIKE ? OR a.work_item_id LIKE ? OR w.title LIKE ?"
+      : "";
+    const params = query ? (Array(5).fill("%" + query + "%") as string[]) : [];
+    const totalRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS total FROM work_dag_artifacts a JOIN work_items w ON w.work_item_id=a.work_item_id" + where,
+      )
+      .get(...params) as Row;
+    const rows = this.db
+      .prepare(
+        "SELECT a.*,w.title AS work_title,w.status AS work_status FROM work_dag_artifacts a JOIN work_items w ON w.work_item_id=a.work_item_id" +
+          where +
+          " ORDER BY a.created_at DESC,a.artifact_id DESC LIMIT ? OFFSET ?",
+      )
+      .all(...params, limit, offset) as Row[];
+    const items = rows.map((row) => ({
+      artifactId: String(row.artifact_id),
+      workItemId: String(row.work_item_id),
+      workTitle: String(row.work_title),
+      workStatus: String(row.work_status),
+      type: String(row.artifact_type),
+      ref: String(row.artifact_ref),
+      subjectRevision: row.subject_revision == null ? null : String(row.subject_revision),
+      resourceIdentity: row.resource_identity == null ? null : String(row.resource_identity),
+      sourceExecutionId: String(row.source_execution_id),
+      contractVersion: String(row.contract_version ?? ""),
+      contractDigest: String(row.contract_digest ?? ""),
+      requirementSemanticsDigest: String(row.requirement_semantics_digest ?? ""),
+      relevantPolicyDigest: String(row.relevant_policy_digest ?? ""),
+      createdAt: Number(row.created_at),
+    }));
+    return { items, total: Number(totalRow.total ?? 0), limit, offset };
+  }
+
+  adminListWorkItems(
+    input: { limit?: number; offset?: number; status?: WorkStatus; statuses?: readonly WorkStatus[]; q?: string } = {},
+  ): {
     items: WorkItemRecord[];
     total: number;
     limit: number;
@@ -4720,10 +5139,17 @@ export class WorkOrchestrationStore {
     const offset = Math.max(0, Math.floor(input.offset ?? 0));
     const where: string[] = [];
     const params: Array<string | number> = [];
+    if (input.status && input.statuses) throw new Error("INVALID_WORK_STATUS_FILTER");
     if (input.status) {
       if (!WORK_STATUSES.has(input.status)) throw new Error("INVALID_WORK_STATUS");
       where.push("status=?");
       params.push(input.status);
+    } else if (input.statuses) {
+      if (!input.statuses.length || input.statuses.some((status) => !WORK_STATUSES.has(status))) {
+        throw new Error("INVALID_WORK_STATUS");
+      }
+      where.push("status IN (" + input.statuses.map(() => "?").join(",") + ")");
+      params.push(...input.statuses);
     }
     const q = input.q?.trim();
     if (q) {
@@ -4770,6 +5196,278 @@ export class WorkOrchestrationStore {
         .prepare("SELECT * FROM work_approvals WHERE work_item_id=? ORDER BY created_at,approval_id")
         .all(workItemId) as Row[]
     ).map((row) => this.fromApprovalRow(row));
+  }
+
+  createWorkDesignDraft(
+    workItemId: string,
+    principalId: string,
+    scope: string,
+    expectedWorkRevision: number,
+    title: string,
+    content: string,
+    now = Date.now(),
+  ): WorkDesignDraftRecord {
+    const normalizedTitle = title.trim();
+    if (
+      !normalizedTitle ||
+      normalizedTitle.length > 200 ||
+      Buffer.byteLength(content, "utf8") > MAX_WORK_DESIGN_DRAFT_BYTES
+    ) {
+      throw new Error("INVALID_WORK_DESIGN_DRAFT");
+    }
+    if (!Number.isSafeInteger(expectedWorkRevision) || expectedWorkRevision < 0) {
+      throw new Error("INVALID_WORK_DESIGN_DRAFT_REVISION");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const work = this.getWork(workItemId, principalId, scope);
+      if (work.stateRevision !== expectedWorkRevision) throw new Error("STALE_WORK_REVISION");
+      const count = this.db
+        .prepare("SELECT COUNT(*) AS count FROM work_design_drafts WHERE work_item_id=?")
+        .get(workItemId) as Row;
+      if (Number(count.count) >= MAX_WORK_DESIGN_DRAFTS_PER_WORK) throw new Error("WORK_DESIGN_DRAFT_LIMIT_REACHED");
+      const draftId = randomUUID();
+      const contentDigest = stableDigest(content);
+      this.db
+        .prepare(
+          "INSERT INTO work_design_drafts(draft_id,work_item_id,principal_id,scope,title,current_version,created_at,updated_at) VALUES(?,?,?,?,?,1,?,?)",
+        )
+        .run(draftId, workItemId, principalId, scope, normalizedTitle, now, now);
+      this.db
+        .prepare(
+          "INSERT INTO work_design_draft_revisions(draft_id,version,content,content_digest,created_at) VALUES(?,1,?,?,?)",
+        )
+        .run(draftId, content, contentDigest, now);
+      this.db.exec("COMMIT");
+      return {
+        draftId,
+        workItemId,
+        principalId,
+        scope,
+        title: normalizedTitle,
+        currentVersion: 1,
+        createdAt: now,
+        updatedAt: now,
+        content,
+        contentDigest,
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  listWorkDesignDrafts(workItemId: string, principalId: string, scope: string): WorkDesignDraftRecord[] {
+    this.getWork(workItemId, principalId, scope);
+    const rows = this.db
+      .prepare(
+        "SELECT d.*,r.content,r.content_digest FROM work_design_drafts d JOIN work_design_draft_revisions r ON r.draft_id=d.draft_id AND r.version=d.current_version WHERE d.work_item_id=? AND d.principal_id=? AND d.scope=? ORDER BY d.updated_at DESC,d.draft_id",
+      )
+      .all(workItemId, principalId, scope) as Row[];
+    return rows.map((row) => this.fromWorkDesignDraftRow(row));
+  }
+
+  getWorkDesignDraft(
+    workItemId: string,
+    draftId: string,
+    principalId: string,
+    scope: string,
+    version?: number,
+  ): WorkDesignDraftRecord {
+    this.getWork(workItemId, principalId, scope);
+    const row = this.db
+      .prepare(
+        "SELECT d.*,r.content,r.content_digest FROM work_design_drafts d JOIN work_design_draft_revisions r ON r.draft_id=d.draft_id AND r.version=COALESCE(?,d.current_version) WHERE d.work_item_id=? AND d.draft_id=? AND d.principal_id=? AND d.scope=?",
+      )
+      .get(version ?? null, workItemId, draftId, principalId, scope) as Row | undefined;
+    if (!row) throw new Error("WORK_DESIGN_DRAFT_NOT_FOUND");
+    return this.fromWorkDesignDraftRow(row);
+  }
+
+  listWorkDesignDraftRevisions(
+    workItemId: string,
+    draftId: string,
+    principalId: string,
+    scope: string,
+  ): WorkDesignDraftRevisionRecord[] {
+    this.getWorkDesignDraft(workItemId, draftId, principalId, scope);
+    return (
+      this.db
+        .prepare(
+          "SELECT r.draft_id,r.version,r.content,r.content_digest,r.created_at FROM work_design_draft_revisions r JOIN work_design_drafts d ON d.draft_id=r.draft_id WHERE d.work_item_id=? AND d.draft_id=? AND d.principal_id=? AND d.scope=? ORDER BY r.version",
+        )
+        .all(workItemId, draftId, principalId, scope) as Row[]
+    ).map((row) => ({
+      draftId: String(row.draft_id),
+      version: Number(row.version),
+      content: String(row.content),
+      contentDigest: String(row.content_digest),
+      createdAt: Number(row.created_at),
+    }));
+  }
+
+  updateWorkDesignDraft(
+    workItemId: string,
+    draftId: string,
+    principalId: string,
+    scope: string,
+    expectedWorkRevision: number,
+    expectedDraftVersion: number,
+    title: string,
+    content: string,
+    now = Date.now(),
+  ): WorkDesignDraftRecord {
+    const normalizedTitle = title.trim();
+    if (
+      !normalizedTitle ||
+      normalizedTitle.length > 200 ||
+      Buffer.byteLength(content, "utf8") > MAX_WORK_DESIGN_DRAFT_BYTES
+    ) {
+      throw new Error("INVALID_WORK_DESIGN_DRAFT");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const work = this.getWork(workItemId, principalId, scope);
+      if (work.stateRevision !== expectedWorkRevision) throw new Error("STALE_WORK_REVISION");
+      const current = this.getWorkDesignDraft(workItemId, draftId, principalId, scope);
+      if (current.currentVersion !== expectedDraftVersion) throw new Error("STALE_WORK_DESIGN_DRAFT_VERSION");
+      const nextVersion = expectedDraftVersion + 1;
+      this.db
+        .prepare(
+          "INSERT INTO work_design_draft_revisions(draft_id,version,content,content_digest,created_at) VALUES(?,?,?,?,?)",
+        )
+        .run(draftId, nextVersion, content, stableDigest(content), now);
+      const changed = this.db
+        .prepare(
+          "UPDATE work_design_drafts SET title=?,current_version=?,updated_at=? WHERE draft_id=? AND current_version=?",
+        )
+        .run(normalizedTitle, nextVersion, now, draftId, expectedDraftVersion);
+      if (changed.changes !== 1) throw new Error("STALE_WORK_DESIGN_DRAFT_VERSION");
+      this.db.exec("COMMIT");
+      return this.getWorkDesignDraft(workItemId, draftId, principalId, scope);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  createWorkRequirementAssistantProposal(
+    proposal: Omit<WorkRequirementAssistantProposalRecord, "status" | "createdAt">,
+    now = Date.now(),
+  ): WorkRequirementAssistantProposalRecord {
+    const requirements = normalizeWorkRequirements(proposal.requirements);
+    const unresolved = normalizeUnresolvedWorkRequirements(proposal.unresolved);
+    if (
+      requirements.some((requirement) => requirement.source !== "user") ||
+      unresolved.some((requirement) => requirement.source !== "user") ||
+      proposal.clarificationQuestions.length > 200 ||
+      proposal.clarificationQuestions.some((question) => typeof question !== "string" || question.length > 2000)
+    ) {
+      throw new Error("INVALID_WORK_REQUIREMENT_ASSISTANT_PROPOSAL");
+    }
+    const work = this.getWorkInternal(proposal.workItemId);
+    if (
+      work.stateRevision !== proposal.expectedWorkRevision ||
+      work.currentRequirementRevision !== proposal.expectedRequirementRevision
+    ) {
+      throw new Error("STALE_REQUIREMENT_ASSISTANT_PROPOSAL");
+    }
+    const draft = this.db
+      .prepare("SELECT current_version FROM work_design_drafts WHERE draft_id=? AND work_item_id=?")
+      .get(proposal.draftId, proposal.workItemId) as Row | undefined;
+    if (!draft || Number(draft.current_version) < proposal.draftVersion) throw new Error("WORK_DESIGN_DRAFT_NOT_FOUND");
+    const count = this.db
+      .prepare("SELECT COUNT(*) AS count FROM work_requirement_assistant_proposals WHERE work_item_id=?")
+      .get(proposal.workItemId) as Row;
+    if (Number(count.count) >= MAX_WORK_REQUIREMENT_ASSISTANT_PROPOSALS_PER_WORK) {
+      throw new Error("WORK_REQUIREMENT_ASSISTANT_PROPOSAL_LIMIT_REACHED");
+    }
+    this.db
+      .prepare(
+        "INSERT INTO work_requirement_assistant_proposals(proposal_id,work_item_id,draft_id,draft_version,expected_work_revision,expected_requirement_revision,requirements_json,unresolved_json,questions_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,?,'proposed',?)",
+      )
+      .run(
+        proposal.proposalId,
+        proposal.workItemId,
+        proposal.draftId,
+        proposal.draftVersion,
+        proposal.expectedWorkRevision,
+        proposal.expectedRequirementRevision,
+        JSON.stringify(requirements),
+        JSON.stringify(unresolved),
+        JSON.stringify(proposal.clarificationQuestions),
+        now,
+      );
+    return { ...proposal, requirements, unresolved, status: "proposed", createdAt: now };
+  }
+
+  getWorkRequirementAssistantProposal(
+    workItemId: string,
+    proposalId: string,
+    principalId: string,
+    scope: string,
+  ): WorkRequirementAssistantProposalRecord {
+    this.getWork(workItemId, principalId, scope);
+    const row = this.db
+      .prepare("SELECT * FROM work_requirement_assistant_proposals WHERE work_item_id=? AND proposal_id=?")
+      .get(workItemId, proposalId) as Row | undefined;
+    if (!row) throw new Error("WORK_REQUIREMENT_ASSISTANT_PROPOSAL_NOT_FOUND");
+    return {
+      proposalId: String(row.proposal_id),
+      workItemId: String(row.work_item_id),
+      draftId: String(row.draft_id),
+      draftVersion: Number(row.draft_version),
+      expectedWorkRevision: Number(row.expected_work_revision),
+      expectedRequirementRevision: Number(row.expected_requirement_revision),
+      requirements: JSON.parse(String(row.requirements_json)) as WorkRequirement[],
+      unresolved: JSON.parse(String(row.unresolved_json)) as UnresolvedWorkRequirement[],
+      clarificationQuestions: JSON.parse(String(row.questions_json)) as string[],
+      status: String(row.status) as WorkRequirementAssistantProposalRecord["status"],
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  updateWorkRequirementAssistantProposal(
+    workItemId: string,
+    proposalId: string,
+    principalId: string,
+    scope: string,
+    requirements: readonly WorkRequirement[],
+    unresolved: readonly UnresolvedWorkRequirement[],
+  ): WorkRequirementAssistantProposalRecord {
+    const current = this.getWorkRequirementAssistantProposal(workItemId, proposalId, principalId, scope);
+    if (current.status !== "proposed") throw new Error("WORK_REQUIREMENT_ASSISTANT_PROPOSAL_NOT_PENDING");
+    const normalizedRequirements = normalizeWorkRequirements(requirements);
+    const normalizedUnresolved = normalizeUnresolvedWorkRequirements(unresolved);
+    if (
+      normalizedRequirements.some((requirement) => requirement.source !== "user") ||
+      normalizedUnresolved.some((requirement) => requirement.source !== "user")
+    ) {
+      throw new Error("INVALID_WORK_REQUIREMENT_ASSISTANT_PROPOSAL");
+    }
+    const changed = this.db
+      .prepare(
+        "UPDATE work_requirement_assistant_proposals SET requirements_json=?,unresolved_json=? WHERE proposal_id=? AND status='proposed'",
+      )
+      .run(JSON.stringify(normalizedRequirements), JSON.stringify(normalizedUnresolved), proposalId);
+    if (changed.changes !== 1) throw new Error("WORK_REQUIREMENT_ASSISTANT_PROPOSAL_NOT_PENDING");
+    return this.getWorkRequirementAssistantProposal(workItemId, proposalId, principalId, scope);
+  }
+
+  markWorkRequirementAssistantProposal(
+    workItemId: string,
+    proposalId: string,
+    principalId: string,
+    scope: string,
+    status: "applied" | "stale",
+  ): void {
+    this.getWork(workItemId, principalId, scope);
+    const result = this.db
+      .prepare(
+        "UPDATE work_requirement_assistant_proposals SET status=? WHERE work_item_id=? AND proposal_id=? AND status='proposed'",
+      )
+      .run(status, workItemId, proposalId);
+    if (result.changes !== 1) throw new Error("WORK_REQUIREMENT_ASSISTANT_PROPOSAL_NOT_PENDING");
   }
 
   getRequirementSnapshot(workItemId: string, revision?: number): RequirementSnapshot {
@@ -4897,6 +5595,7 @@ export class WorkOrchestrationStore {
     resolverVersion = "typed-v1",
     now = Date.now(),
     unresolvedRequirements?: readonly UnresolvedWorkRequirement[],
+    actor?: WorkEventActor,
   ): { work: WorkItemRecord; snapshot: RequirementSnapshot; impact: RequirementUpdateImpact } {
     const normalized = normalizeWorkRequirements(requirements);
     if (this.getWorkInternal(workItemId).currentRequirementRevision === 0) {
@@ -4999,6 +5698,8 @@ export class WorkOrchestrationStore {
           removedRequiredObligationIds: impact.removedRequiredObligationIds,
         }),
         now,
+        actor,
+        actor ? { kind: "user_update" } : undefined,
       );
       const row = this.db.prepare("SELECT * FROM work_items WHERE work_item_id=?").get(workItemId) as Row;
       this.db.exec("COMMIT");
@@ -5196,7 +5897,7 @@ export class WorkOrchestrationStore {
     expectedWorkRevision: number,
     reason: string,
     now = Date.now(),
-    options: { deploymentId?: string } = {},
+    options: { deploymentId?: string; actor?: WorkEventActor } = {},
   ): WorkDagReplanRequestRecord {
     const normalizedReason = requiredText(reason, 2_000);
     const deploymentId = options.deploymentId === undefined ? null : requiredText(options.deploymentId, 100);
@@ -5257,6 +5958,8 @@ export class WorkOrchestrationStore {
           ...(deploymentId ? { deploymentId } : {}),
         }),
         now,
+        options.actor,
+        options.actor ? { kind: "manual_replan", ref: requestId } : undefined,
       );
       if (rerunRevision) {
         const startingStateRevision = Number(rerunRevision[1]);
@@ -6095,9 +6798,12 @@ export class WorkOrchestrationStore {
       reasonCode: string;
       graph: DagGraph;
       policyContext?: WorkDagPolicyContext;
+      guidance?: PlannerGuidanceMetadata;
     },
     now = Date.now(),
   ): WorkDagProposalRecord {
+    if (input.guidance) validatePlannerGuidanceSelection(input.guidance.snapshot, input.guidance.selection);
+    const guidanceJson = input.guidance ? JSON.stringify(input.guidance) : null;
     const plannerIdentity = requiredText(input.plannerIdentity, 200);
     const plannerVersion = requiredText(input.plannerVersion, 200);
     const reasonCode = requiredText(input.reasonCode, 200);
@@ -6109,7 +6815,7 @@ export class WorkOrchestrationStore {
       const currentInput = this.getDagPlannerInput(input.workItemId);
       this.db
         .prepare(
-          "INSERT INTO work_dag_proposals(proposal_id,work_item_id,parent_revision,expected_work_revision,expected_requirement_revision,attempt_id,planner_identity,planner_version,validator_version,planner_input_digest,reason_code,graph_json,status,decision_codes_json,accepted_revision,created_at,decided_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'proposed','[]',NULL,?,NULL)",
+          "INSERT INTO work_dag_proposals(proposal_id,work_item_id,parent_revision,expected_work_revision,expected_requirement_revision,attempt_id,planner_identity,planner_version,validator_version,planner_input_digest,reason_code,graph_json,status,decision_codes_json,accepted_revision,created_at,decided_at,guidance_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'proposed','[]',NULL,?,NULL,?)",
         )
         .run(
           proposalId,
@@ -6125,6 +6831,7 @@ export class WorkOrchestrationStore {
           reasonCode,
           JSON.stringify(input.graph),
           now,
+          guidanceJson,
         );
 
       const finish = (
@@ -6205,6 +6912,18 @@ export class WorkOrchestrationStore {
       });
       const validationCodes: string[] = [];
       if (current.orchestrationEngine !== "dynamic-dag") validationCodes.push("PLAN_DYNAMIC_DAG_NOT_ENABLED");
+      const isReworkPlan = reasonCode === "review_rework" || current.status === "rework";
+      const requiresWorkspaceRepair =
+        workflow.definition.change?.mode === "code_change" ||
+        workflow.definition.change?.mode === "conditional_code_change";
+      // A review-rework Attempt must own a fresh Agent execution/result before its
+      // verification/review/publication nodes can bind to that Attempt's workspace.
+      if (
+        isReworkPlan &&
+        !input.graph.nodes.some((node) => node.kind === "agent" && (!requiresWorkspaceRepair || node.mutates))
+      ) {
+        validationCodes.push("PLAN_REWORK_AGENT_REQUIRED");
+      }
       if (
         !policyContextBound ||
         !suppliedPolicyContextMatches ||
@@ -6294,7 +7013,7 @@ export class WorkOrchestrationStore {
       const nextRevision = current.currentDagRevision + 1;
       this.db
         .prepare(
-          "INSERT INTO work_dag_revisions(work_item_id,revision,parent_revision,attempt_id,planner_identity,planner_version,validator_version,policy_revision,requirement_revision,reason_code,planner_input_digest,graph_json,semantic_digest,output_contract_snapshot_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          "INSERT INTO work_dag_revisions(work_item_id,revision,parent_revision,attempt_id,planner_identity,planner_version,validator_version,policy_revision,requirement_revision,reason_code,planner_input_digest,graph_json,semantic_digest,output_contract_snapshot_json,created_at,guidance_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )
         .run(
           input.workItemId,
@@ -6312,6 +7031,7 @@ export class WorkOrchestrationStore {
           semanticDigest,
           JSON.stringify(outputContractSnapshot),
           now,
+          guidanceJson,
         );
 
       const newNodes = input.graph.nodes.filter((node) => !previousNodes.has(node.id));
@@ -7277,6 +7997,7 @@ export class WorkOrchestrationStore {
     reason: string,
     now = Date.now(),
     expectedWorkRevision?: number,
+    actor?: WorkEventActor,
   ): WorkDagNodeExecutionRecord {
     const normalizedReason = requiredText(reason, 2_000);
     if (!normalizedReason) throw new Error("INVALID_DAG_RESULT");
@@ -7330,12 +8051,54 @@ export class WorkOrchestrationStore {
       const updated = this.db
         .prepare("SELECT * FROM work_dag_executions WHERE node_execution_id=?")
         .get(nodeExecutionId) as Row;
+      this.event(
+        execution.workItemId,
+        null,
+        "dag.node_unknown_resolved",
+        JSON.stringify({ nodeExecutionId, nodeId: execution.nodeId, outcome: state, reason: normalizedReason }),
+        now,
+        actor,
+        actor ? { kind: "manual_resolution", ref: nodeExecutionId } : undefined,
+      );
       this.db.exec("COMMIT");
       return this.fromDagExecutionRow(updated);
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  recordDagPlannerRecovery(
+    workItemId: string,
+    mode: "repair" | "seed_fallback" | "sop_fallback",
+    plannerIdentity: string,
+    plannerVersion: string,
+    failureCodes: readonly string[],
+    now = Date.now(),
+  ): void {
+    const identity = requiredText(plannerIdentity, 200);
+    const version = requiredText(plannerVersion, 200);
+    if (mode !== "repair" && mode !== "seed_fallback" && mode !== "sop_fallback") {
+      throw new Error("INVALID_PLANNER_RECOVERY");
+    }
+    if (
+      !identity ||
+      !version ||
+      !Array.isArray(failureCodes) ||
+      failureCodes.length === 0 ||
+      failureCodes.length > 32 ||
+      failureCodes.some((code) => typeof code !== "string" || !/^[A-Z0-9_]{1,100}$/.test(code))
+    ) {
+      throw new Error("INVALID_PLANNER_RECOVERY");
+    }
+    const work = this.getWorkInternal(workItemId);
+    this.event(
+      workItemId,
+      work.activeWorkAttemptId,
+      "dag.planner_recovered",
+      JSON.stringify({ mode, plannerIdentity: identity, plannerVersion: version, failureCodes: [...failureCodes] }),
+      now,
+    );
   }
 
   recordDagPlannerFailure(
@@ -7480,7 +8243,9 @@ export class WorkOrchestrationStore {
     correlationKey: string,
     expiresAt: number | null,
     now = Date.now(),
+    condition: DagWaitCondition | null = null,
   ): WorkDagWaitRecord {
+    if (condition !== null && !isDagWaitCondition(condition)) throw new Error("INVALID_DAG_WAIT_CONDITION");
     const cap = requiredText(capability, 200);
     const correlation = requiredText(correlationKey, 500);
     if (!cap || !correlation || (expiresAt !== null && (!Number.isSafeInteger(expiresAt) || expiresAt <= now))) {
@@ -7492,9 +8257,27 @@ export class WorkOrchestrationStore {
     if (!executionRow) throw new Error("DAG_EXECUTION_NOT_FOUND");
     const execution = this.fromDagExecutionRow(executionRow);
     if (execution.state !== "running") throw new Error("DAG_WAIT_EXECUTION_NOT_RUNNING");
+    const work = this.getWorkInternal(execution.workItemId);
+    if (condition?.kind === "source_state" && (!work.sourceType || !work.sourceScope || !work.sourceRef)) {
+      throw new Error("DAG_WAIT_SOURCE_NOT_BOUND");
+    }
+    if (condition?.kind === "node_succeeded") {
+      const revision = this.getDagRevision(execution.workItemId, work.currentDagRevision);
+      if (condition.nodeId === execution.nodeId || !revision.graph.nodes.some((node) => node.id === condition.nodeId)) {
+        throw new Error("DAG_WAIT_NODE_NOT_FOUND");
+      }
+    }
+    if (condition?.kind === "approval_recorded" && !work.currentSubjectRevision) {
+      throw new Error("DAG_WAIT_SUBJECT_REQUIRED");
+    }
     const existing = this.getDagWaitByExecution(nodeExecutionId);
     if (existing) {
-      if (existing.capability !== cap || existing.correlationKey !== correlation || existing.expiresAt !== expiresAt) {
+      if (
+        existing.capability !== cap ||
+        existing.correlationKey !== correlation ||
+        existing.expiresAt !== expiresAt ||
+        stableDigest(existing.condition) !== stableDigest(condition)
+      ) {
         throw new Error("DAG_WAIT_IDEMPOTENCY_CONFLICT");
       }
       return existing;
@@ -7502,14 +8285,59 @@ export class WorkOrchestrationStore {
     const waitId = randomUUID();
     this.db
       .prepare(
-        "INSERT INTO work_dag_waits(wait_id,work_item_id,node_execution_id,correlation_key,capability,state,expires_at,signal_event_id,signal_digest,signal_payload_json,created_at,updated_at) VALUES(?,?,?,?,?,'waiting',?,NULL,NULL,NULL,?,?)",
+        "INSERT INTO work_dag_waits(wait_id,work_item_id,node_execution_id,correlation_key,capability,condition_json,state,expires_at,signal_event_id,signal_digest,signal_payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?,'waiting',?,NULL,NULL,NULL,?,?)",
       )
-      .run(waitId, execution.workItemId, nodeExecutionId, correlation, cap, expiresAt, now, now);
+      .run(
+        waitId,
+        execution.workItemId,
+        nodeExecutionId,
+        correlation,
+        cap,
+        condition === null ? null : JSON.stringify(condition),
+        expiresAt,
+        now,
+        now,
+      );
     const row = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(waitId) as Row;
     return this.fromDagWaitRow(row);
   }
 
-  signalDagWait(correlationKey: string, payload: unknown, eventId: string, now = Date.now()): WorkDagWaitRecord {
+  private expireDagWaitInTransaction(wait: WorkDagWaitRecord, now: number): WorkDagWaitRecord {
+    if (wait.state === "waiting" && wait.expiresAt !== null && wait.expiresAt <= now) {
+      const changed = this.db
+        .prepare(
+          "UPDATE work_dag_waits SET state='expired',updated_at=? WHERE wait_id=? AND state='waiting' AND expires_at<=?",
+        )
+        .run(now, wait.waitId, now);
+      if (changed.changes === 1) {
+        this.event(
+          wait.workItemId,
+          null,
+          "wait.escalated",
+          JSON.stringify({
+            waitId: wait.waitId,
+            nodeExecutionId: wait.nodeExecutionId,
+            capability: wait.capability,
+            conditionKind: wait.condition?.kind ?? "external_callback",
+            reason: "WAIT_EXPIRED",
+            reasonCode: "WAIT_EXPIRED",
+            action: "review_or_replan",
+          }),
+          now,
+        );
+      }
+    }
+    const row = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(wait.waitId) as Row;
+    return this.fromDagWaitRow(row);
+  }
+
+  signalDagWait(
+    correlationKey: string,
+    payload: unknown,
+    eventId: string,
+    now = Date.now(),
+    actor?: WorkEventActor,
+  ): WorkDagWaitRecord {
     const correlation = requiredText(correlationKey, 500);
     const event = requiredText(eventId, 300);
     if (!correlation || !event) throw new Error("INVALID_DAG_WAIT_SIGNAL");
@@ -7518,28 +8346,41 @@ export class WorkOrchestrationStore {
     const digest = stableDigest(payload ?? null);
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const replay = this.db
-        .prepare("SELECT correlation_key,payload_digest FROM work_dag_wait_events WHERE event_id=?")
-        .get(event) as { correlation_key?: string; payload_digest?: string } | undefined;
       const row = this.db
         .prepare(
           "SELECT * FROM work_dag_waits WHERE correlation_key=? ORDER BY CASE state WHEN 'waiting' THEN 0 ELSE 1 END,created_at DESC LIMIT 1",
         )
         .get(correlation) as Row | undefined;
       if (!row) throw new Error("DAG_WAIT_NOT_FOUND");
+      let wait = this.fromDagWaitRow(row);
+      if (wait.state === "waiting" && wait.expiresAt !== null && wait.expiresAt <= now) {
+        wait = this.expireDagWaitInTransaction(wait, now);
+      }
+      const replay = this.db
+        .prepare("SELECT correlation_key,payload_digest FROM work_dag_wait_events WHERE event_id=?")
+        .get(event) as { correlation_key?: string; payload_digest?: string } | undefined;
       if (replay) {
         if (replay.correlation_key !== correlation || replay.payload_digest !== digest)
           throw new Error("DAG_WAIT_SIGNAL_CONFLICT");
         this.db.exec("COMMIT");
-        return this.fromDagWaitRow(row);
+        return wait;
       }
-      const wait = this.fromDagWaitRow(row);
       const executionRow = this.db
         .prepare("SELECT state FROM work_dag_executions WHERE node_execution_id=?")
         .get(wait.nodeExecutionId) as { state?: string } | undefined;
       const work = this.getWorkInternal(wait.workItemId);
+      const typedCondition = wait.condition !== null && wait.condition.kind !== "external_callback";
+      if (typedCondition && wait.state === "expired") {
+        const expiredRow = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(wait.waitId) as Row;
+        this.db.exec("COMMIT");
+        return this.fromDagWaitRow(expiredRow);
+      }
+      if (typedCondition) throw new Error("DAG_WAIT_CONDITION_NOT_MET");
       const canSignal =
-        wait.state === "waiting" && executionRow?.state === "running" && !TERMINAL_WORK_STATUSES.has(work.status);
+        wait.state === "waiting" &&
+        executionRow?.state === "running" &&
+        !TERMINAL_WORK_STATUSES.has(work.status) &&
+        (wait.expiresAt === null || wait.expiresAt > now);
       this.db
         .prepare(
           "INSERT INTO work_dag_wait_events(event_id,correlation_key,payload_digest,payload_json,disposition,created_at) VALUES(?,?,?,?,?,?)",
@@ -7548,9 +8389,71 @@ export class WorkOrchestrationStore {
       if (canSignal) {
         this.db
           .prepare(
-            "UPDATE work_dag_waits SET state='signaled',signal_event_id=?,signal_digest=?,signal_payload_json=?,updated_at=? WHERE wait_id=? AND state='waiting'",
+            "UPDATE work_dag_waits SET state='signaled',signal_event_id=?,signal_digest=?,signal_payload_json=?,updated_at=? WHERE wait_id=? AND state='waiting' AND (expires_at IS NULL OR expires_at>?)",
           )
-          .run(event, digest, payloadJson, now, wait.waitId);
+          .run(event, digest, payloadJson, now, wait.waitId, now);
+      }
+      const updated = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(wait.waitId) as Row;
+      if (canSignal) {
+        this.event(
+          wait.workItemId,
+          null,
+          "dag.wait_signaled",
+          JSON.stringify({ waitId: wait.waitId, correlationKey: correlation, eventId: event }),
+          now,
+          actor,
+          actor ? { kind: "external_signal", ref: event } : undefined,
+        );
+      }
+      this.db.exec("COMMIT");
+      return this.fromDagWaitRow(updated);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /** Resolve a typed condition from durable WorkItem state; external signals cannot call this path. */
+  resolveDagWaitCondition(waitId: string, payload: unknown, now = Date.now()): WorkDagWaitRecord {
+    const id = requiredText(waitId, 100);
+    if (!id) throw new Error("INVALID_DAG_WAIT");
+    const payloadJson = JSON.stringify(payload ?? null);
+    if (Buffer.byteLength(payloadJson, "utf8") > 64 * 1024) throw new Error("INVALID_DAG_WAIT");
+    const digest = stableDigest(payload ?? null);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(id) as Row | undefined;
+      if (!row) throw new Error("DAG_WAIT_NOT_FOUND");
+      let wait = this.fromDagWaitRow(row);
+      if (!wait.condition || wait.condition.kind === "external_callback")
+        throw new Error("DAG_WAIT_TYPED_CONDITION_REQUIRED");
+      if (wait.state === "waiting" && wait.expiresAt !== null && wait.expiresAt <= now) {
+        wait = this.expireDagWaitInTransaction(wait, now);
+        this.db.exec("COMMIT");
+        return wait;
+      }
+      if (wait.state !== "waiting") {
+        this.db.exec("COMMIT");
+        return wait;
+      }
+      const changed = this.db
+        .prepare(
+          "UPDATE work_dag_waits SET state='signaled',signal_event_id=?,signal_digest=?,signal_payload_json=?,updated_at=? WHERE wait_id=? AND state='waiting' AND (expires_at IS NULL OR expires_at>?)",
+        )
+        .run("condition:" + wait.waitId, digest, payloadJson, now, wait.waitId, now);
+      if (changed.changes === 1) {
+        this.event(
+          wait.workItemId,
+          null,
+          "wait.condition_satisfied",
+          JSON.stringify({
+            waitId: wait.waitId,
+            nodeExecutionId: wait.nodeExecutionId,
+            capability: wait.capability,
+            conditionKind: wait.condition.kind,
+          }),
+          now,
+        );
       }
       const updated = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(wait.waitId) as Row;
       this.db.exec("COMMIT");
@@ -7562,16 +8465,19 @@ export class WorkOrchestrationStore {
   }
 
   expireDagWait(waitId: string, now = Date.now()): WorkDagWaitRecord {
-    const row = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(waitId) as Row | undefined;
-    if (!row) throw new Error("DAG_WAIT_NOT_FOUND");
-    const wait = this.fromDagWaitRow(row);
-    if (wait.state === "waiting" && wait.expiresAt !== null && wait.expiresAt <= now) {
-      this.db
-        .prepare("UPDATE work_dag_waits SET state='expired',updated_at=? WHERE wait_id=? AND state='waiting'")
-        .run(now, waitId);
+    const id = requiredText(waitId, 100);
+    if (!id) throw new Error("INVALID_DAG_WAIT");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(id) as Row | undefined;
+      if (!row) throw new Error("DAG_WAIT_NOT_FOUND");
+      const updated = this.expireDagWaitInTransaction(this.fromDagWaitRow(row), now);
+      this.db.exec("COMMIT");
+      return updated;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
-    const updated = this.db.prepare("SELECT * FROM work_dag_waits WHERE wait_id=?").get(waitId) as Row;
-    return this.fromDagWaitRow(updated);
   }
 
   cancelDagWaits(workItemId: string, now = Date.now()): number {
@@ -8006,10 +8912,25 @@ export class WorkOrchestrationStore {
     eventType: string,
     details: string | null,
     now: number,
+    actor: WorkEventActor = { kind: "unknown", id: null, source: null },
+    intervention?: { kind: WorkInterventionKind; ref?: string },
   ): void {
     this.db
-      .prepare("INSERT INTO work_events(work_item_id,work_attempt_id,event_type,details,created_at) VALUES(?,?,?,?,?)")
-      .run(workItemId, workAttemptId, eventType, details, now);
+      .prepare(
+        "INSERT INTO work_events(work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
+      )
+      .run(
+        workItemId,
+        workAttemptId,
+        eventType,
+        details,
+        actor.kind,
+        actor.id,
+        actor.source,
+        intervention?.kind ?? null,
+        intervention?.ref ?? null,
+        now,
+      );
   }
 
   private fromDagReplanRequestRow(row: Row): WorkDagReplanRequestRecord {
@@ -8027,12 +8948,17 @@ export class WorkOrchestrationStore {
   }
 
   private fromDagWaitRow(row: Row): WorkDagWaitRecord {
+    const parsedCondition = row.condition_json == null ? null : JSON.parse(String(row.condition_json));
+    if (row.condition_json != null && !isDagWaitCondition(parsedCondition)) {
+      throw new Error("INVALID_DAG_WAIT_CONDITION");
+    }
     return {
       waitId: String(row.wait_id),
       workItemId: String(row.work_item_id),
       nodeExecutionId: String(row.node_execution_id),
       correlationKey: String(row.correlation_key),
       capability: String(row.capability),
+      condition: parsedCondition as DagWaitCondition | null,
       state: String(row.state) as WorkDagWaitRecord["state"],
       expiresAt: row.expires_at == null ? null : Number(row.expires_at),
       signalEventId: row.signal_event_id == null ? null : String(row.signal_event_id),
@@ -8058,6 +8984,7 @@ export class WorkOrchestrationStore {
       plannerInputDigest: String(row.planner_input_digest),
       graph: JSON.parse(String(row.graph_json)) as DagGraph,
       semanticDigest: String(row.semantic_digest),
+      guidance: row.guidance_json ? (JSON.parse(String(row.guidance_json)) as WorkDagRevisionRecord["guidance"]) : null,
       outputContractSnapshot: row.output_contract_snapshot_json
         ? (JSON.parse(String(row.output_contract_snapshot_json)) as WorkDagRevisionRecord["outputContractSnapshot"])
         : null,
@@ -8080,6 +9007,7 @@ export class WorkOrchestrationStore {
       reasonCode: String(row.reason_code),
       graph: JSON.parse(String(row.graph_json)) as DagGraph,
       status: String(row.status) as WorkDagProposalRecord["status"],
+      guidance: row.guidance_json ? (JSON.parse(String(row.guidance_json)) as WorkDagProposalRecord["guidance"]) : null,
       decisionCodes: JSON.parse(String(row.decision_codes_json)) as string[],
       acceptedRevision: row.accepted_revision == null ? null : Number(row.accepted_revision),
       createdAt: Number(row.created_at),
@@ -8234,6 +9162,20 @@ export class WorkOrchestrationStore {
       decision: String(row.decision) as ApprovalDecision,
       stale: Number(row.stale) === 1,
       createdAt: Number(row.created_at),
+    };
+  }
+  private fromWorkDesignDraftRow(row: Row): WorkDesignDraftRecord {
+    return {
+      draftId: String(row.draft_id),
+      workItemId: String(row.work_item_id),
+      principalId: String(row.principal_id),
+      scope: String(row.scope),
+      title: String(row.title),
+      currentVersion: Number(row.current_version),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      content: String(row.content),
+      contentDigest: String(row.content_digest),
     };
   }
   private fromRequirementSnapshotRow(row: Row): RequirementSnapshot {

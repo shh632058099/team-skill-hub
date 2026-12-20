@@ -35,6 +35,7 @@ export interface DispatchInput {
   requiredRuntimeProfile?: string;
   requiredWorkspaceAccess?: "read-only" | "read-write";
   preferredBackend?: "claude" | "codex";
+  excludedWorkerId?: string;
 }
 
 export interface AvailableExpert {
@@ -332,6 +333,21 @@ export class ExpertDispatchService {
 
   submitResolved(input: DispatchInput, resolved: ResolvedDispatch): TaskRecord {
     const autoSourceRequestSlot = JSON.stringify(["auto", input.repositoryId ?? null]);
+    const effectiveResolved =
+      input.sourceClient === "work_dag_collaboration" && resolved.deploymentSnapshot?.mcp
+        ? {
+            ...resolved,
+            deploymentSnapshot: {
+              ...resolved.deploymentSnapshot,
+              mcp: {
+                ...resolved.deploymentSnapshot.mcp,
+                allowedTools: resolved.deploymentSnapshot.mcp.allowedTools.filter(
+                  (tool) => tool !== "consult_expert" && tool !== "recall_expert",
+                ),
+              },
+            },
+          }
+        : resolved;
     return this.tasks.submit({
       principalId: input.principalId,
       scope: input.scope,
@@ -354,17 +370,18 @@ export class ExpertDispatchService {
       validationSnapshot: input.validationSnapshot,
       executionKind: input.executionKind,
       executionWorkspaceAccess: input.executionWorkspaceAccess,
+      excludedWorkerId: input.excludedWorkerId,
       problem: input.problem,
-      expertId: resolved.expertId,
-      repositoryId: resolved.repositoryId,
-      selectionMode: resolved.selectionMode,
-      deploymentId: resolved.deploymentId,
+      expertId: effectiveResolved.expertId,
+      repositoryId: effectiveResolved.repositoryId,
+      selectionMode: effectiveResolved.selectionMode,
+      deploymentId: effectiveResolved.deploymentId,
       sourceRequestSlot:
         resolved.selectionMode === "auto"
           ? autoSourceRequestSlot
           : JSON.stringify([resolved.expertId, resolved.repositoryId ?? null, resolved.deploymentId]),
-      schemaVersion: resolved.deploymentSnapshot ? 2 : 1,
-      ...(resolved.deploymentSnapshot ? { deploymentSnapshot: resolved.deploymentSnapshot } : {}),
+      schemaVersion: effectiveResolved.deploymentSnapshot ? 2 : 1,
+      ...(effectiveResolved.deploymentSnapshot ? { deploymentSnapshot: effectiveResolved.deploymentSnapshot } : {}),
     });
   }
 

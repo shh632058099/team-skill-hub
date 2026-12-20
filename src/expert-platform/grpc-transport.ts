@@ -71,6 +71,7 @@ interface ClaimTaskResponse {
   environment_image_digest?: string;
   environment_identity?: string;
   work_item_id?: string;
+  collaboration_context_token?: string;
 }
 interface LeaseRequest {
   worker_id: string;
@@ -436,7 +437,7 @@ export async function startExpertWorkerGrpcServer(
       requireIdentityMatch(authenticatedId, call.request.worker_id);
       requireAuthorized(workers, call.request.worker_id, call.request.capability);
       // ClaimTask is also the idle-worker heartbeat: the runtime polls even when no task is available.
-      workers.recordHeartbeat(call.request.worker_id);
+      workers.recordHeartbeat(call.request.worker_id, Date.now(), call.request.expert_id);
       if (!call.request.expert_id) throw new Error("INVALID_REQUEST");
       let modelConfigJson = "";
       if (options.experts) {
@@ -552,6 +553,7 @@ export async function startExpertWorkerGrpcServer(
                 environment_image_digest: claim.environmentImageDigest ?? "",
                 environment_identity: claim.environmentIdentity ?? "",
                 work_item_id: claim.workItemId ?? "",
+                collaboration_context_token: claim.collaborationToken ?? "",
               };
             })()
           : { has_task: false },
@@ -1384,6 +1386,7 @@ export class ExpertWorkerClient {
         : {}),
       ...(response.workspace_key ? { workspaceKey: response.workspace_key } : {}),
       ...(response.work_item_id ? { workItemId: response.work_item_id } : {}),
+      ...(response.collaboration_context_token ? { collaborationToken: response.collaboration_context_token } : {}),
       ...(Number(response.environment_revision) > 0 &&
       response.environment_image &&
       response.environment_image_digest &&

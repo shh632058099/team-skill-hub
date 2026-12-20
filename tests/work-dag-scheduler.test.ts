@@ -5,6 +5,187 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
+import { WorkDagScheduler, orderReadyDagNodes } from "../src/expert-platform/work-dag-engine.js";
+
+function createReadyWork(
+  store: WorkOrchestrationStore,
+  key: string,
+  scope: string,
+  now: number,
+  priority = 0,
+  graph: DagGraph = {
+    nodes: [
+      {
+        id: "agent",
+        kind: "agent",
+        capability: "analysis",
+        subject: null,
+        resource: "workspace",
+        mutates: false,
+        requirements: [],
+      },
+    ],
+    edges: [],
+  },
+) {
+  const work = store.createOrReuseWork(
+    {
+      principalId: "a",
+      scope,
+      idempotencyKey: key,
+      sourceType: "mcp",
+      title: key,
+      description: "Inspect",
+      workflowId: "investigation",
+      priority,
+    },
+    now,
+  );
+  store.ensureRequirementSnapshot(work.workItemId);
+  const input = store.getDagPlannerInput(work.workItemId);
+  const proposal = store.submitDagProposal(
+    {
+      workItemId: work.workItemId,
+      principalId: "a",
+      scope,
+      expectedWorkRevision: input.frozen.workRevision,
+      expectedDagRevision: input.frozen.dagRevision,
+      expectedRequirementRevision: input.frozen.requirementRevision,
+      plannerIdentity: "p",
+      plannerVersion: "1",
+      plannerInputDigest: input.digest,
+      reasonCode: "initial",
+      graph,
+    },
+    now,
+  );
+  assert.equal(proposal.status, "accepted");
+  return work.workItemId;
+}
+
+test("ready node ordering prefers less active resources without skipping older ready generations", () => {
+  const ready = [
+    { nodeId: "busy", resourceIdentity: "repo:a", createdAt: 20 },
+    { nodeId: "idle", resourceIdentity: "repo:b", createdAt: 20 },
+    { nodeId: "older", resourceIdentity: "repo:a", createdAt: 10 },
+  ];
+  const observations = [
+    { resourceIdentity: "repo:a", state: "running" as const, startedAt: 30, updatedAt: 30 },
+    { resourceIdentity: "repo:b", state: "succeeded" as const, startedAt: 10, updatedAt: 15 },
+  ];
+  assert.deepEqual(orderReadyDagNodes(ready, observations), ["older", "idle", "busy"]);
+  assert.deepEqual(
+    ready.map((n) => n.nodeId),
+    ["busy", "idle", "older"],
+  );
+});
+
+test("unknown external outcomes continue reserving resource load", () => {
+  const ready = [
+    { nodeId: "unknown-busy", resourceIdentity: "repo:a", createdAt: 20 },
+    { nodeId: "idle", resourceIdentity: "repo:b", createdAt: 20 },
+  ];
+  const observations = [
+    { resourceIdentity: "repo:a", state: "external_outcome_unknown", startedAt: null, updatedAt: 30 },
+  ];
+  assert.deepEqual(orderReadyDagNodes(ready, observations), ["idle", "unknown-busy"]);
+});
+
+test("scheduler dispatches only registered ready adapters and keeps explicit preferred-node readiness", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "fair-dispatch-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+  try {
+    const node = (id: string, capability: string) => ({
+      id,
+      kind: "agent" as const,
+      capability,
+      subject: null,
+      resource: "workspace",
+      mutates: false,
+      requirements: [],
+    });
+    const work = createReadyWork(store, "adapters", "s", 100, 0, {
+      nodes: [node("no-adapter", "unavailable"), node("eligible", "available"), node("dependent", "available")],
+      edges: [{ from: "eligible", to: "dependent" }],
+    });
+    const started: string[] = [];
+    const scheduler = new WorkDagScheduler(store, [
+      {
+        kind: "agent",
+        capability: "available",
+        async execute({ node }) {
+          started.push(node.id);
+          return { kind: "deferred", externalRef: "task:" + node.id };
+        },
+      },
+    ]);
+    assert.equal(await scheduler.runOne(work, "a", "s", "worker", 200, undefined, "dependent"), false);
+    assert.equal(await scheduler.runOne(work, "a", "s", "worker", 200), true);
+    assert.deepEqual(started, ["eligible"]);
+    assert.equal(store.listDagExecutions(work).find((e) => e.nodeId === "dependent")?.state, "pending");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bounded priority aging lets old low-priority work catch up over time", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fair-aging-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+  try {
+    const oldLow = createReadyWork(store, "old-low", "tenant-a", 100, 0);
+    const recentHigh = createReadyWork(store, "recent-high", "tenant-a", 200_000, 100);
+    const scheduler = new WorkDagScheduler(store, [
+      {
+        kind: "agent",
+        async execute() {
+          return { kind: "deferred", externalRef: "x" };
+        },
+      },
+    ]);
+    const input = [recentHigh, oldLow];
+    assert.deepEqual(scheduler.orderReconciliationWorkIds(input, 200_100), [recentHigh, oldLow]);
+    assert.deepEqual(scheduler.orderReconciliationWorkIds(input, 6_300_000), [oldLow, recentHigh]);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fair WorkItem scheduling interleaves eligible tenant groups and preserves non-ready slots", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fair-work-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
+  try {
+    const oldA = createReadyWork(store, "a-old", "tenant-a", 100);
+    const newA = createReadyWork(store, "a-new", "tenant-a", 200_000, Number.MAX_SAFE_INTEGER);
+    const b = createReadyWork(store, "b", "tenant-b", 300);
+    const unplanned = store.createOrReuseWork(
+      {
+        principalId: "a",
+        scope: "tenant-a",
+        idempotencyKey: "unplanned",
+        sourceType: "mcp",
+        title: "unplanned",
+        description: "Inspect",
+        workflowId: "investigation",
+      },
+      100,
+    ).workItemId;
+    const scheduler = new WorkDagScheduler(store, [
+      {
+        kind: "agent",
+        async execute() {
+          return { kind: "deferred", externalRef: "x" };
+        },
+      },
+    ]);
+    const ordered = scheduler.orderReconciliationWorkIds([newA, unplanned, oldA, b], 210_000);
+    assert.deepEqual(ordered, [newA, unplanned, b, oldA]);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
 

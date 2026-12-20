@@ -62,6 +62,7 @@ message ClaimTaskResponse {
   string environment_image_digest = 23;
   string environment_identity = 24;
   string work_item_id = 25;
+  string collaboration_context_token = 26;
 }
 
 message LeaseRequest {

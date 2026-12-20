@@ -276,6 +276,11 @@ test("MCP handler prefers an injected app-scoped Expert runtime over opening EXP
     const text = rpc.result?.content?.find((item) => item.type === "text")?.text;
     assert.ok(text);
     assert.equal(JSON.parse(text).work.workItemId, work.workItemId);
+    assert.equal(
+      JSON.parse(text).progressDiagnostics,
+      null,
+      "legacy injected runtimes retain an explicit unavailable diagnostic value",
+    );
     delete process.env.EXPERT_RUNTIME_DB;
     const catalog = await listSkillHubMcpTools(appService, expertRuntime);
     assert.ok(catalog.some((tool) => tool.name === "get_work"));
@@ -553,6 +558,14 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       requirements: [],
     });
     assert.equal(updated.dag.requirementRevision, 3);
+    const requirementEvent = observer
+      .listEvents(workId)
+      .events.find((event) => event.eventType === "requirement.updated");
+    assert.ok(requirementEvent);
+    assert.equal(requirementEvent.actorKind, "unknown");
+    assert.equal(requirementEvent.actorId, "alice");
+    assert.equal(requirementEvent.actorSource, "mcp");
+    assert.equal(requirementEvent.interventionKind, "user_update");
     await assert.rejects(
       () =>
         callMcp(mcpUrl, apiKey, 2005, "update_work_requirements", {
@@ -706,6 +719,12 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       payload: { ready: true },
     });
     assert.equal(signaled.wait.state, "signaled");
+    const waitSignalEvent = observer.listEvents(workId).events.find((event) => event.eventType === "dag.wait_signaled");
+    assert.ok(waitSignalEvent);
+    assert.equal(waitSignalEvent.actorKind, "external");
+    assert.equal(waitSignalEvent.actorId, "alice");
+    assert.equal(waitSignalEvent.actorSource, "mcp_external_signal");
+    assert.equal(waitSignalEvent.interventionKind, "external_signal");
     const replaySignal = await callMcp(mcpUrl, apiKey, 2007, "signal_work_wait", {
       workItemId: workId,
       correlationKey: correlation,
@@ -799,6 +818,14 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       reason: "remote provider confirmed failure",
     });
     assert.equal(resolved.resolvedExecution.state, "failed");
+    const resolutionEvent = observer
+      .listEvents(unknownWorkId)
+      .events.find((event) => event.eventType === "dag.node_unknown_resolved");
+    assert.ok(resolutionEvent);
+    assert.equal(resolutionEvent.actorKind, "unknown");
+    assert.equal(resolutionEvent.actorId, "alice");
+    assert.equal(resolutionEvent.actorSource, "mcp");
+    assert.equal(resolutionEvent.interventionKind, "manual_resolution");
     await assert.rejects(
       () =>
         callMcp(mcpUrl, otherKey, 2011, "resolve_work_dag_unknown", {
@@ -1327,6 +1354,49 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
     });
     assert.ok(Number(baseline.nextEventId) > 0);
     assert.ok(Number(baseline.nextActivityEventId) > 0);
+    const timelinePage = await callMcp(mcpUrl, apiKey, 157, "wait_work", {
+      workItemId: workId,
+      timelineCursor: { workEventId: 0, expertEventId: 0 },
+      timeoutMs: 0,
+      limit: 1,
+    });
+    assert.equal(timelinePage.timeline.events.length, 1);
+    assert.ok(timelinePage.timeline.hasMore);
+    assert.deepEqual(timelinePage.events, []);
+    assert.deepEqual(timelinePage.activityEvents, []);
+    assert.deepEqual(timelinePage.followUp.arguments.timelineCursor, timelinePage.timeline.nextCursor);
+    const timelineRemainder = await callMcp(mcpUrl, apiKey, 158, "wait_work", {
+      workItemId: workId,
+      timelineCursor: timelinePage.timeline.nextCursor,
+      timeoutMs: 0,
+      limit: 100,
+    });
+    const mergedTimeline = [...timelinePage.timeline.events, ...timelineRemainder.timeline.events];
+    assert.ok(mergedTimeline.some((event: { sourceKind: string }) => event.sourceKind === "work"));
+    assert.ok(
+      mergedTimeline.some(
+        (event: { sourceKind: string; expertTaskId: string }) =>
+          event.sourceKind === "expert" && event.expertTaskId === taskId,
+      ),
+    );
+    assert.equal(
+      new Set(
+        mergedTimeline.map(
+          (event: { sourceKind: string; sourceEventId: number }) => event.sourceKind + ":" + event.sourceEventId,
+        ),
+      ).size,
+      mergedTimeline.length,
+    );
+    assert.ok(mergedTimeline.every((event: Record<string, unknown>) => !("details" in event)));
+    await assert.rejects(
+      () =>
+        callMcp(mcpUrl, otherKey, 159, "wait_work", {
+          workItemId: workId,
+          timelineCursor: { workEventId: 0, expertEventId: 0 },
+          timeoutMs: 0,
+        }),
+      /FORBIDDEN|NOT_FOUND/,
+    );
     assert.deepEqual(baseline.followUp, {
       required: true,
       tool: "wait_work",
@@ -1688,6 +1758,22 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
     assert.equal(approvalCompleted.approvals.at(-1).actor, "alice");
     assert.equal(approvalCompleted.approvals.at(-1).role, "developer");
     const approvalStore = new WorkOrchestrationStore(runtimeDb);
+    const reviewEvent = approvalStore
+      .listEvents(approvalSubmission.work.workItemId)
+      .events.find((event) => event.eventType === "review.decided");
+    assert.ok(reviewEvent);
+    assert.equal(reviewEvent.actorKind, "unknown");
+    assert.equal(reviewEvent.actorId, "alice");
+    assert.equal(reviewEvent.actorSource, "mcp");
+    assert.equal(reviewEvent.interventionKind, "review_decision");
+    const approvalEvent = approvalStore
+      .listEvents(approvalSubmission.work.workItemId)
+      .events.find((event) => event.eventType === "approval.decided");
+    assert.ok(approvalEvent);
+    assert.equal(approvalEvent.actorKind, "unknown");
+    assert.equal(approvalEvent.actorId, "alice");
+    assert.equal(approvalEvent.actorSource, "mcp");
+    assert.equal(approvalEvent.interventionKind, "approval_decision");
     const developerApproval = approvalStore.listApprovals(approvalSubmission.work.workItemId).at(-1)!;
     assert.equal(developerApproval.actor, "alice");
     assert.equal(developerApproval.role, "developer");
@@ -2056,7 +2142,27 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
     assert.equal(resumedWork.work.status, "running");
     assert.equal(resumedWork.work.blockedReason, null);
     assert.ok(resumedWork.currentTask?.taskId);
+    const resumeStore = new WorkOrchestrationStore(runtimeDb);
+    const resumeEvent = resumeStore
+      .listEvents(blockedSubmission.work.workItemId)
+      .events.find((event) => event.eventType === "work.resumed");
+    assert.ok(resumeEvent);
+    assert.equal(resumeEvent.actorKind, "unknown");
+    assert.equal(resumeEvent.actorId, "alice");
+    assert.equal(resumeEvent.actorSource, "mcp");
+    assert.equal(resumeEvent.interventionKind, "resume");
+    resumeStore.close();
     await callMcp(mcpUrl, apiKey, 84, "cancel_work", { workItemId: blockedSubmission.work.workItemId });
+    const cancelStore = new WorkOrchestrationStore(runtimeDb);
+    const cancelEvent = cancelStore
+      .listEvents(blockedSubmission.work.workItemId)
+      .events.find((event) => event.eventType === "work_attempt.cancelled");
+    assert.ok(cancelEvent);
+    assert.equal(cancelEvent.actorKind, "unknown");
+    assert.equal(cancelEvent.actorId, "alice");
+    assert.equal(cancelEvent.actorSource, "mcp");
+    assert.equal(cancelEvent.interventionKind, "cancel");
+    cancelStore.close();
 
     const reworkSubmission = await submitWorkAndAdvance(mcpUrl, apiKey, 7, {
       title: "Inspect OTA retry",

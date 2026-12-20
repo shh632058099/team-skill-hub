@@ -1,7 +1,15 @@
+import { normalizeSessionUsage } from "./session-lifecycle.js";
+
 /** Safe bounded activity metadata; visible assistant text may be previewed, never thinking blocks or tool arguments. */
 export type ActivityTool = "Read" | "Glob" | "Grep" | "other";
 export type ActivityKind =
-  "model.started" | "model.active" | "model.output" | "model.completed" | "model.failed" | "tool.activity";
+  | "model.started"
+  | "model.active"
+  | "model.output"
+  | "model.completed"
+  | "model.usage"
+  | "model.failed"
+  | "tool.activity";
 export interface ExecutionActivity {
   kind: ActivityKind;
   tool?: ActivityTool;
@@ -61,6 +69,18 @@ export function classifyModelFailureEvent(raw: unknown): string | null {
   return "MODEL_REQUEST_FAILED";
 }
 
+function usageActivity(raw: unknown, backend: "claude" | "codex"): ExecutionActivity[] {
+  const usage = object(raw);
+  if (!usage) return [];
+  const normalized = normalizeSessionUsage({
+    inputTokens: usage.input_tokens,
+    outputTokens: usage.output_tokens,
+    cachedInputTokens: backend === "codex" ? usage.cached_input_tokens : usage.cache_read_input_tokens,
+    cacheCreationInputTokens: backend === "claude" ? usage.cache_creation_input_tokens : undefined,
+  });
+  return normalized ? [{ kind: "model.usage", details: JSON.stringify(normalized) }] : [];
+}
+
 /** CLI-version tolerant event adapter. Unsupported events never reach the Hub. */
 export function mapExecutionActivity(backend: "claude" | "codex", raw: unknown): ExecutionActivity[] {
   const event = object(raw);
@@ -68,7 +88,8 @@ export function mapExecutionActivity(backend: "claude" | "codex", raw: unknown):
   if (backend === "claude") {
     if (event.type === "system" && event.subtype === "init") return [{ kind: "model.started" }];
     if (event.type === "result") {
-      if (event.is_error === false && event.subtype === "success") return [{ kind: "model.completed" }];
+      if (event.is_error === false && event.subtype === "success")
+        return [{ kind: "model.completed" }, ...usageActivity(event.usage, backend)];
       return [{ kind: "model.failed", details: classifyModelFailureEvent(event) ?? "MODEL_REQUEST_FAILED" }];
     }
     if (event.type !== "assistant") return [];
@@ -90,7 +111,7 @@ export function mapExecutionActivity(backend: "claude" | "codex", raw: unknown):
     return activities.length ? activities : [{ kind: "model.active" }];
   }
   if (event.type === "thread.started" || event.type === "turn.started") return [{ kind: "model.started" }];
-  if (event.type === "turn.completed") return [{ kind: "model.completed" }];
+  if (event.type === "turn.completed") return [{ kind: "model.completed" }, ...usageActivity(event.usage, backend)];
   if (event.type === "turn.failed" || event.type === "error")
     return [{ kind: "model.failed", details: classifyModelFailureEvent(event) ?? "MODEL_REQUEST_FAILED" }];
   if (event.type !== "item.started" && event.type !== "item.completed") return [];

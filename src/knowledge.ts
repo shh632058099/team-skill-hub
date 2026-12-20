@@ -10,6 +10,8 @@ import type {
   KnowledgeChunk,
   KnowledgeDocument,
   KnowledgeLifecycleMetadata,
+  KnowledgeMemoryScope,
+  KnowledgeMemoryScopeContext,
   KnowledgeSearchResult,
   KnowledgeSourceConfig,
 } from "./types.js";
@@ -273,52 +275,75 @@ function parseKnowledgeApplicability(value: unknown): KnowledgeApplicability | u
   return Object.values(result).some(Boolean) ? result : undefined;
 }
 
+function parseKnowledgeMemoryScope(value: unknown): KnowledgeMemoryScope | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid knowledge memory_scope: expected { kind, id }");
+  }
+  const raw = value as Record<string, unknown>;
+  const kind = lifecycleString(raw.kind);
+  const id = lifecycleString(raw.id);
+  if (!kind || !["repository", "project", "expert", "team", "work"].includes(kind) || !id || id.length > 200) {
+    throw new Error("Invalid knowledge memory_scope: unsupported kind or missing/oversized id");
+  }
+  return { kind: kind as KnowledgeMemoryScope["kind"], id };
+}
+
 function parseMarkdownKnowledge(content: string): {
   content: string;
   metadata?: KnowledgeLifecycleMetadata;
 } {
-  if (!content.startsWith("---\n") && !content.startsWith("---\r\n")) {
-    return { content };
-  }
+  if (!content.startsWith("---\n") && !content.startsWith("---\r\n")) return { content };
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?/);
   if (!match) return { content };
+  let raw: Record<string, unknown> | null;
   try {
-    const raw = YAML.parse(match[1] ?? "") as Record<string, unknown> | null;
-    if (!raw || typeof raw !== "object") return { content: content.slice(match[0].length) };
-    const statusValue = lifecycleString(raw.status);
-    const status =
-      statusValue && ["draft", "active", "deprecated", "superseded", "expired", "archived"].includes(statusValue)
-        ? (statusValue as KnowledgeLifecycleMetadata["status"])
-        : undefined;
-    const tags = Array.isArray(raw.tags)
-      ? raw.tags.map((item) => lifecycleString(item)).filter((item): item is string => Boolean(item))
-      : lifecycleString(raw.tags)
-        ? lifecycleString(raw.tags)!
-            .split(",")
-            .map((item) => item.trim())
-            .filter(Boolean)
-        : undefined;
-    return {
-      content: content.slice(match[0].length),
-      metadata: {
-        owner: lifecycleString(raw.owner),
-        status,
-        tags: tags?.length ? tags : undefined,
-        createdAt: lifecycleString(raw.created_at ?? raw.createdAt),
-        updatedAt: lifecycleString(raw.updated_at ?? raw.updatedAt),
-        validFrom: lifecycleString(raw.valid_from ?? raw.validFrom),
-        validUntil: lifecycleString(raw.valid_until ?? raw.validUntil),
-        source: lifecycleString(raw.source),
-        supersedes: lifecycleString(raw.supersedes),
-        reviewCycleDays: lifecycleReviewCycleDays(
-          raw.review_cycle_days ?? raw.reviewCycleDays ?? raw.review_cycle ?? raw.reviewCycle,
-        ),
-        applicability: parseKnowledgeApplicability(raw.applicability),
-      },
-    };
+    raw = YAML.parse(match[1] ?? "") as Record<string, unknown> | null;
   } catch {
+    if (/^\s*["\']?(?:memory_scope|memoryScope)["\']?\s*:/m.test(match[1] ?? "")) {
+      throw new Error("Invalid knowledge memory_scope: malformed YAML frontmatter");
+    }
     return { content };
   }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { content: content.slice(match[0].length) };
+  // Invalid scope metadata must fail closed: scanKnowledge skips this document
+  // instead of accidentally treating it as an unscoped repository document.
+  const memoryScope = parseKnowledgeMemoryScope(raw.memory_scope ?? raw.memoryScope);
+  const statusValue = lifecycleString(raw.status);
+  const status =
+    statusValue && ["draft", "active", "deprecated", "superseded", "expired", "archived"].includes(statusValue)
+      ? (statusValue as KnowledgeLifecycleMetadata["status"])
+      : undefined;
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags.map((item) => lifecycleString(item)).filter((item): item is string => Boolean(item))
+    : lifecycleString(raw.tags)
+      ? lifecycleString(raw.tags)!
+          .split(",")
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : undefined;
+  return {
+    content: content.slice(match[0].length),
+    metadata: {
+      owner: lifecycleString(raw.owner),
+      status,
+      tags: tags?.length ? tags : undefined,
+      createdAt: lifecycleString(raw.created_at ?? raw.createdAt),
+      updatedAt: lifecycleString(raw.updated_at ?? raw.updatedAt),
+      validFrom: lifecycleString(raw.valid_from ?? raw.validFrom),
+      validUntil: lifecycleString(raw.valid_until ?? raw.validUntil),
+      source: lifecycleString(raw.source),
+      supersedes: lifecycleString(raw.supersedes),
+      ...(lifecycleStringList(raw.conflicts_with ?? raw.conflictsWith)
+        ? { conflictsWith: lifecycleStringList(raw.conflicts_with ?? raw.conflictsWith) }
+        : {}),
+      reviewCycleDays: lifecycleReviewCycleDays(
+        raw.review_cycle_days ?? raw.reviewCycleDays ?? raw.review_cycle ?? raw.reviewCycle,
+      ),
+      applicability: parseKnowledgeApplicability(raw.applicability),
+      ...(memoryScope ? { memoryScope } : {}),
+    },
+  };
 }
 
 async function extractKnowledgeText(file: string): Promise<string> {
@@ -600,11 +625,30 @@ function applicabilityPatternMatches(pattern: string, value: string): boolean {
   return new RegExp("^" + escaped + "$", "i").test(value.trim());
 }
 
-export function knowledgeApplicabilityMatches(
+export function knowledgeMemoryScopeMatches(
+  scope: KnowledgeMemoryScope | undefined,
+  context: KnowledgeMemoryScopeContext | undefined,
+): boolean {
+  if (!scope) return true;
+  if (!context) return false;
+  const identities: Record<KnowledgeMemoryScope["kind"], readonly string[] | undefined> = {
+    repository: context.repositoryIds,
+    project: context.projectIds,
+    expert: context.expertIds,
+    team: context.teamIds,
+    work: context.workItemIds,
+  };
+  return identities[scope.kind]?.includes(scope.id) === true;
+}
+
+export type KnowledgeApplicabilityEvaluation = "match" | "mismatch" | "unknown";
+
+export function evaluateKnowledgeApplicability(
   applicability: KnowledgeApplicability | undefined,
   context: KnowledgeApplicabilityContext | undefined,
-): boolean {
-  if (!applicability || !context) return true;
+): KnowledgeApplicabilityEvaluation {
+  if (!applicability || Object.values(applicability).every((patterns) => !patterns?.length)) return "match";
+  if (!context) return "unknown";
   const checks: Array<[string[] | undefined, string | undefined]> = [
     [applicability.product, context.product],
     [applicability.branch, context.branch],
@@ -615,10 +659,23 @@ export function knowledgeApplicabilityMatches(
     [applicability.hardwareRevision, context.hardwareRevision],
     [applicability.variant, context.variant],
   ];
-  return checks.every(([patterns, value]) => {
-    if (!patterns?.length || !value) return true;
-    return patterns.some((pattern) => applicabilityPatternMatches(pattern, value));
-  });
+  let unknown = false;
+  for (const [patterns, value] of checks) {
+    if (!patterns?.length) continue;
+    if (!value) {
+      unknown = true;
+      continue;
+    }
+    if (!patterns.some((pattern) => applicabilityPatternMatches(pattern, value))) return "mismatch";
+  }
+  return unknown ? "unknown" : "match";
+}
+
+export function knowledgeApplicabilityMatches(
+  applicability: KnowledgeApplicability | undefined,
+  context: KnowledgeApplicabilityContext | undefined,
+): boolean {
+  return evaluateKnowledgeApplicability(applicability, context) === "match";
 }
 
 export class KnowledgeIndex {
@@ -681,6 +738,7 @@ export class KnowledgeIndex {
     limit: number,
     requestedRepositories?: string[],
     applicabilityContext?: KnowledgeApplicabilityContext,
+    memoryScopeContext?: KnowledgeMemoryScopeContext,
   ): KnowledgeSearchResult[] {
     const allowed = new Set(
       requestedRepositories?.length
@@ -740,6 +798,7 @@ export class KnowledgeIndex {
         const validUntil = new Date(lifecycle.validUntil);
         if (!Number.isNaN(validUntil.getTime()) && validUntil.getTime() < now.getTime()) continue;
       }
+      if (!knowledgeMemoryScopeMatches(lifecycle?.memoryScope, memoryScopeContext)) continue;
       if (!knowledgeApplicabilityMatches(lifecycle?.applicability, applicabilityContext)) continue;
       const title = chunk.title.toLowerCase();
       const filePath = chunk.relativePath.toLowerCase();

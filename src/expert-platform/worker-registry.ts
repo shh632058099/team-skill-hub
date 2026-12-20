@@ -7,6 +7,7 @@ export interface WorkerRegistration {
   status: WorkerStatus;
   connectionStatus?: WorkerConnectionStatus;
   lastSeenAt?: number | null;
+  lastExpertId?: string | null;
 }
 
 /**

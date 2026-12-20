@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 import { SkillHubApplicationService } from "../src/application.js";
 import { LoggingEventSink } from "../src/events.js";
 import { MemoryRegistryStore } from "../src/registry.js";
-import { GitRepositoryProvider } from "../src/repository.js";
+import { GitRepositoryProvider, LocalRepositoryProvider } from "../src/repository.js";
 import { SearchRoutingStrategy, SqliteFtsSearchBackend } from "../src/search.js";
 import { DevelopmentAuthenticationProvider, StaticRolePermissionProvider } from "../src/security.js";
 import { RequiredFieldsRule, RepositoryVisibilityRule, UniqueNameRule } from "../src/skills.js";
@@ -530,5 +530,127 @@ test("shadow auto-candidate detection preserves manual publish through MR merge 
     delete process.env.TEST_GITLAB_WRITE_TOKEN;
     search.close();
     await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test("Knowledge search exposes only Principal-authorized team/project/repository memory and trusted execution scopes", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "knowledge-memory-scope-e2e-"));
+  const repositoryRoot = path.join(root, "repository");
+  await mkdir(path.join(repositoryRoot, "knowledge"), { recursive: true });
+  const scopedDocuments = [
+    ["repository", "repository", "rd-knowledges"],
+    ["project", "project", "ota-project"],
+    ["team", "team", "team-a"],
+    ["expert", "expert", "expert-ota"],
+    ["work", "work", "work-123"],
+  ] as const;
+  for (const [filename, kind, id] of scopedDocuments) {
+    await writeFile(
+      path.join(repositoryRoot, "knowledge", `${filename}.md`),
+      `---\nmemory_scope:\n  kind: ${kind}\n  id: ${id}\n---\n# Recovery ${filename}\n\nShared recovery scope verification procedure.`,
+      "utf8",
+    );
+  }
+  await writeFile(
+    path.join(repositoryRoot, "knowledge", "legacy.md"),
+    "# Legacy recovery\n\nShared recovery scope verification procedure.",
+    "utf8",
+  );
+  const repository: RepositoryConfig = {
+    id: "rd-knowledges",
+    name: "Knowledge",
+    provider: "local",
+    path: repositoryRoot,
+    gitAuth: { type: "none" },
+    webhookAliases: [],
+    enabled: true,
+    audience: ["developer"],
+    visibility: ["internal"],
+    pollingIntervalSeconds: 0,
+    readRoles: ["developer"],
+    syncRoles: ["developer"],
+  };
+  const search = new SqliteFtsSearchBackend();
+  const service = new SkillHubApplicationService(
+    {
+      host: "127.0.0.1",
+      port: 0,
+      dataDir: path.join(root, "data"),
+      defaultRoles: ["developer"],
+      authentication: { mode: "development", apiKeys: {} },
+      repositories: [repository],
+      projects: [
+        {
+          id: "ota-project",
+          name: "OTA Project",
+          repositoryPatterns: ["rd-*"],
+          owners: [],
+          preferredSkillRepositories: [],
+          preferredKnowledgeRepositories: [],
+          tools: [],
+          environments: [],
+          aliases: [],
+        },
+      ],
+    },
+    [new LocalRepositoryProvider()],
+    new MemoryRegistryStore(),
+    search,
+    new SearchRoutingStrategy(search),
+    new DevelopmentAuthenticationProvider(["developer"]),
+    new StaticRolePermissionProvider(),
+    [],
+    new LoggingEventSink(),
+  );
+  const teamA: Principal = { id: "user-a", tenantId: "team-a", roles: ["developer"] };
+  const teamB: Principal = { id: "user-b", tenantId: "team-b", roles: ["developer"] };
+  try {
+    await service.initialize();
+    const integrity = service.getKnowledgeIntegrityAudit(teamA);
+    assert.equal(
+      integrity.findings.some((item) => item.kind === "scope_mismatch" && item.path === "knowledge/expert.md"),
+      false,
+      "missing trusted Expert context is unknown, not a mismatch",
+    );
+    assert.equal(
+      integrity.findings.some((item) => item.kind === "scope_mismatch" && item.path === "knowledge/work.md"),
+      false,
+      "missing trusted WorkItem context is unknown, not a mismatch",
+    );
+    const normal = service.searchKnowledge("shared recovery scope verification", 20, undefined, teamA);
+    assert.deepEqual(
+      new Set(normal.map((item) => item.chunk.relativePath)),
+      new Set(["knowledge/repository.md", "knowledge/project.md", "knowledge/team.md", "knowledge/legacy.md"]),
+    );
+    const otherTeam = service.searchKnowledge("shared recovery scope verification", 20, undefined, teamB);
+    assert.deepEqual(
+      new Set(otherTeam.map((item) => item.chunk.relativePath)),
+      new Set(["knowledge/repository.md", "knowledge/project.md", "knowledge/legacy.md"]),
+    );
+    const trustedExecution = service.searchKnowledge(
+      "shared recovery scope verification",
+      20,
+      undefined,
+      teamA,
+      undefined,
+      {
+        expertIds: ["expert-ota"],
+        workItemIds: ["work-123"],
+      },
+    );
+    assert.deepEqual(
+      new Set(trustedExecution.map((item) => item.chunk.relativePath)),
+      new Set([
+        "knowledge/repository.md",
+        "knowledge/project.md",
+        "knowledge/team.md",
+        "knowledge/expert.md",
+        "knowledge/work.md",
+        "knowledge/legacy.md",
+      ]),
+    );
+  } finally {
+    search.close();
+    await rm(root, { recursive: true, force: true });
   }
 });

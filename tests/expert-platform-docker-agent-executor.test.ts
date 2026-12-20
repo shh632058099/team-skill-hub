@@ -28,6 +28,7 @@ test("Worker MCP configuration is isolated, read-only and never leaks a key into
     wireApi: "responses" as const,
     allowedEnvNames: ["OPENAI_API_KEY"],
   };
+  const collaborationToken = "shc_" + "b".repeat(43);
   const createClaim = (backend: "codex" | "claude"): Claim => {
     const model =
       backend === "codex"
@@ -35,6 +36,7 @@ test("Worker MCP configuration is isolated, read-only and never leaks a key into
         : { ...modelConfig, wireApi: "anthropic-messages" as const, allowedEnvNames: ["ANTHROPIC_API_KEY"] };
     return {
       ...claim,
+      collaborationToken,
       modelConfig: model,
       deploymentSnapshot: {
         deploymentId: "deployment",
@@ -45,7 +47,7 @@ test("Worker MCP configuration is isolated, read-only and never leaks a key into
         mcp: {
           credentialRef: "read-only",
           urlOverride: "http://hub.internal:8080/mcp",
-          allowedTools: ["search_skills", "search_knowledge"],
+          allowedTools: ["search_skills", "search_knowledge", "consult_expert", "recall_expert"],
           required: true,
         },
       },
@@ -73,6 +75,10 @@ test("Worker MCP configuration is isolated, read-only and never leaks a key into
         runProcess: async (options) => {
           const argv = options.args.join(" ");
           assert.ok(!argv.includes(key), "Docker arguments must not contain secrets");
+          assert.ok(
+            !argv.includes(collaborationToken),
+            "Docker arguments must not contain scoped collaboration tokens",
+          );
           assert.ok(!argv.includes("--network host"));
           assert.match(String(options.env?.NO_PROXY), /(?:^|,)hub\.internal(?:,|$)/);
           assert.match(String(options.env?.no_proxy), /(?:^|,)hub\.internal(?:,|$)/);
@@ -91,6 +97,8 @@ test("Worker MCP configuration is isolated, read-only and never leaks a key into
             "container config must remain readable under worker umask 0077",
           );
           assert.doesNotMatch(content, /submit_expert_task/);
+          assert.ok(content.includes(collaborationToken), "task MCP config receives the scoped collaboration header");
+          assert.match(content, /x-skill-hub-execution-token/);
           if (backend === "codex") {
             assert.match(content, /search_skills/);
             assert.match(content, /enabled_tools/);

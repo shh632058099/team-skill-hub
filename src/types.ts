@@ -250,6 +250,21 @@ export interface KnowledgeApplicabilityContext {
   variant?: string;
 }
 
+export type KnowledgeMemoryScopeKind = "repository" | "project" | "expert" | "team" | "work";
+
+export interface KnowledgeMemoryScope {
+  kind: KnowledgeMemoryScopeKind;
+  id: string;
+}
+
+export interface KnowledgeMemoryScopeContext {
+  repositoryIds?: readonly string[];
+  projectIds?: readonly string[];
+  expertIds?: readonly string[];
+  teamIds?: readonly string[];
+  workItemIds?: readonly string[];
+}
+
 export interface KnowledgeLifecycleMetadata {
   owner?: string;
   status?: "draft" | "active" | "deprecated" | "superseded" | "expired" | "archived";
@@ -260,8 +275,10 @@ export interface KnowledgeLifecycleMetadata {
   validUntil?: string;
   source?: string;
   supersedes?: string;
+  conflictsWith?: string[];
   reviewCycleDays?: number;
   applicability?: KnowledgeApplicability;
+  memoryScope?: KnowledgeMemoryScope;
 }
 
 export interface KnowledgeDocument {

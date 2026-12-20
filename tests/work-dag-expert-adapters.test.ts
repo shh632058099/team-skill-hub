@@ -241,7 +241,7 @@ test("250a69b1: clean workspace Agent output normalizes to the base commit befor
     );
     tasks.complete(
       agentClaim,
-      "analysis complete",
+      'analysis complete\n<TEAM_SKILL_HUB_HANDOFF>{"decision":"Preserve the existing API."}</TEAM_SKILL_HUB_HANDOFF>',
       121,
       { repositoryUrl: "https://example.test/repo.git", repositoryBranch: "main", commitSha: "a".repeat(40) },
       [],
@@ -265,6 +265,12 @@ test("250a69b1: clean workspace Agent output normalizes to the base commit befor
     const agentExecution = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "agent")!;
     assert.equal((agentExecution as any).startEnvironment?.revision, 0);
     assert.equal((agentExecution as any).startEnvironment?.imageDigest, "sha256:" + "1".repeat(64));
+    assert.equal(agentExecution.result?.summary, "analysis complete");
+    assert.deepEqual(agentExecution.result?.handoff, { decision: "Preserve the existing API." });
+    assert.equal(
+      workStore.listDagEvidence(work.workItemId).some((item) => item.type === "agent_handoff"),
+      false,
+    );
     assert.equal(workStore.getWorkInternal(work.workItemId).currentSubjectRevision, "a".repeat(40));
     assert.equal(
       workStore.listDagFacts(work.workItemId).some((fact) => fact.key === "workspace.changed" && fact.value === false),

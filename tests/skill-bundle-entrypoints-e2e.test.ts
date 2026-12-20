@@ -261,7 +261,7 @@ test("MCP submit_skill_bundle maps Codex payload to Bundle application workflow"
   }
 });
 
-test("MCP exposes Bundle as the only Skill submission entrypoint", async () => {
+test("MCP keeps Bundle as the general Skill import protocol and WorkItem mining as a constrained wrapper", async () => {
   const { dataDir, search, config, service } = await fixture("skill-bundle-tools-e2e-");
   const app = await startServer(config, service);
   try {
@@ -279,6 +279,7 @@ test("MCP exposes Bundle as the only Skill submission entrypoint", async () => {
     assert.equal(response.status, 200);
     const text = await response.text();
     assert.match(text, /submit_skill_bundle/);
+    assert.match(text, /mine_work_skill_candidate/);
     assert.doesNotMatch(text, /submit_skill_candidate/);
     assert.doesNotMatch(text, /suggested_type/);
     assert.match(text, /only MCP entrypoint for submitting Skills/i);

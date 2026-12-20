@@ -19,7 +19,12 @@ test("approved remote worker claims, renews and completes over real gRPC TCP", a
     const submitted = tasks.submit({
       principalId: "alice",
       scope: "org",
-      idempotencyKey: "grpc",
+      idempotencyKey: "dag:grpc",
+      sourceClient: "work_dag",
+      workItemId: "work-grpc",
+      workAttemptId: "attempt-grpc",
+      workflowId: "workflow-grpc",
+      workflowVersion: 1,
       problem: "investigate OTA failure",
       expertId: "ota",
       workspaceKey: "grpc-work-a1",
@@ -36,6 +41,7 @@ test("approved remote worker claims, renews and completes over real gRPC TCP", a
     assert.equal(claim?.problem, "investigate OTA failure");
     assert.equal(claim?.taskId, submitted.taskId);
     assert.equal(claim?.executionWorkspaceAccess, "read-only");
+    assert.match(claim?.collaborationToken ?? "", /^shc_[A-Za-z0-9_-]{43}$/);
     assert.equal((claim as any)?.environmentRevision, 2);
     assert.equal((claim as any)?.environmentImage, "team-skill-hub-env:grpc-r2");
     assert.equal((claim as any)?.environmentImageDigest, "sha256:" + "3".repeat(64));

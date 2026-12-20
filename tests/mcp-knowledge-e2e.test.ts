@@ -48,6 +48,12 @@ authentication:
       "utf8",
     );
 
+    await writeFile(
+      path.join(root, "docs", "work-memory.md"),
+      `---\nmemory_scope:\n  kind: work\n  id: work-1\n---\n# Work Memory\nPrivate task-specific knowledge.\n`,
+      "utf8",
+    );
+
     const repository: RepositoryConfig = {
       id: "rd-skills",
       name: "R&D Skills",
@@ -91,6 +97,35 @@ authentication:
     );
 
     await service.initialize();
+    const principal = { id: "rag-e2e", roles: ["developer", "internal"], tenantId: "rd" };
+    assert.throws(
+      () => service.getKnowledge("rd-skills", "docs/work-memory.md", undefined, principal),
+      /Knowledge document not found/,
+      "direct document loads must enforce memory scope just like search",
+    );
+    const scopedDocument = service.getKnowledge("rd-skills", "docs/work-memory.md", undefined, principal, {
+      workItemIds: ["work-1"],
+    });
+    assert.match(scopedDocument.document.content, /Private task-specific knowledge/);
+    assert.equal(
+      service.listKnowledgeDocuments(principal).some((document) => document.relativePath === "docs/work-memory.md"),
+      false,
+      "source listings must not reveal scoped document paths without execution context",
+    );
+    assert.equal(
+      service
+        .listKnowledgeDocuments(principal, undefined, { workItemIds: ["work-1"] })
+        .some((document) => document.relativePath === "docs/work-memory.md"),
+      true,
+    );
+    const adminPrincipal = { id: "admin", roles: ["admin", "developer", "internal"], tenantId: "rd" };
+    assert.equal(
+      service
+        .listKnowledgeDocuments(adminPrincipal, undefined, undefined, true)
+        .some((document) => document.relativePath === "docs/work-memory.md"),
+      true,
+      "explicit administrator inventory must include scoped documents for governance",
+    );
     const app = await startServer(
       {
         host: "127.0.0.1",

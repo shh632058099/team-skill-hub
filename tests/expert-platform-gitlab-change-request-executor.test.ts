@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { GitLabChangeRequestExecutor } from "../src/expert-platform/gitlab-change-request-executor.js";
+import type { WorkPublicationRecord } from "../src/expert-platform/work-publication-store.js";
 import { WorkChangeRequestStore } from "../src/expert-platform/work-change-request-store.js";
 
 function requestInput(repositoryUrl = "https://gitlab.example.test/group/project.git") {
@@ -99,6 +100,127 @@ test("Hub executor rejects an absent API token", () => {
         }),
       /CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE/,
     );
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hub executor reads the persisted GitLab MR status with the configured origin and token", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "gitlab-change-request-status-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    store.createOrReuse(requestInput(), 1000);
+    const executor = new GitLabChangeRequestExecutor(store, {
+      instanceOrigin: "https://gitlab.example.test",
+      apiToken: "hub-api-token",
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), init });
+        if (init?.method === "POST")
+          return new Response(
+            JSON.stringify({
+              iid: 23,
+              web_url: "https://gitlab.example.test/group/project/-/merge_requests/23",
+              state: "opened",
+              sha: "c".repeat(40),
+              source_branch: "tsh/work-a1",
+              target_branch: "main",
+            }),
+            { status: 201 },
+          );
+        return new Response(
+          JSON.stringify({
+            iid: 23,
+            web_url: "https://gitlab.example.test/group/project/-/merge_requests/23",
+            state: "merged",
+            merged_at: "2026-12-19T12:00:00.000Z",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+    assert.equal(await executor.runOnce(), true);
+    const record = store.getByPublication("publication-1")!;
+    assert.deepEqual(await executor.getStatus(record), { state: "merged", mergedAt: "2026-12-19T12:00:00.000Z" });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1]!.url, "https://gitlab.example.test/api/v4/projects/group%2Fproject/merge_requests/23");
+    assert.equal((calls[1]!.init?.headers as Record<string, string>)["private-token"], "hub-api-token");
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hub executor reads the newest pipeline for the exact publication commit and branch", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "gitlab-pipeline-status-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const publication = {
+      state: "pushed",
+      commitSha: "c".repeat(40),
+      branchName: "tsh/work-a1",
+      executionSnapshot: { repositoryUrl: "https://gitlab.example.test/group/project.git" },
+    } as WorkPublicationRecord;
+    const executor = new GitLabChangeRequestExecutor(store, {
+      instanceOrigin: "https://gitlab.example.test",
+      apiToken: "hub-api-token",
+      fetchImpl: async (url, init) => {
+        calls.push({ url: String(url), init });
+        return new Response(
+          JSON.stringify([
+            { id: 40, sha: publication.commitSha, ref: publication.branchName, status: "success" },
+            { id: 41, sha: publication.commitSha, ref: publication.branchName, status: "running" },
+          ]),
+          { status: 200 },
+        );
+      },
+    });
+    assert.deepEqual(await executor.getPipelineStatus(publication), {
+      id: 41,
+      sha: publication.commitSha,
+      ref: publication.branchName,
+      status: "running",
+      createdAt: null,
+    });
+    assert.equal(calls.length, 1);
+    const url = new URL(calls[0]!.url);
+    assert.equal(url.pathname, "/api/v4/projects/group%2Fproject/pipelines");
+    assert.equal(url.searchParams.get("sha"), publication.commitSha);
+    assert.equal(url.searchParams.get("ref"), publication.branchName);
+    assert.equal((calls[0]!.init?.headers as Record<string, string>)["private-token"], "hub-api-token");
+    assert.equal(calls[0]!.init?.redirect, "error");
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hub executor refuses non-GitLab or uncreated change request records for status reads", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "gitlab-change-request-status-record-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const record = store.createOrReuse(requestInput(), 1000);
+    const executor = new GitLabChangeRequestExecutor(store, {
+      instanceOrigin: "https://gitlab.example.test",
+      apiToken: "hub-api-token",
+      fetchImpl: async () => {
+        throw new Error("unexpected request");
+      },
+    });
+    await assert.rejects(
+      () =>
+        executor.getStatus({
+          ...record,
+          provider: "github",
+          externalId: "23",
+          url: "https://github.com/group/project/pull/23",
+          state: "created",
+        }),
+      /CHANGE_REQUEST_PROVIDER_MISMATCH/,
+    );
+    await assert.rejects(() => executor.getStatus(record), /CHANGE_REQUEST_NOT_CREATED/);
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });

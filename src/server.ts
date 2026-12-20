@@ -1,6 +1,7 @@
 import { createMcpFastifyApp } from "@modelcontextprotocol/fastify";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createHash } from "node:crypto";
+import { diffLines } from "diff";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import * as z from "zod/v4";
@@ -31,7 +32,11 @@ import {
 } from "./expert-platform/expert-store.js";
 import { ExpertTaskStore } from "./expert-platform/task-store.js";
 import { ExpertDispatchService, resolveSkillHubAllowedHosts } from "./expert-platform/expert-dispatch-service.js";
-import { WorkOrchestrationStore, type WorkStatus } from "./expert-platform/work-orchestration-store.js";
+import {
+  WorkOrchestrationStore,
+  type WorkEventActor,
+  type WorkStatus,
+} from "./expert-platform/work-orchestration-store.js";
 import { WorkOrchestrator } from "./expert-platform/work-orchestrator.js";
 import { McpWorkAdapter } from "./expert-platform/mcp-work-adapter.js";
 import { GitLabIssueInbox } from "./expert-platform/gitlab-issue-inbox.js";
@@ -58,6 +63,14 @@ import {
 import { createWorkDagPlannerFactory } from "./expert-platform/work-dag-model-client.js";
 import type { WorkDagPlanner } from "./expert-platform/work-dag-engine.js";
 import { WorkDagRuntime } from "./expert-platform/work-dag-runtime-service.js";
+import { projectWorkRuntimeAnalytics } from "./expert-platform/work-runtime-analytics.js";
+import { projectWorkActivityPage, type WorkActivityCursor } from "./expert-platform/work-activity-projection.js";
+import { projectWorkDagCards } from "./expert-platform/work-dag-card-projection.js";
+import type { UnresolvedWorkRequirement, WorkRequirement } from "./expert-platform/work-dag-requirements.js";
+import {
+  applyWorkRequirementAssistantProposal,
+  createWorkRequirementAssistantProposal,
+} from "./expert-platform/work-requirement-assistant.js";
 import { createExpertTaskDagAdapters } from "./expert-platform/work-dag-expert-adapters.js";
 import { createControlDagAdapters } from "./expert-platform/work-dag-control-adapters.js";
 import { createDeliveryDagAdapters } from "./expert-platform/work-dag-delivery-adapters.js";
@@ -326,7 +339,15 @@ export async function startServer(
     };
     const dagScheduler = new WorkDagScheduler(work, [
       ...createExpertTaskDagAdapters(work, tasks, dispatch),
-      ...createControlDagAdapters(work, publications),
+      ...createControlDagAdapters(
+        work,
+        publications,
+        changeRequests,
+        gitLabChangeRequestExecutor ? (record) => gitLabChangeRequestExecutor!.getStatus(record) : undefined,
+        gitLabChangeRequestExecutor
+          ? (publication) => gitLabChangeRequestExecutor!.getPipelineStatus(publication)
+          : undefined,
+      ),
       ...createDeliveryDagAdapters(work, publications, changeRequests, orchestrator),
       ...createExternalActionDagAdapters(externalActions, work),
     ]);
@@ -419,6 +440,17 @@ export async function startServer(
     );
     const session = adminSessions.authenticateToken(token);
     return session ? { type: "session" as const, token, session } : undefined;
+  };
+  const adminEventActor = (request: any): WorkEventActor => {
+    const auth = adminAuthContext(request);
+    if (auth?.type === "session") {
+      return { kind: "human", id: auth.session.username, source: "admin_session" };
+    }
+    return {
+      kind: "unknown",
+      id: auth?.type === "api-key" ? "admin-api-key" : "admin-http",
+      source: auth?.type ?? "admin_api",
+    };
   };
   const hasAdminAccess = (request: any) => {
     const auth = adminAuthContext(request);
@@ -884,6 +916,98 @@ export async function startServer(
     return ADMIN_KNOWLEDGE_SUBMISSION_SPEC_HTML;
   });
 
+  app.get("/admin/api/work-items/:id/runtime-analytics", async (request, reply) => {
+    if (!hasAdminAccess(request)) {
+      reply.code(403);
+      return { error: "admin API access denied" };
+    }
+    if (!workRuntimeResources) {
+      reply.code(503);
+      return { error: "work runtime analytics unavailable" };
+    }
+    const workItemId = (request.params as { id: string }).id;
+    try {
+      const work = workRuntimeResources.work.getWorkInternal(workItemId);
+      const context = workRuntimeResources.work.getDagContext(workItemId);
+      const analytics = projectWorkRuntimeAnalytics({
+        work,
+        executions: workRuntimeResources.work.listDagExecutions(workItemId),
+        proposals: workRuntimeResources.work.listDagProposals(workItemId),
+        context,
+        reviewDecisions: workRuntimeResources.work
+          .listReviewDecisions(workItemId)
+          .map((item) => ({ decision: item.decision })),
+        approvalDecisions: workRuntimeResources.work
+          .listApprovals(workItemId)
+          .map((item) => ({ decision: item.decision })),
+        interventionSummary: workRuntimeResources.work.getWorkInterventionSummary(workItemId),
+      });
+      reply.header("cache-control", "no-store");
+      return {
+        workItemId,
+        analytics,
+        semantics: analytics.semantics,
+        limitations: analytics.limitations,
+      };
+    } catch (error) {
+      reply.code((error as Error)?.message === "WORK_NOT_FOUND" ? 404 : 400);
+      return { error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
+  app.get("/admin/api/work-runtime-analytics", async (request, reply) => {
+    if (!hasAdminAccess(request)) {
+      reply.code(403);
+      return { error: "admin API access denied" };
+    }
+    if (!workRuntimeResources) {
+      reply.code(503);
+      return { error: "work runtime analytics unavailable" };
+    }
+    reply.header("cache-control", "no-store");
+    const runtime = workRuntimeResources;
+    const summary = runtime.work.getWorkInterventionAnalyticsSummary();
+    const activeStatuses = ["queued", "running", "blocked", "waiting_review", "rework"] as const;
+    const perStatusLimit = 100;
+    let totalActiveWorkItems = 0;
+    let observedWorkItems = 0;
+    let unavailableWorkItems = 0;
+    let stalledWorkItemCount = 0;
+    let truncated = false;
+    for (const status of activeStatuses) {
+      const page = runtime.work.adminListWorkItems({ status, limit: perStatusLimit, offset: 0 });
+      totalActiveWorkItems += page.total;
+      truncated ||= page.total > page.items.length;
+      for (const work of page.items) {
+        try {
+          const progress = runtime.dagRuntime.inspectProgress(work.workItemId, work.principalId, work.scope);
+          observedWorkItems += 1;
+          if (progress.nodes.some((node) => node.classification === "stalled")) stalledWorkItemCount += 1;
+        } catch {
+          unavailableWorkItems += 1;
+        }
+      }
+    }
+    const stallDiagnosticsAvailable = !truncated && unavailableWorkItems === 0;
+    return {
+      ...summary,
+      operations: {
+        ...summary.operations,
+        stallDiagnostics: {
+          available: stallDiagnosticsAvailable,
+          count: stalledWorkItemCount,
+          observedWorkItems,
+          totalActiveWorkItems,
+          unavailableWorkItems,
+          truncated,
+          reason: stallDiagnosticsAvailable
+            ? null
+            : "current_DAG_progress_diagnostics_incomplete_for_some_active_WorkItems",
+        },
+      },
+    };
+  });
+
   app.get("/admin/api/knowledge-submission-spec", async (request, reply) => {
     if (!hasAdminAccess(request)) {
       reply.code(403);
@@ -1025,6 +1149,12 @@ export async function startServer(
     const runtime = requireWorkRuntime();
     const owner = runtime.work.getWorkInternal(workItemId);
     const detail = runtime.orchestrator.getWork(workItemId, owner.principalId, owner.scope);
+    const dagCardProjection = projectWorkDagCards(
+      detail.dag?.currentRevision ?? 0,
+      detail.dag?.revision?.graph ?? null,
+      detail.dag?.executions ?? [],
+      detail.dag?.waits ?? [],
+    );
     const workspaces = runtime.work.listWorkspaces(workItemId);
     const reviews = runtime.work.listReviewDecisions(workItemId);
     const approvals = runtime.work.listApprovals(workItemId);
@@ -1038,7 +1168,16 @@ export async function startServer(
         sequence: attempt.sequence,
       }));
     });
-    return { ...detail, workspaces, reviews, approvals, events, runs };
+    const analytics = projectWorkRuntimeAnalytics({
+      work: owner,
+      executions: runtime.work.listDagExecutions(workItemId),
+      proposals: runtime.work.listDagProposals(workItemId),
+      context: runtime.work.getDagContext(workItemId),
+      reviewDecisions: reviews.map((item) => ({ decision: item.decision })),
+      approvalDecisions: approvals.map((item) => ({ decision: item.decision })),
+      interventionSummary: runtime.work.getWorkInterventionSummary(workItemId),
+    });
+    return { ...detail, dagCardProjection, workspaces, reviews, approvals, events, runs, analytics };
   };
   const adminWorkError = (error: unknown, reply: any) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -1059,11 +1198,45 @@ export async function startServer(
                 "WORK_RERUN_UNSAFE_EXECUTION",
                 "RERUN_DEPLOYMENT_FORBIDDEN",
                 "RERUN_DEPLOYMENT_EXPERT_MISMATCH",
+                "STALE_WORK_REVISION",
+                "STALE_WORK_DESIGN_DRAFT_VERSION",
+                "STALE_REQUIREMENT_ASSISTANT_PROPOSAL",
+                "STALE_REQUIREMENT_REVISION",
+                "WORK_DESIGN_DRAFT_NOT_FOUND",
+                "WORK_REQUIREMENT_ASSISTANT_PROPOSAL_NOT_FOUND",
+                "WORK_REQUIREMENT_ASSISTANT_PROPOSAL_NOT_PENDING",
+                "INVALID_WORK_DESIGN_DRAFT",
+                "INVALID_WORK_DESIGN_DRAFT_REVISION",
+                "INVALID_WORK_REQUIREMENT_ASSISTANT_PROPOSAL",
+                "WORK_DESIGN_DRAFT_LIMIT_REACHED",
+                "WORK_REQUIREMENT_ASSISTANT_PROPOSAL_LIMIT_REACHED",
               ].includes(message)
             ? 409
             : 400;
     return reply.code(status).send({ error: message });
   };
+
+  app.get<{
+    Querystring: { limit?: string; offset?: string; q?: string };
+  }>("/admin/api/work-artifacts", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    const limit = request.query.limit === undefined ? 50 : Number(request.query.limit);
+    const offset = request.query.offset === undefined ? 0 : Number(request.query.offset);
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100 || !Number.isSafeInteger(offset) || offset < 0) {
+      return reply.code(400).send({ error: "invalid artifact pagination" });
+    }
+    try {
+      const result = requireWorkRuntime().work.adminListDagArtifacts({
+        limit,
+        offset,
+        ...(request.query.q?.trim() ? { q: request.query.q.trim() } : {}),
+      });
+      reply.header("cache-control", "no-store");
+      return result;
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
 
   app.get<{
     Querystring: { limit?: string; offset?: string; status?: string; q?: string };
@@ -1088,6 +1261,306 @@ export async function startServer(
         ...(status ? { status: status as WorkStatus } : {}),
         ...(request.query.q?.trim() ? { q: request.query.q.trim() } : {}),
       });
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.get<{
+    Querystring: { limit?: string; offset?: string; status?: string; q?: string };
+  }>("/admin/api/work-dag-card-board", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    const activeStatuses = ["queued", "running", "blocked", "waiting_review", "rework"] as const;
+    const requestedStatus = request.query.status?.trim();
+    if (requestedStatus && !activeStatuses.includes(requestedStatus as (typeof activeStatuses)[number])) {
+      return reply.code(400).send({ error: "invalid active WorkItem status" });
+    }
+    const limit = request.query.limit === undefined ? 10 : Number(request.query.limit);
+    const offset = request.query.offset === undefined ? 0 : Number(request.query.offset);
+    const q = request.query.q?.trim();
+    if (
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 10 ||
+      !Number.isSafeInteger(offset) ||
+      offset < 0 ||
+      offset > 10_000 ||
+      (q && q.length > 500)
+    ) {
+      return reply.code(400).send({ error: "invalid DAG card board query" });
+    }
+    try {
+      const runtime = requireWorkRuntime();
+      const page = runtime.work.adminListWorkItems({
+        limit,
+        offset,
+        ...(requestedStatus
+          ? { status: requestedStatus as (typeof activeStatuses)[number] }
+          : { statuses: activeStatuses }),
+        ...(q ? { q } : {}),
+      });
+      // A page holds at most 10 WorkItems; each projection is capped at 200 DAG nodes,
+      // with 400-character summary/handoff excerpts for a bounded Admin response.
+      const items = page.items.map((work) => {
+        const graph =
+          work.currentDagRevision > 0
+            ? runtime.work.getDagRevision(work.workItemId, work.currentDagRevision).graph
+            : null;
+        return {
+          workItemId: work.workItemId,
+          title: work.title,
+          status: work.status,
+          sourceType: work.sourceType,
+          sourceRef: work.sourceRef,
+          createdAt: work.createdAt,
+          stateRevision: work.stateRevision,
+          currentDagRevision: work.currentDagRevision,
+          cardFlow: projectWorkDagCards(
+            work.currentDagRevision,
+            graph,
+            runtime.work.listDagExecutions(work.workItemId),
+            runtime.work.listDagWaits(work.workItemId),
+            { summaryChars: 400, handoffChars: 400 },
+          ),
+        };
+      });
+      reply.header("cache-control", "no-store");
+      return {
+        items,
+        total: page.total,
+        limit: page.limit,
+        offset: page.offset,
+        hasMore: page.offset + items.length < page.total,
+        truncated: false,
+        semantics: "read_only_current_DAG_projection",
+      };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.get<{ Params: { id: string } }>("/admin/api/work-items/:id/design-drafts", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      reply.header("cache-control", "no-store");
+      return { drafts: runtime.work.listWorkDesignDrafts(work.workItemId, work.principalId, work.scope) };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { expectedWorkRevision?: number; title?: string; content?: string };
+  }>("/admin/api/work-items/:id/design-drafts", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const draft = runtime.work.createWorkDesignDraft(
+        work.workItemId,
+        work.principalId,
+        work.scope,
+        Number(request.body?.expectedWorkRevision),
+        String(request.body?.title ?? ""),
+        String(request.body?.content ?? ""),
+      );
+      reply.header("cache-control", "no-store");
+      return reply.code(201).send({ draft });
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.put<{
+    Params: { id: string; draftId: string };
+    Body: { expectedWorkRevision?: number; expectedDraftVersion?: number; title?: string; content?: string };
+  }>("/admin/api/work-items/:id/design-drafts/:draftId", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const draft = runtime.work.updateWorkDesignDraft(
+        work.workItemId,
+        request.params.draftId,
+        work.principalId,
+        work.scope,
+        Number(request.body?.expectedWorkRevision),
+        Number(request.body?.expectedDraftVersion),
+        String(request.body?.title ?? ""),
+        String(request.body?.content ?? ""),
+      );
+      reply.header("cache-control", "no-store");
+      return { draft };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.get<{ Params: { id: string; draftId: string } }>(
+    "/admin/api/work-items/:id/design-drafts/:draftId/revisions",
+    async (request, reply) => {
+      if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+      try {
+        const runtime = requireWorkRuntime();
+        const work = runtime.work.getWorkInternal(request.params.id);
+        reply.header("cache-control", "no-store");
+        return {
+          revisions: runtime.work.listWorkDesignDraftRevisions(
+            work.workItemId,
+            request.params.draftId,
+            work.principalId,
+            work.scope,
+          ),
+        };
+      } catch (error) {
+        return adminWorkError(error, reply);
+      }
+    },
+  );
+
+  app.post<{
+    Params: { id: string; draftId: string };
+    Body: { fromVersion?: number; toVersion?: number };
+  }>("/admin/api/work-items/:id/design-drafts/:draftId/compare", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const fromVersion = Number(request.body?.fromVersion);
+      const toVersion = Number(request.body?.toVersion);
+      if (!Number.isSafeInteger(fromVersion) || !Number.isSafeInteger(toVersion) || fromVersion < 1 || toVersion < 1) {
+        return reply.code(400).send({ error: "invalid design draft versions" });
+      }
+      const from = runtime.work.getWorkDesignDraft(
+        work.workItemId,
+        request.params.draftId,
+        work.principalId,
+        work.scope,
+        fromVersion,
+      );
+      const to = runtime.work.getWorkDesignDraft(
+        work.workItemId,
+        request.params.draftId,
+        work.principalId,
+        work.scope,
+        toVersion,
+      );
+      const parts = diffLines(from.content, to.content, { newlineIsToken: true });
+      reply.header("cache-control", "no-store");
+      return {
+        draftId: request.params.draftId,
+        fromVersion,
+        toVersion,
+        hunks: parts
+          .slice(0, 1000)
+          .map((part) => ({ value: part.value, added: Boolean(part.added), removed: Boolean(part.removed) })),
+        truncated: parts.length > 1000,
+      };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: {
+      draftId?: string;
+      draftVersion?: number;
+      expectedWorkRevision?: number;
+      expectedRequirementRevision?: number;
+    };
+  }>("/admin/api/work-items/:id/requirement-assistant/proposals", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const proposal = createWorkRequirementAssistantProposal(
+        runtime.work,
+        work.workItemId,
+        work.principalId,
+        work.scope,
+        String(request.body?.draftId ?? ""),
+        Number(request.body?.draftVersion),
+        Number(request.body?.expectedWorkRevision),
+        Number(request.body?.expectedRequirementRevision),
+      );
+      reply.header("cache-control", "no-store");
+      return reply.code(201).send({ proposal });
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.get<{
+    Params: { id: string; proposalId: string };
+  }>("/admin/api/work-items/:id/requirement-assistant/proposals/:proposalId", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      reply.header("cache-control", "no-store");
+      return {
+        proposal: runtime.work.getWorkRequirementAssistantProposal(
+          work.workItemId,
+          request.params.proposalId,
+          work.principalId,
+          work.scope,
+        ),
+      };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.put<{
+    Params: { id: string; proposalId: string };
+    Body: { requirements?: unknown; unresolved?: unknown };
+  }>("/admin/api/work-items/:id/requirement-assistant/proposals/:proposalId", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      if (!Array.isArray(request.body?.requirements) || !Array.isArray(request.body?.unresolved)) {
+        return reply.code(400).send({ error: "proposal requirements and unresolved must be arrays" });
+      }
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const proposal = runtime.work.updateWorkRequirementAssistantProposal(
+        work.workItemId,
+        request.params.proposalId,
+        work.principalId,
+        work.scope,
+        request.body.requirements as WorkRequirement[],
+        request.body.unresolved as UnresolvedWorkRequirement[],
+      );
+      reply.header("cache-control", "no-store");
+      return { proposal };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.post<{
+    Params: { id: string; proposalId: string };
+    Body: { expectedWorkRevision?: number; expectedRequirementRevision?: number };
+  }>("/admin/api/work-items/:id/requirement-assistant/proposals/:proposalId/apply", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const result = applyWorkRequirementAssistantProposal(
+        runtime.work,
+        work.workItemId,
+        work.principalId,
+        work.scope,
+        request.params.proposalId,
+        Number(request.body?.expectedWorkRevision),
+        Number(request.body?.expectedRequirementRevision),
+        adminEventActor(request),
+      );
+      reply.header("cache-control", "no-store");
+      return { work: result.work, snapshot: result.snapshot, impact: result.impact };
     } catch (error) {
       return adminWorkError(error, reply);
     }
@@ -1272,6 +1745,92 @@ export async function startServer(
     }
   });
 
+  app.get<{
+    Params: { id: string };
+    Querystring: { workEventId?: string; expertEventId?: string; limit?: string };
+  }>("/admin/api/work-items/:id/activity", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    if (!/^[a-f0-9-]{36}$/i.test(request.params.id)) return reply.code(400).send({ error: "invalid WorkItem ID" });
+    const cursor: WorkActivityCursor = {
+      workEventId: request.query.workEventId === undefined ? 0 : Number(request.query.workEventId),
+      expertEventId: request.query.expertEventId === undefined ? 0 : Number(request.query.expertEventId),
+    };
+    const limit = request.query.limit === undefined ? 50 : Number(request.query.limit);
+    if (
+      ![cursor.workEventId, cursor.expertEventId].every((value) => Number.isSafeInteger(value) && value >= 0) ||
+      !Number.isSafeInteger(limit) ||
+      limit < 1 ||
+      limit > 100
+    ) {
+      return reply.code(400).send({ error: "invalid activity cursor or limit" });
+    }
+    try {
+      const runtime = requireWorkRuntime();
+      const owner = runtime.work.getWorkInternal(request.params.id);
+      const detail = runtime.orchestrator.getWork(request.params.id, owner.principalId, owner.scope);
+      const workPage = runtime.orchestrator.getEvents(
+        request.params.id,
+        owner.principalId,
+        owner.scope,
+        cursor.workEventId,
+        limit + 1,
+      );
+      const expertPage = runtime.tasks.ownerWorkEvents(
+        request.params.id,
+        owner.principalId,
+        owner.scope,
+        cursor.expertEventId,
+        limit + 1,
+      );
+      const taskRecords = new Map(
+        detail.attempts
+          .flatMap((attempt) => runtime.tasks.listByWorkAttempt(attempt.workAttemptId, owner.principalId, owner.scope))
+          .map((task) => [task.taskId, task]),
+      );
+      const generationCache = new Map<string, ReturnType<ExpertTaskStore["listRuntimeSessionGenerations"]>>();
+      const projected = projectWorkActivityPage(request.params.id, cursor, workPage.events, expertPage.events, limit, {
+        tasks: [...taskRecords.values()].map((task) => ({
+          taskId: task.taskId,
+          workItemId: task.workItemId,
+          workAttemptId: task.workAttemptId,
+          executionRef: task.executionRef,
+          executionReservationRef: task.executionReservationRef,
+          runId: task.runId,
+          runtimeSessionId: task.runtimeSessionId,
+        })),
+        executions: runtime.work.listDagExecutions(request.params.id).map((execution) => ({
+          nodeExecutionId: execution.nodeExecutionId,
+          workItemId: execution.workItemId,
+          idempotencyKey: execution.idempotencyKey,
+          createdDagRevision: execution.createdDagRevision,
+          startEnvironment: execution.startEnvironment ? { workerId: execution.startEnvironment.workerId } : null,
+        })),
+        reviewTaskIds: new Set(
+          detail.attempts.map((attempt) => attempt.reviewTaskId).filter((id): id is string => Boolean(id)),
+        ),
+        sessionForRun: (taskId, runId) => {
+          let generations = generationCache.get(taskId);
+          if (!generations) {
+            try {
+              generations = runtime.tasks.listRuntimeSessionGenerations(taskId, owner.principalId, owner.scope);
+            } catch {
+              return undefined;
+            }
+            generationCache.set(taskId, generations);
+          }
+          const generation = generations.find((item) => item.runIds.includes(runId));
+          return generation ? { generation: generation.generation, sessionId: generation.sessionId } : undefined;
+        },
+        workHasMore: workPage.events.length > limit,
+        expertHasMore: expertPage.hasMore,
+      });
+      reply.header("cache-control", "no-store");
+      return projected;
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
   app.get<{ Params: { id: string } }>("/admin/api/work-items/:id", async (request, reply) => {
     if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
     if (!/^[a-f0-9-]{36}$/i.test(request.params.id)) return reply.code(400).send({ error: "invalid WorkItem ID" });
@@ -1314,6 +1873,9 @@ export async function startServer(
         decision: body.decision,
         ...(body.reason?.trim() ? { reason: body.reason.trim() } : {}),
         actorPrincipalId: adminPrincipal.id,
+        actorId: adminEventActor(request).id ?? adminPrincipal.id,
+        actorKind: adminEventActor(request).kind,
+        actorSource: adminEventActor(request).source ?? "admin_api",
       });
       if (owner.orchestrationEngine === "dynamic-dag") {
         await runtime.dagRuntime.reconcileUntilBoundary(request.params.id, owner.principalId, owner.scope);
@@ -1388,7 +1950,10 @@ export async function startServer(
         body.expectedRevision,
         body.reason,
         undefined,
-        body.deploymentId ? { deploymentId: body.deploymentId } : {},
+        {
+          ...(body.deploymentId ? { deploymentId: body.deploymentId } : {}),
+          actor: adminEventActor(request),
+        },
       );
       await runtime.dagRuntime.reconcileUntilBoundary(request.params.id, owner.principalId, owner.scope);
       return adminWorkDetail(request.params.id);
@@ -1403,7 +1968,14 @@ export async function startServer(
     try {
       const runtime = requireWorkRuntime();
       const owner = runtime.work.getWorkInternal(request.params.id);
-      runtime.orchestrator.resumeWork(request.params.id, owner.principalId, owner.scope, owner.stateRevision);
+      runtime.orchestrator.resumeWork(
+        request.params.id,
+        owner.principalId,
+        owner.scope,
+        owner.stateRevision,
+        Date.now(),
+        adminEventActor(request),
+      );
       if (owner.orchestrationEngine === "dynamic-dag") {
         await runtime.dagRuntime.reconcileUntilBoundary(request.params.id, owner.principalId, owner.scope);
       }
@@ -1419,7 +1991,13 @@ export async function startServer(
     try {
       const runtime = requireWorkRuntime();
       const owner = runtime.work.getWorkInternal(request.params.id);
-      runtime.orchestrator.cancelWork(request.params.id, owner.principalId, owner.scope);
+      runtime.orchestrator.cancelWork(
+        request.params.id,
+        owner.principalId,
+        owner.scope,
+        Date.now(),
+        adminEventActor(request),
+      );
       return adminWorkDetail(request.params.id);
     } catch (error) {
       return adminWorkError(error, reply);
@@ -2374,7 +2952,7 @@ export async function startServer(
       reply.code(403);
       return { error: "admin API access denied" };
     }
-    const documents = service.listKnowledgeDocuments(adminPrincipal);
+    const documents = service.listKnowledgeDocuments(adminPrincipal, undefined, undefined, true);
     const grouped = new Map<
       string,
       { repository: string; documents: number; chunks: number; revision?: string; paths: string[] }
@@ -2420,6 +2998,16 @@ export async function startServer(
     }
     const repositories = request.query.repository ? [request.query.repository] : undefined;
     return service.getKnowledgeLifecycleAudit(adminPrincipal, repositories);
+  });
+
+  app.get<{ Querystring: { repository?: string } }>("/admin/api/knowledge/integrity-audit", async (request, reply) => {
+    if (!hasAdminAccess(request)) {
+      reply.code(403);
+      return { error: "admin API access denied" };
+    }
+    const repositories = request.query.repository ? [request.query.repository] : undefined;
+    reply.header("cache-control", "no-store");
+    return service.getKnowledgeIntegrityAudit(adminPrincipal, repositories);
   });
 
   app.post<{

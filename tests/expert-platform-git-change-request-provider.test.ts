@@ -372,3 +372,92 @@ test("GitLab SSH repository URLs use HTTPS for the GitLab API origin", async () 
     else process.env.TEST_CHANGE_REQUEST_TOKEN = previous;
   }
 });
+
+test("GitLab status reader returns exact merged, open and closed states without changing them", async () => {
+  const states = [
+    { state: "merged", merged_at: "2026-12-19T12:00:00.000Z" },
+    { state: "opened", merged_at: null },
+    { state: "closed", merged_at: null },
+  ];
+  const provider = new GitLabChangeRequestProvider(
+    "https://gitlab.example.com/team/project.git",
+    "hub-api-token",
+    async (url, init) => {
+      assert.equal(String(url), "https://gitlab.example.com/api/v4/projects/team%2Fproject/merge_requests/23");
+      assert.equal(init?.method, "GET");
+      assert.equal(init?.redirect, "error");
+      assert.equal((init?.headers as Record<string, string>)["private-token"], "hub-api-token");
+      const value = states.shift()!;
+      return new Response(
+        JSON.stringify({
+          iid: 23,
+          web_url: "https://gitlab.example.com/team/project/-/merge_requests/23",
+          ...value,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    },
+  );
+  assert.deepEqual(await provider.getStatus("23"), { state: "merged", mergedAt: "2026-12-19T12:00:00.000Z" });
+  assert.deepEqual(await provider.getStatus("23"), { state: "opened", mergedAt: null });
+  assert.deepEqual(await provider.getStatus("23"), { state: "closed", mergedAt: null });
+});
+
+test("GitLab status reader rejects mismatched IID and MR URL", async () => {
+  const provider = new GitLabChangeRequestProvider(
+    "https://gitlab.example.com/team/project.git",
+    "hub-api-token",
+    async () =>
+      new Response(
+        JSON.stringify({
+          iid: 24,
+          web_url: "https://gitlab.example.com/other/project/-/merge_requests/24",
+          state: "merged",
+          merged_at: "2026-12-19T12:00:00.000Z",
+        }),
+        { status: 200 },
+      ),
+  );
+  await assert.rejects(() => provider.getStatus("23"), /CHANGE_REQUEST_TARGET_MISMATCH/);
+});
+
+test("GitLab status reader rejects unauthorized, missing and malformed provider responses", async () => {
+  for (const status of [401, 403, 404]) {
+    const provider = new GitLabChangeRequestProvider(
+      "https://gitlab.example.com/team/project.git",
+      "hub-api-token",
+      async () => new Response("", { status }),
+    );
+    await assert.rejects(() => provider.getStatus("23"), /CHANGE_REQUEST_STATUS_READ_FAILED/);
+  }
+  const malformed = new GitLabChangeRequestProvider(
+    "https://gitlab.example.com/team/project.git",
+    "hub-api-token",
+    async () =>
+      new Response(
+        JSON.stringify({
+          iid: 23,
+          web_url: "https://gitlab.example.com/team/project/-/merge_requests/23",
+          state: "merged",
+          merged_at: "not-a-date",
+        }),
+        { status: 200 },
+      ),
+  );
+  await assert.rejects(() => malformed.getStatus("23"), /CHANGE_REQUEST_RESPONSE_INVALID/);
+});
+
+test("GitLab status reader enforces its bounded request timeout", async () => {
+  const provider = new GitLabChangeRequestProvider(
+    "https://gitlab.example.com/team/project.git",
+    "hub-api-token",
+    async (_url, init) =>
+      await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+          once: true,
+        });
+      }),
+    5,
+  );
+  await assert.rejects(() => provider.getStatus("23"), /CHANGE_REQUEST_STATUS_TIMEOUT/);
+});

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -13,6 +13,15 @@ import {
 } from "./verification-policy.js";
 import { normalizeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
 import { sanitizeModelOutputPreview } from "./execution-activity.js";
+import {
+  evaluateSessionPressure,
+  normalizeSessionObservation,
+  normalizeSessionPolicy,
+  normalizeSessionUsage,
+  type RuntimeSessionGeneration,
+  type SessionContextObservation,
+  type SessionLifecyclePolicy,
+} from "./session-lifecycle.js";
 import { normalizeExecutorFailureDiagnostic, type ExecutorFailureDiagnostic } from "./executor-diagnostic.js";
 
 type TaskStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
@@ -116,6 +125,7 @@ export type Submission = {
   validationSnapshot?: VerificationPolicyStep[];
   executionKind?: TaskExecutionKind;
   executionWorkspaceAccess?: TaskWorkspaceAccess;
+  excludedWorkerId?: string;
 };
 export type TaskRecord = {
   taskId: string;
@@ -128,6 +138,7 @@ export type TaskRecord = {
   schemaVersion: number;
   executionKind: TaskExecutionKind;
   executionWorkspaceAccess: TaskWorkspaceAccess | null;
+  excludedWorkerId?: string | null;
   deploymentId?: string | null;
   deploymentConfigVersion?: number | null;
   deploymentSnapshot?: DeploymentTaskSnapshot | null;
@@ -181,6 +192,31 @@ export type TaskRunTurnRecord = {
   finishedAt: number | null;
 };
 
+export type ExpertTaskCollaborationMode = "consultation" | "recall";
+
+export interface ExpertTaskCollaborationContext {
+  task: TaskRecord;
+  principalId: string;
+  scope: string;
+  workerId: string;
+  runId: string;
+  fencing: number;
+  callCount: number;
+}
+
+export interface ExpertTaskCollaborationLinkInput {
+  parentTaskId: string;
+  parentRunId: string;
+  parentNodeExecutionId: string;
+  workItemId: string;
+  workAttemptId: string;
+  childTaskId: string;
+  mode: ExpertTaskCollaborationMode;
+  expertId: string;
+  requestDigest: string;
+  now?: number;
+}
+
 export type Claim = {
   taskId: string;
   runId: string;
@@ -207,12 +243,16 @@ export type Claim = {
   environmentIdentity?: string | null;
   validationSnapshot?: VerificationPolicyStep[];
   runtimeSessionId?: string | null;
+  collaborationToken?: string;
 };
 type Row = Record<string, unknown>;
 export class ExpertTaskStore {
   private readonly db: DatabaseSync;
 
-  constructor(file: string) {
+  private readonly sessionPolicy: SessionLifecyclePolicy | undefined;
+
+  constructor(file: string, sessionPolicy?: SessionLifecyclePolicy) {
+    this.sessionPolicy = normalizeSessionPolicy(sessionPolicy);
     mkdirSync(path.dirname(file), { recursive: true });
     this.db = new DatabaseSync(file);
     this.db.exec(`
@@ -239,6 +279,7 @@ export class ExpertTaskStore {
         result TEXT,
         run_id TEXT,
         worker_id TEXT,
+        excluded_worker_id TEXT,
         lease_until INTEGER,
         fencing INTEGER NOT NULL DEFAULT 0,
         UNIQUE(principal_id, scope, idempotency_key)
@@ -250,7 +291,32 @@ export class ExpertTaskStore {
         needs_rework INTEGER CHECK (needs_rework IN (0,1) OR needs_rework IS NULL),
         updated_at INTEGER NOT NULL
       );
-      CREATE TABLE IF NOT EXISTS expert_runs (
+      CREATE TABLE IF NOT EXISTS expert_task_collaboration_capabilities (
+        token_hash TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES expert_tasks(task_id),
+        run_id TEXT NOT NULL,
+        worker_id TEXT NOT NULL,
+        fencing INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        call_count INTEGER NOT NULL DEFAULT 0,
+        revoked_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_expert_task_collaboration_capabilities_task
+        ON expert_task_collaboration_capabilities(task_id,run_id,revoked_at);
+      CREATE TABLE IF NOT EXISTS expert_task_collaborations (
+        collaboration_id TEXT PRIMARY KEY,
+        parent_task_id TEXT NOT NULL REFERENCES expert_tasks(task_id),
+        parent_run_id TEXT NOT NULL,
+        parent_node_execution_id TEXT NOT NULL,
+        work_item_id TEXT NOT NULL,
+        work_attempt_id TEXT NOT NULL,
+        child_task_id TEXT NOT NULL REFERENCES expert_tasks(task_id),
+        mode TEXT NOT NULL CHECK(mode IN ('consultation','recall')),
+        expert_id TEXT NOT NULL,
+        request_digest TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE(parent_run_id,request_digest)
+      );      CREATE TABLE IF NOT EXISTS expert_runs (
         run_id TEXT PRIMARY KEY,
         task_id TEXT NOT NULL REFERENCES expert_tasks(task_id),
         worker_id TEXT NOT NULL,
@@ -302,6 +368,7 @@ export class ExpertTaskStore {
     this.ensureTaskColumn("cancellation_requested", "INTEGER NOT NULL DEFAULT 0");
     this.ensureTaskColumn("source_session_id", "TEXT");
     this.ensureTaskColumn("source_client", "TEXT");
+    this.ensureTaskColumn("excluded_worker_id", "TEXT");
     this.ensureTaskColumn("source_request_id", "TEXT");
     this.ensureTaskColumn("source_request_slot", "TEXT");
     this.ensureTaskColumn("deployment_id", "TEXT");
@@ -354,6 +421,37 @@ export class ExpertTaskStore {
     );
     this.ensureRunColumn("problem", "TEXT");
     this.ensureRunColumn("diagnostic_json", "TEXT");
+    this.ensureRunColumn("session_generation", "INTEGER");
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS expert_runtime_session_generations (
+        task_id TEXT NOT NULL REFERENCES expert_tasks(task_id),
+        generation INTEGER NOT NULL CHECK(generation>0),
+        session_id TEXT,
+        created_at INTEGER NOT NULL,
+        retired_at INTEGER,
+        observation_json TEXT,
+        observation_run_id TEXT,
+        PRIMARY KEY(task_id,generation),
+        UNIQUE(task_id,session_id)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_runtime_session_active
+        ON expert_runtime_session_generations(task_id) WHERE retired_at IS NULL;
+      CREATE TABLE IF NOT EXISTS expert_runtime_usage_observations (
+        run_id TEXT NOT NULL REFERENCES expert_runs(run_id),
+        source_sequence INTEGER NOT NULL,
+        usage_json TEXT NOT NULL,
+        observed_at INTEGER NOT NULL,
+        PRIMARY KEY(run_id,source_sequence)
+      );
+      INSERT OR IGNORE INTO expert_runtime_session_generations(task_id,generation,session_id,created_at)
+        SELECT task_id,1,runtime_session_id,COALESCE(created_at,0)
+        FROM expert_tasks AS task WHERE EXISTS (SELECT 1 FROM expert_runs WHERE task_id=task.task_id)
+          AND NOT EXISTS(SELECT 1 FROM expert_runtime_session_generations WHERE task_id=task.task_id);
+      UPDATE expert_runs SET session_generation=1
+        WHERE session_generation IS NULL AND EXISTS (
+          SELECT 1 FROM expert_runtime_session_generations s WHERE s.task_id=expert_runs.task_id AND s.generation=1
+        );
+    `);
     this.db.exec(
       `UPDATE expert_runs
        SET problem=(
@@ -555,6 +653,7 @@ export class ExpertTaskStore {
           workflowId: input.workflowId?.trim() || null,
           workflowVersion: input.workflowVersion ?? null,
           workspaceKey: input.workspaceKey?.trim() || null,
+          excludedWorkerId: input.excludedWorkerId?.trim() || null,
           workspacePermissionModel,
           workspaceOwnerUid,
           workspaceOwnerGid,
@@ -690,6 +789,11 @@ export class ExpertTaskStore {
           JSON.stringify(validationSnapshot),
           Date.now(),
         );
+      if (input.excludedWorkerId?.trim()) {
+        this.db
+          .prepare("UPDATE expert_tasks SET excluded_worker_id=? WHERE task_id=?")
+          .run(input.excludedWorkerId.trim(), taskId);
+      }
       if (hasEnvironment) {
         this.db
           .prepare(
@@ -728,6 +832,7 @@ export class ExpertTaskStore {
         workflowId: input.workflowId?.trim() || null,
         workflowVersion: input.workflowVersion ?? null,
         workspaceKey: input.workspaceKey?.trim() || null,
+        excludedWorkerId: input.excludedWorkerId?.trim() || null,
         workspacePermissionModel,
         workspaceOwnerUid,
         workspaceOwnerGid,
@@ -793,6 +898,7 @@ export class ExpertTaskStore {
             .prepare(
               `SELECT * FROM expert_tasks AS t WHERE expert_id=? AND (status='queued' OR (status='running' AND lease_until < ?))
                 AND (t.required_worker_id IS NULL OR t.required_worker_id=?)
+                AND (t.excluded_worker_id IS NULL OR t.excluded_worker_id<>?)
                 ${compatibilitySql}
                 AND NOT EXISTS (SELECT 1 FROM expert_tasks AS earlier
                   WHERE t.source_session_id IS NOT NULL AND earlier.rowid < t.rowid
@@ -801,11 +907,12 @@ export class ExpertTaskStore {
                     AND earlier.expert_id=t.expert_id AND earlier.status IN ('queued','running'))
                 ORDER BY t.rowid LIMIT 1`,
             )
-            .get(expertId, now, workerId, ...compatibilityArgs) as Row | undefined)
+            .get(expertId, now, workerId, workerId, ...compatibilityArgs) as Row | undefined)
         : (this.db
             .prepare(
               `SELECT * FROM expert_tasks AS t WHERE (status='queued' OR (status='running' AND lease_until < ?))
                 AND (t.required_worker_id IS NULL OR t.required_worker_id=?)
+                AND (t.excluded_worker_id IS NULL OR t.excluded_worker_id<>?)
                 ${compatibilitySql}
                 AND NOT EXISTS (SELECT 1 FROM expert_tasks AS earlier
                   WHERE t.source_session_id IS NOT NULL AND earlier.rowid < t.rowid
@@ -814,7 +921,7 @@ export class ExpertTaskStore {
                     AND earlier.expert_id=t.expert_id AND earlier.status IN ('queued','running'))
                 ORDER BY t.rowid LIMIT 1`,
             )
-            .get(now, workerId, ...compatibilityArgs) as Row | undefined);
+            .get(now, workerId, workerId, ...compatibilityArgs) as Row | undefined);
       if (!row) {
         this.db.exec("COMMIT");
         return null;
@@ -843,6 +950,26 @@ export class ExpertTaskStore {
       }
       const runId = randomUUID();
       const fencing = Number(row.fencing) + 1;
+      this.db
+        .prepare(
+          "UPDATE expert_task_collaboration_capabilities SET revoked_at=? WHERE task_id=? AND revoked_at IS NULL",
+        )
+        .run(now, taskId);
+      const collaborationToken =
+        row.source_client === "work_dag" &&
+        row.execution_kind === "agent" &&
+        row.work_item_id != null &&
+        row.work_attempt_id != null &&
+        String(row.idempotency_key).startsWith("dag:")
+          ? "shc_" + randomBytes(32).toString("base64url")
+          : undefined;
+      if (collaborationToken) {
+        this.db
+          .prepare(
+            "INSERT INTO expert_task_collaboration_capabilities(token_hash,task_id,run_id,worker_id,fencing,created_at) VALUES(?,?,?,?,?,?)",
+          )
+          .run(createHash("sha256").update(collaborationToken).digest("hex"), taskId, runId, workerId, fencing, now);
+      }
       const executionProblem = row.execution_problem == null ? String(row.problem) : String(row.execution_problem);
       const claimProblem =
         row.continuation_reason == null
@@ -855,9 +982,17 @@ export class ExpertTaskStore {
         .run(runId, workerId, now + leaseMs, fencing, taskId);
       this.db
         .prepare(
-          "INSERT INTO expert_runs(run_id,task_id,worker_id,fencing,status,problem) VALUES (?,?,?,?,'running',?)",
+          "INSERT OR IGNORE INTO expert_runtime_session_generations(task_id,generation,session_id,created_at) VALUES(?,1,?,?)",
         )
-        .run(runId, taskId, workerId, fencing, claimProblem);
+        .run(taskId, row.runtime_session_id == null ? null : String(row.runtime_session_id), now);
+      const sessionGeneration = this.db
+        .prepare("SELECT generation FROM expert_runtime_session_generations WHERE task_id=? AND retired_at IS NULL")
+        .get(taskId) as { generation: number };
+      this.db
+        .prepare(
+          "INSERT INTO expert_runs(run_id,task_id,worker_id,fencing,status,problem,session_generation) VALUES (?,?,?,?,'running',?,?)",
+        )
+        .run(runId, taskId, workerId, fencing, claimProblem, sessionGeneration.generation);
       this.event(taskId, runId, "running");
       this.db.exec("COMMIT");
       return {
@@ -885,6 +1020,7 @@ export class ExpertTaskStore {
           row.validation_snapshot_json ? JSON.parse(String(row.validation_snapshot_json)) : [],
         ),
         runtimeSessionId: row.runtime_session_id == null ? null : String(row.runtime_session_id),
+        ...(collaborationToken ? { collaborationToken } : {}),
         ...(row.deployment_snapshot_json
           ? { deploymentSnapshot: JSON.parse(String(row.deployment_snapshot_json)) as DeploymentTaskSnapshot }
           : {}),
@@ -1053,6 +1189,20 @@ export class ExpertTaskStore {
       ) {
         throw new Error("RUNTIME_SESSION_MISMATCH");
       }
+      if (runtimeSessionId) {
+        const old = this.db
+          .prepare(
+            "SELECT 1 FROM expert_runtime_session_generations WHERE task_id=? AND session_id=? AND retired_at IS NOT NULL",
+          )
+          .get(claim.taskId, runtimeSessionId);
+        if (old) throw new Error("RUNTIME_SESSION_MISMATCH");
+        const updated = this.db
+          .prepare(
+            "UPDATE expert_runtime_session_generations SET session_id=COALESCE(session_id,?) WHERE task_id=? AND retired_at IS NULL AND (session_id IS NULL OR session_id=?) AND generation=(SELECT session_generation FROM expert_runs WHERE run_id=?)",
+          )
+          .run(runtimeSessionId, claim.taskId, runtimeSessionId, claim.runId);
+        if (updated.changes !== 1) throw new Error("RUNTIME_SESSION_MISMATCH");
+      }
       if (workspaceChangeSummary && (!source?.commitSha || workspaceChangeSummary.baseCommit !== source.commitSha)) {
         throw new Error("WORKSPACE_CHANGE_BASE_MISMATCH");
       }
@@ -1094,6 +1244,7 @@ export class ExpertTaskStore {
       this.db.prepare("UPDATE expert_runs SET status='succeeded' WHERE run_id=?").run(claim.runId);
       this.closeActiveRunTurn(claim.runId, "succeeded", now);
       this.event(claim.taskId, claim.runId, "succeeded");
+      this.recordCollaborationChildTerminalEvent(claim.taskId, "succeeded", result, now);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -1138,6 +1289,7 @@ export class ExpertTaskStore {
         .run(terminalStatus, safeDiagnostic ? JSON.stringify(safeDiagnostic) : null, claim.runId);
       this.closeActiveRunTurn(claim.runId, "failed", now);
       this.event(claim.taskId, claim.runId, terminalStatus);
+      this.recordCollaborationChildTerminalEvent(claim.taskId, terminalStatus, reason, now);
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -1291,6 +1443,33 @@ export class ExpertTaskStore {
           runId,
         );
       if (changed.changes !== 1) throw new Error("TASK_CONTINUATION_NOT_ALLOWED");
+      const generation = this.db
+        .prepare("SELECT * FROM expert_runtime_session_generations WHERE task_id=? AND retired_at IS NULL")
+        .get(taskId) as Row | undefined;
+      const observation =
+        generation?.observation_run_id === runId && generation.observation_json
+          ? (JSON.parse(String(generation.observation_json)) as SessionContextObservation)
+          : null;
+      // Rotation is permitted only as part of an already-authorized continuation
+      // with durable reconstruction context, never from a running or failed turn.
+      if (
+        generation?.session_id != null &&
+        normalizedProblem &&
+        this.sessionPolicy &&
+        Number(generation.generation) <= this.sessionPolicy.maxRotations &&
+        evaluateSessionPressure(observation, this.sessionPolicy) === "high"
+      ) {
+        this.db
+          .prepare(
+            "UPDATE expert_runtime_session_generations SET retired_at=? WHERE task_id=? AND generation=? AND retired_at IS NULL",
+          )
+          .run(now, taskId, Number(generation.generation));
+        this.db
+          .prepare("INSERT INTO expert_runtime_session_generations(task_id,generation,created_at) VALUES(?,?,?)")
+          .run(taskId, Number(generation.generation) + 1, now);
+        this.db.prepare("UPDATE expert_tasks SET runtime_session_id=NULL WHERE task_id=?").run(taskId);
+        this.event(taskId, runId, "session.rotated");
+      }
       this.event(taskId, runId, "continuation_queued");
       const updated = this.db.prepare("SELECT * FROM expert_tasks WHERE task_id=?").get(taskId) as Row;
       this.db.exec("COMMIT");
@@ -1299,6 +1478,69 @@ export class ExpertTaskStore {
       this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  /** Accept a trusted backend's explicit occupancy sample only, with active-claim fencing. */
+  recordSessionContextObservation(claim: Claim, observation: SessionContextObservation, now = Date.now()): void {
+    const normalized = normalizeSessionObservation(observation);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.assertActiveClaim(claim, now);
+      const updated = this.db
+        .prepare(
+          "UPDATE expert_runtime_session_generations SET observation_json=?,observation_run_id=? WHERE task_id=? AND retired_at IS NULL AND generation=(SELECT session_generation FROM expert_runs WHERE run_id=?)",
+        )
+        .run(JSON.stringify(normalized), claim.runId, claim.taskId, claim.runId);
+      if (updated.changes !== 1) throw new Error("STALE_ATTEMPT");
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  listRuntimeSessionGenerations(taskId: string, principalId: string, scope: string): RuntimeSessionGeneration[] {
+    this.get(taskId, principalId, scope);
+    return this.runtimeSessionGenerations(taskId);
+  }
+
+  listRuntimeUsageObservations(taskId: string, principalId: string, scope: string) {
+    this.get(taskId, principalId, scope);
+    return this.runtimeUsageObservations(taskId);
+  }
+
+  private runtimeUsageObservations(taskId: string) {
+    const rows = this.db
+      .prepare(
+        "SELECT u.run_id,u.source_sequence,u.usage_json,u.observed_at FROM expert_runtime_usage_observations u JOIN expert_runs r ON r.run_id=u.run_id WHERE r.task_id=? ORDER BY r.rowid,u.source_sequence",
+      )
+      .all(taskId) as Row[];
+    return rows.map((row) => ({
+      runId: String(row.run_id),
+      sourceSequence: Number(row.source_sequence),
+      usage: normalizeSessionUsage(JSON.parse(String(row.usage_json)))!,
+      observedAt: Number(row.observed_at),
+    }));
+  }
+
+  private runtimeSessionGenerations(taskId: string): RuntimeSessionGeneration[] {
+    const rows = this.db
+      .prepare("SELECT * FROM expert_runtime_session_generations WHERE task_id=? ORDER BY generation")
+      .all(taskId) as Row[];
+    const runs = this.db
+      .prepare("SELECT run_id,session_generation FROM expert_runs WHERE task_id=? ORDER BY rowid")
+      .all(taskId) as Row[];
+    return rows.map((row) => ({
+      generation: Number(row.generation),
+      sessionId: row.session_id == null ? null : String(row.session_id),
+      status: row.retired_at == null ? "active" : "retired",
+      runIds: runs.filter((run) => run.session_generation === row.generation).map((run) => String(run.run_id)),
+      createdAt: Number(row.created_at),
+      retiredAt: row.retired_at == null ? null : Number(row.retired_at),
+      lastContextObservation: row.observation_json
+        ? (JSON.parse(String(row.observation_json)) as SessionContextObservation)
+        : null,
+    }));
   }
 
   requireWorker(taskId: string, workerId: string): TaskRecord {
@@ -1396,6 +1638,7 @@ export class ExpertTaskStore {
       if (row.status === "queued") {
         this.db.prepare("UPDATE expert_tasks SET status='cancelled' WHERE task_id=? AND status='queued'").run(taskId);
         this.event(taskId, null, "cancelled");
+        this.recordCollaborationChildTerminalEvent(taskId, "cancelled", "Task cancelled");
       } else if (row.status === "running") {
         const changed = this.db
           .prepare(
@@ -1426,6 +1669,7 @@ export class ExpertTaskStore {
       if (row.status === "queued") {
         this.db.prepare("UPDATE expert_tasks SET status='cancelled' WHERE task_id=?").run(taskId);
         this.event(taskId, null, "cancelled");
+        this.recordCollaborationChildTerminalEvent(taskId, "cancelled", "Task cancelled");
         outcome = "cancelled";
       } else if (row.cancellation_requested) {
         outcome = "already_requested";
@@ -1450,9 +1694,31 @@ export class ExpertTaskStore {
         { status: string } | undefined;
       if (!row) throw new Error("TASK_NOT_FOUND");
       if (!["succeeded", "failed", "cancelled"].includes(row.status)) throw new Error("TASK_NOT_TERMINAL");
+      const activeCollaborations = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM expert_task_collaborations c JOIN expert_tasks child ON child.task_id=c.child_task_id WHERE c.parent_task_id=? AND child.status IN (?,?)",
+        )
+        .get(taskId, "queued", "running") as { count: number };
+      if (Number(activeCollaborations.count) > 0) throw new Error("TASK_HAS_ACTIVE_COLLABORATION");
+      const activeParentCollaborations = this.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM expert_task_collaborations c JOIN expert_tasks parent ON parent.task_id=c.parent_task_id WHERE c.child_task_id=? AND parent.status=?",
+        )
+        .get(taskId, "running") as { count: number };
+      if (Number(activeParentCollaborations.count) > 0) throw new Error("TASK_HAS_ACTIVE_COLLABORATION");
+      this.db.prepare("DELETE FROM expert_task_collaboration_capabilities WHERE task_id=?").run(taskId);
+      this.db
+        .prepare("DELETE FROM expert_task_collaborations WHERE parent_task_id=? OR child_task_id=?")
+        .run(taskId, taskId);
       this.db.prepare("DELETE FROM expert_task_feedback WHERE task_id=?").run(taskId);
       this.db.prepare("DELETE FROM expert_events WHERE task_id=?").run(taskId);
+      this.db
+        .prepare(
+          "DELETE FROM expert_runtime_usage_observations WHERE run_id IN (SELECT run_id FROM expert_runs WHERE task_id=?)",
+        )
+        .run(taskId);
       this.db.prepare("DELETE FROM expert_runs WHERE task_id=?").run(taskId);
+      this.db.prepare("DELETE FROM expert_runtime_session_generations WHERE task_id=?").run(taskId);
       this.db.prepare("DELETE FROM expert_tasks WHERE task_id=?").run(taskId);
       this.db.exec("COMMIT");
     } catch (error) {
@@ -1469,6 +1735,246 @@ export class ExpertTaskStore {
       .get(claim.taskId, claim.runId, claim.workerId, claim.fencing) as Row | undefined;
     if (!row) throw new Error("STALE_ATTEMPT");
     return Number(row.cancellation_requested) === 1;
+  }
+
+  getCollaborationContext(token: string, tenantId: string, now = Date.now()): ExpertTaskCollaborationContext {
+    if (!/^shc_[A-Za-z0-9_-]{43}$/.test(token) || !tenantId.trim() || !Number.isFinite(now)) {
+      throw new Error("COLLABORATION_CONTEXT_INVALID");
+    }
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const row = this.db
+      .prepare(
+        "SELECT t.*, c.run_id AS collaboration_run_id, c.worker_id AS collaboration_worker_id, c.fencing AS collaboration_fencing, c.call_count AS collaboration_call_count FROM expert_task_collaboration_capabilities c JOIN expert_tasks t ON t.task_id=c.task_id WHERE c.token_hash=? AND t.scope=? AND t.status='running' AND t.run_id=c.run_id AND t.worker_id=c.worker_id AND t.fencing=c.fencing AND t.lease_until>=? AND t.cancellation_requested=0 AND t.source_client='work_dag' AND t.execution_kind='agent' AND t.work_item_id IS NOT NULL AND t.work_attempt_id IS NOT NULL AND t.idempotency_key LIKE 'dag:%' AND c.revoked_at IS NULL",
+      )
+      .get(tokenHash, tenantId, now) as Row | undefined;
+    if (!row) throw new Error("COLLABORATION_CONTEXT_INVALID");
+    return {
+      task: this.fromRow(row),
+      principalId: String(row.principal_id),
+      scope: String(row.scope),
+      workerId: String(row.collaboration_worker_id),
+      runId: String(row.collaboration_run_id),
+      fencing: Number(row.collaboration_fencing),
+      callCount: Number(row.collaboration_call_count),
+    };
+  }
+
+  reserveCollaborationContext(
+    token: string,
+    tenantId: string,
+    maxCalls = 3,
+    now = Date.now(),
+  ): ExpertTaskCollaborationContext {
+    if (
+      !/^shc_[A-Za-z0-9_-]{43}$/.test(token) ||
+      !tenantId.trim() ||
+      !Number.isSafeInteger(maxCalls) ||
+      maxCalls < 1 ||
+      maxCalls > 10 ||
+      !Number.isFinite(now)
+    ) {
+      throw new Error("COLLABORATION_CONTEXT_INVALID");
+    }
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare(
+          "SELECT t.*, c.run_id AS collaboration_run_id, c.worker_id AS collaboration_worker_id, c.fencing AS collaboration_fencing, c.call_count AS collaboration_call_count FROM expert_task_collaboration_capabilities c JOIN expert_tasks t ON t.task_id=c.task_id WHERE c.token_hash=? AND t.scope=? AND t.status='running' AND t.run_id=c.run_id AND t.worker_id=c.worker_id AND t.fencing=c.fencing AND t.lease_until>=? AND t.cancellation_requested=0 AND t.source_client='work_dag' AND t.execution_kind='agent' AND t.work_item_id IS NOT NULL AND t.work_attempt_id IS NOT NULL AND t.idempotency_key LIKE 'dag:%' AND c.revoked_at IS NULL",
+        )
+        .get(tokenHash, tenantId, now) as Row | undefined;
+      if (!row) throw new Error("COLLABORATION_CONTEXT_INVALID");
+      const callCount = Number(row.collaboration_call_count);
+      if (!Number.isSafeInteger(callCount) || callCount >= maxCalls) {
+        throw new Error("COLLABORATION_BUDGET_EXCEEDED");
+      }
+      this.db
+        .prepare(
+          "UPDATE expert_task_collaboration_capabilities SET call_count=call_count+1 WHERE token_hash=? AND call_count=? AND revoked_at IS NULL",
+        )
+        .run(tokenHash, callCount);
+      const context = {
+        task: this.fromRow(row),
+        principalId: String(row.principal_id),
+        scope: String(row.scope),
+        workerId: String(row.collaboration_worker_id),
+        runId: String(row.collaboration_run_id),
+        fencing: Number(row.collaboration_fencing),
+        callCount: callCount + 1,
+      };
+      this.db.exec("COMMIT");
+      return context;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  recordCollaborationLink(input: ExpertTaskCollaborationLinkInput): void {
+    const values = [
+      input.parentTaskId,
+      input.parentRunId,
+      input.parentNodeExecutionId,
+      input.workItemId,
+      input.workAttemptId,
+      input.childTaskId,
+      input.expertId,
+      input.requestDigest,
+    ];
+    if (
+      values.some((value) => !value.trim()) ||
+      (input.mode !== "consultation" && input.mode !== "recall") ||
+      !/^[a-f0-9]{64}$/.test(input.requestDigest)
+    ) {
+      throw new Error("INVALID_COLLABORATION_LINK");
+    }
+    const now = input.now ?? Date.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db
+        .prepare(
+          "SELECT child_task_id,mode,expert_id FROM expert_task_collaborations WHERE parent_run_id=? AND request_digest=?",
+        )
+        .get(input.parentRunId, input.requestDigest) as
+        { child_task_id: string; mode: string; expert_id: string } | undefined;
+      if (existing) {
+        if (
+          String(existing.child_task_id) !== input.childTaskId ||
+          existing.mode !== input.mode ||
+          existing.expert_id !== input.expertId
+        ) {
+          throw new Error("COLLABORATION_IDEMPOTENCY_CONFLICT");
+        }
+        this.db.exec("COMMIT");
+        return;
+      }
+      const parent = this.db
+        .prepare(
+          "SELECT principal_id,scope,work_item_id,work_attempt_id,run_id,worker_id,status,source_client,execution_kind,idempotency_key FROM expert_tasks WHERE task_id=?",
+        )
+        .get(input.parentTaskId) as Row | undefined;
+      const child = this.db
+        .prepare(
+          "SELECT principal_id,scope,source_client,excluded_worker_id,execution_kind,execution_workspace_access,work_item_id,work_attempt_id,workspace_key,status,result FROM expert_tasks WHERE task_id=?",
+        )
+        .get(input.childTaskId) as Row | undefined;
+      if (
+        !parent ||
+        !child ||
+        parent.status !== "running" ||
+        parent.run_id !== input.parentRunId ||
+        parent.source_client !== "work_dag" ||
+        parent.execution_kind !== "agent" ||
+        parent.worker_id == null ||
+        !String(parent.idempotency_key).startsWith("dag:") ||
+        parent.work_item_id !== input.workItemId ||
+        parent.work_attempt_id !== input.workAttemptId ||
+        child.principal_id !== parent.principal_id ||
+        child.scope !== parent.scope ||
+        child.source_client !== "work_dag_collaboration" ||
+        child.excluded_worker_id !== parent.worker_id ||
+        child.execution_kind !== "agent" ||
+        child.execution_workspace_access !== "read-only" ||
+        child.work_item_id != null ||
+        child.work_attempt_id != null ||
+        child.workspace_key != null
+      ) {
+        throw new Error("COLLABORATION_LINK_BINDING_INVALID");
+      }
+      this.db
+        .prepare(
+          "INSERT INTO expert_task_collaborations(collaboration_id,parent_task_id,parent_run_id,parent_node_execution_id,work_item_id,work_attempt_id,child_task_id,mode,expert_id,request_digest,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          randomUUID(),
+          input.parentTaskId,
+          input.parentRunId,
+          input.parentNodeExecutionId,
+          input.workItemId,
+          input.workAttemptId,
+          input.childTaskId,
+          input.mode,
+          input.expertId,
+          input.requestDigest,
+          now,
+        );
+      const details = JSON.stringify({
+        childTaskId: input.childTaskId,
+        sourceNodeExecutionId: input.parentNodeExecutionId,
+        mode: input.mode,
+        expertId: input.expertId,
+      });
+      this.db
+        .prepare("INSERT INTO expert_events(task_id,run_id,event_type,details,created_at) VALUES(?,?,?,?,?)")
+        .run(input.parentTaskId, input.parentRunId, "collaboration.requested", details, now);
+      if (child.status === "succeeded" || child.status === "failed" || child.status === "cancelled") {
+        this.recordCollaborationChildTerminalEvent(input.childTaskId, child.status, String(child.result ?? ""), now);
+      }
+      this.trimTaskEvents(input.parentTaskId);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  getCollaborationLinkForChild(childTaskId: string): {
+    parentTaskId: string;
+    parentRunId: string;
+    parentNodeExecutionId: string;
+    workItemId: string;
+    workAttemptId: string;
+    childTaskId: string;
+    mode: ExpertTaskCollaborationMode;
+    expertId: string;
+  } | null {
+    const row = this.db
+      .prepare(
+        "SELECT parent_task_id,parent_run_id,parent_node_execution_id,work_item_id,work_attempt_id,child_task_id,mode,expert_id FROM expert_task_collaborations WHERE child_task_id=?",
+      )
+      .get(childTaskId) as Row | undefined;
+    return row
+      ? {
+          parentTaskId: String(row.parent_task_id),
+          parentRunId: String(row.parent_run_id),
+          parentNodeExecutionId: String(row.parent_node_execution_id),
+          workItemId: String(row.work_item_id),
+          workAttemptId: String(row.work_attempt_id),
+          childTaskId: String(row.child_task_id),
+          mode: row.mode as ExpertTaskCollaborationMode,
+          expertId: String(row.expert_id),
+        }
+      : null;
+  }
+
+  listCollaborationsForWorkItem(workItemId: string): Array<{
+    parentTaskId: string;
+    parentRunId: string;
+    parentNodeExecutionId: string;
+    workAttemptId: string;
+    childTaskId: string;
+    childStatus: TaskStatus;
+    mode: ExpertTaskCollaborationMode;
+    expertId: string;
+    createdAt: number;
+  }> {
+    return (
+      this.db
+        .prepare(
+          "SELECT c.parent_task_id,c.parent_run_id,c.parent_node_execution_id,c.work_attempt_id,c.child_task_id,c.mode,c.expert_id,c.created_at,t.status AS child_status FROM expert_task_collaborations c JOIN expert_tasks t ON t.task_id=c.child_task_id WHERE c.work_item_id=? ORDER BY c.created_at,c.collaboration_id",
+        )
+        .all(workItemId) as Row[]
+    ).map((row) => ({
+      parentTaskId: String(row.parent_task_id),
+      parentRunId: String(row.parent_run_id),
+      parentNodeExecutionId: String(row.parent_node_execution_id),
+      workAttemptId: String(row.work_attempt_id),
+      childTaskId: String(row.child_task_id),
+      childStatus: row.child_status as TaskStatus,
+      mode: row.mode as ExpertTaskCollaborationMode,
+      expertId: String(row.expert_id),
+      createdAt: Number(row.created_at),
+    }));
   }
 
   close(): void {
@@ -1544,7 +2050,7 @@ export class ExpertTaskStore {
       .get(taskId) as Row | undefined;
     const runRows = this.db
       .prepare(
-        "SELECT run_id,task_id,worker_id,fencing,status,problem,diagnostic_json FROM expert_runs WHERE task_id=? ORDER BY rowid",
+        "SELECT run_id,task_id,worker_id,fencing,status,problem,diagnostic_json,session_generation FROM expert_runs WHERE task_id=? ORDER BY rowid",
       )
       .all(taskId) as Row[];
     const runs = runRows.map((row) => ({
@@ -1554,6 +2060,7 @@ export class ExpertTaskStore {
       fencing: row.fencing,
       status: row.status,
       problem: row.problem,
+      session_generation: row.session_generation,
       diagnostic:
         row.diagnostic_json == null
           ? null
@@ -1571,6 +2078,8 @@ export class ExpertTaskStore {
       task,
       feedback: feedbackRow ? this.feedbackFromRow(feedbackRow) : null,
       runs,
+      runtimeSessionGenerations: this.runtimeSessionGenerations(taskId),
+      runtimeUsage: this.runtimeUsageObservations(taskId),
       events,
       eventsPage: { total, limit, offset, hasNewer: offset > 0, hasOlder: offset + events.length < total },
     };
@@ -1813,7 +2322,20 @@ export class ExpertTaskStore {
     details = "",
   ): void {
     const safeDetails =
-      stage === "model.output" ? sanitizeModelOutputPreview(details) : stage === "model.failed" ? details.trim() : "";
+      stage === "model.output"
+        ? sanitizeModelOutputPreview(details)
+        : stage === "model.failed"
+          ? details.trim()
+          : stage === "model.usage"
+            ? (() => {
+                try {
+                  const value = normalizeSessionUsage(JSON.parse(details));
+                  return value ? JSON.stringify(value) : "";
+                } catch {
+                  return "";
+                }
+              })()
+            : "";
     if (
       !(
         [
@@ -1821,6 +2343,7 @@ export class ExpertTaskStore {
           "model.active",
           "model.output",
           "model.completed",
+          "model.usage",
           "model.failed",
           "tool.activity",
         ] as string[]
@@ -1836,7 +2359,9 @@ export class ExpertTaskStore {
         ? !safeDetails || safeDetails.length > 1600
         : stage === "model.failed"
           ? safeDetails !== "" && !/^[A-Z][A-Z0-9_]{0,79}$/.test(safeDetails)
-          : details !== "")
+          : stage === "model.usage"
+            ? !safeDetails
+            : details !== "")
     )
       throw new Error("INVALID_ACTIVITY_EVENT");
     this.db.exec("BEGIN IMMEDIATE");
@@ -1848,6 +2373,25 @@ export class ExpertTaskStore {
         )
         .get(claim.taskId, claim.runId, claim.workerId, claim.fencing, now);
       if (!row) throw new Error("STALE_ATTEMPT");
+      if (stage === "model.usage") {
+        const priorUsage = this.db
+          .prepare("SELECT usage_json FROM expert_runtime_usage_observations WHERE run_id=? AND source_sequence=?")
+          .get(claim.runId, sourceSequence) as Row | undefined;
+        if (priorUsage && priorUsage.usage_json !== safeDetails) throw new Error("PROGRESS_SEQUENCE_CONFLICT");
+        // Persist at most 150 observed samples per run independently of the
+        // bounded activity feed. These remain best-effort observed totals.
+        if (!priorUsage) {
+          const count = this.db
+            .prepare("SELECT COUNT(*) AS n FROM expert_runtime_usage_observations WHERE run_id=?")
+            .get(claim.runId) as { n: number };
+          if (count.n < 150)
+            this.db
+              .prepare(
+                "INSERT INTO expert_runtime_usage_observations(run_id,source_sequence,usage_json,observed_at) VALUES(?,?,?,?)",
+              )
+              .run(claim.runId, sourceSequence, safeDetails, now);
+        }
+      }
       const prior = this.db
         .prepare(`SELECT event_type,details,tool_code,count FROM expert_events WHERE run_id=? AND source_sequence=?`)
         .get(claim.runId, sourceSequence) as Row | undefined;
@@ -1887,6 +2431,56 @@ export class ExpertTaskStore {
       )
       .get(claim.taskId, claim.runId, claim.workerId, claim.fencing, now);
     if (!row) throw new Error("STALE_ATTEMPT");
+  }
+
+  /**
+   * Read a bounded, sanitized progress view for the current task run.
+   * Event details and model text are intentionally excluded.
+   */
+  getProgressObservation(
+    taskId: string,
+    principalId: string,
+    scope: string,
+  ): {
+    status: TaskStatus;
+    runId: string | null;
+    leaseUntil: number | null;
+    cancellationRequested: boolean;
+    workItemId: string | null;
+    workAttemptId: string | null;
+    events: Array<{ type: string; timestampMs: number }>;
+  } {
+    const row = this.db
+      .prepare(
+        `SELECT status,run_id,lease_until,cancellation_requested,work_item_id,work_attempt_id
+       FROM expert_tasks WHERE task_id=? AND principal_id=? AND scope=?`,
+      )
+      .get(taskId, principalId, scope) as Row | undefined;
+    if (!row) throw new Error("TASK_NOT_FOUND_OR_FORBIDDEN");
+    const runId = row.run_id == null ? null : String(row.run_id);
+    const events =
+      runId === null
+        ? []
+        : (
+            this.db
+              .prepare(
+                `SELECT event_type,created_at FROM expert_events
+       WHERE task_id=? AND run_id=? ORDER BY event_id ASC LIMIT 150`,
+              )
+              .all(taskId, runId) as Row[]
+          ).map((event) => ({
+            type: String(event.event_type),
+            timestampMs: Number(event.created_at),
+          }));
+    return {
+      status: row.status as TaskStatus,
+      runId,
+      leaseUntil: row.lease_until == null ? null : Number(row.lease_until),
+      cancellationRequested: Number(row.cancellation_requested ?? 0) === 1,
+      workItemId: row.work_item_id == null ? null : String(row.work_item_id),
+      workAttemptId: row.work_attempt_id == null ? null : String(row.work_attempt_id),
+      events,
+    };
   }
 
   getActiveClaimTask(claim: Claim, now = Date.now()): TaskRecord {
@@ -1986,6 +2580,32 @@ export class ExpertTaskStore {
       .run(taskId, taskId);
   }
 
+  private recordCollaborationChildTerminalEvent(
+    childTaskId: string,
+    status: "succeeded" | "failed" | "cancelled",
+    result: string,
+    now = Date.now(),
+  ): void {
+    const link = this.db
+      .prepare(
+        "SELECT parent_task_id,parent_run_id,child_task_id,mode,expert_id FROM expert_task_collaborations WHERE child_task_id=?",
+      )
+      .get(childTaskId) as Row | undefined;
+    if (!link) return;
+    const details = JSON.stringify({
+      childTaskId: String(link.child_task_id),
+      mode: String(link.mode),
+      expertId: String(link.expert_id),
+      status,
+      advisoryOnly: true,
+      summary: sanitizeModelOutputPreview(result).slice(0, 1000),
+    });
+    this.db
+      .prepare("INSERT INTO expert_events(task_id,run_id,event_type,details,created_at) VALUES(?,?,?,?,?)")
+      .run(String(link.parent_task_id), String(link.parent_run_id), "collaboration.completed", details, now);
+    this.trimTaskEvents(String(link.parent_task_id));
+  }
+
   private event(taskId: string, runId: string | null, kind: string): void {
     this.db
       .prepare("INSERT INTO expert_events(task_id,run_id,event_type,created_at) VALUES(?,?,?,?)")
@@ -2073,6 +2693,7 @@ export class ExpertTaskStore {
         ? normalizeWorkspaceChangeSummary(JSON.parse(String(row.workspace_change_summary_json)))
         : null,
       requiredWorkerId: row.required_worker_id == null ? null : String(row.required_worker_id),
+      excludedWorkerId: row.excluded_worker_id == null ? null : String(row.excluded_worker_id),
       continuationCount: Number(row.continuation_count ?? 0),
       continuationReason: row.continuation_reason == null ? null : String(row.continuation_reason),
       executionRef: row.execution_ref == null ? null : String(row.execution_ref),

@@ -407,6 +407,8 @@ test("schema upgrade preserves in-flight Dynamic DAG execution while legacy unbo
         [
           "ALTER TABLE work_requirement_snapshots DROP COLUMN policy_context_json;",
           "ALTER TABLE work_dag_revisions DROP COLUMN output_contract_snapshot_json;",
+          "ALTER TABLE work_dag_revisions DROP COLUMN guidance_json;",
+          "ALTER TABLE work_dag_proposals DROP COLUMN guidance_json;",
           "ALTER TABLE work_dag_executions DROP COLUMN bound_requirement_revision;",
           "ALTER TABLE work_dag_facts DROP COLUMN resource_identity;",
           "ALTER TABLE work_dag_facts DROP COLUMN contract_version;",
@@ -433,6 +435,8 @@ test("schema upgrade preserves in-flight Dynamic DAG execution while legacy unbo
     const snapshot = store.getRequirementSnapshot(work.workItemId);
     assert.equal(store.getWorkInternal(work.workItemId).currentDagRevision, 1);
     assert.equal(store.getDagRevision(work.workItemId, 1).outputContractSnapshot, null);
+    assert.equal(store.getDagRevision(work.workItemId, 1).guidance, null);
+    assert.equal(store.listDagProposals(work.workItemId)[0]?.guidance, null);
     const inFlight = store.listDagExecutions(work.workItemId);
     assert.equal(inFlight.length, 1);
     assert.equal(inFlight[0]?.nodeExecutionId, running.nodeExecutionId);
@@ -819,6 +823,22 @@ test("workspace execution environment advances by CAS and stales older environme
       environmentIdentity: first.identity,
       verifierIdentity: "worker@1",
     });
+    const humanEvidence = store.recordEvidence(work.workItemId, "alice", "team-a", {
+      workAttemptId: attempt.workAttemptId,
+      type: "manual_check",
+      status: "passed",
+      source: "human_verified",
+      subjectRevision: "a".repeat(40),
+      actor: { kind: "human", id: "alice", source: "mcp" },
+    });
+    const evidenceEvent = store
+      .listEvents(work.workItemId)
+      .events.find((event) => event.details?.evidenceId === humanEvidence.evidenceId);
+    assert.ok(evidenceEvent);
+    assert.equal(evidenceEvent.actorKind, "human");
+    assert.equal(evidenceEvent.actorId, "alice");
+    assert.equal(evidenceEvent.actorSource, "mcp");
+    assert.equal(evidenceEvent.interventionKind, "evidence_submission");
 
     const second = (store as any).advanceWorkspaceExecutionEnvironment(
       workspace.workspaceId,
@@ -3308,5 +3328,359 @@ test("shared Reviewer configuration rejects enabled-without-deployment and inval
       () => store.putSharedReviewerConfig({ enabled: false, deploymentId: null, maxReworkAttempts: 11 }),
       /INVALID_SHARED_REVIEWER_CONFIG/,
     );
+  });
+});
+
+test("review and approval intervention events persist explicit actor identity and stable references", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "actor-attribution",
+      sourceType: "mcp",
+      title: "Actor attribution",
+      description: "persist the actor that made a review or approval decision",
+    });
+    const current = store.setCurrentSubjectRevision(
+      work.workItemId,
+      "alice",
+      "team-a",
+      work.stateRevision,
+      "subject-r1",
+    );
+    const review = store.submitReviewDecision(work.workItemId, "alice", "team-a", {
+      expectedRevision: current.stateRevision,
+      subjectRevision: "subject-r1",
+      decision: "accepted",
+      actorPrincipalId: "agent:ota-review",
+      actorKind: "agent",
+      actorSource: "expert_review",
+    });
+    const reviewEvent = store.listEvents(work.workItemId).events.find((event) => event.eventType === "review.decided");
+    assert.ok(reviewEvent);
+    assert.equal(reviewEvent.actorKind, "agent");
+    assert.equal(reviewEvent.actorId, "agent:ota-review");
+    assert.equal(reviewEvent.actorSource, "expert_review");
+    assert.equal(reviewEvent.interventionKind, "review_decision");
+    assert.equal(reviewEvent.interventionRef, review.reviewDecisionId);
+
+    const approval = store.recordApproval(work.workItemId, "alice", "team-a", {
+      expectedRevision: store.getWork(work.workItemId, "alice", "team-a").stateRevision,
+      actor: "alice",
+      role: "developer",
+      approvalScope: "publish_work_branch",
+      subjectType: "publication_artifact",
+      subjectRevision: "publication:artifact-r1",
+      decision: "approved",
+      actorKind: "human",
+      actorSource: "mcp",
+    });
+    const approvalEvent = store
+      .listEvents(work.workItemId)
+      .events.find((event) => event.eventType === "approval.decided");
+    assert.ok(approvalEvent);
+    assert.equal(approvalEvent.actorKind, "human");
+    assert.equal(approvalEvent.actorId, "alice");
+    assert.equal(approvalEvent.actorSource, "mcp");
+    assert.equal(approvalEvent.interventionKind, "approval_decision");
+    assert.equal(approvalEvent.interventionRef, approval.approvalId);
+  });
+});
+
+test("legacy intervention candidates and approvals backfill as unknown exactly once", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-intervention-backfill-"));
+  const file = path.join(dir, "runtime.db");
+  let store = new WorkOrchestrationStore(file);
+  try {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-intervention",
+      sourceType: "mcp",
+      title: "Legacy intervention",
+      description: "exercise old schema migration",
+    });
+    const current = store.setCurrentSubjectRevision(
+      work.workItemId,
+      "alice",
+      "team-a",
+      work.stateRevision,
+      "subject-r1",
+    );
+    store.submitReviewDecision(work.workItemId, "alice", "team-a", {
+      expectedRevision: current.stateRevision,
+      subjectRevision: "subject-r1",
+      decision: "rework",
+      actorPrincipalId: "alice",
+    });
+    const approval = store.recordApproval(work.workItemId, "alice", "team-a", {
+      expectedRevision: store.getWork(work.workItemId, "alice", "team-a").stateRevision,
+      actor: "alice",
+      role: "developer",
+      approvalScope: "publish_work_branch",
+      subjectType: "publication_artifact",
+      subjectRevision: "publication:legacy-r1",
+      decision: "approved",
+    });
+    store.close();
+
+    const legacy = new DatabaseSync(file);
+    const columns = new Set(
+      (legacy.prepare("PRAGMA table_info(work_events)").all() as Array<{ name: string }>).map((column) => column.name),
+    );
+    if (columns.has("actor_kind")) {
+      const insertLegacyEvent = legacy.prepare(
+        "INSERT INTO work_events(work_item_id,event_type,details,created_at) VALUES(?,?,?,?)",
+      );
+      for (const [eventType, createdAt] of [
+        ["requirement.updated", 500],
+        ["dag.replan_requested", 501],
+        ["work.resumed", 502],
+        ["work.cancelled", 503],
+        ["work_attempt.cancelled", 504],
+        ["work.rework", 505],
+      ] as const) {
+        insertLegacyEvent.run(work.workItemId, eventType, "{}", createdAt);
+      }
+      legacy.exec("PRAGMA foreign_keys=OFF");
+      legacy
+        .prepare(
+          "INSERT INTO work_evidence(evidence_id,work_item_id,work_attempt_id,type,status,source,subject_revision,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          "evidence-legacy",
+          work.workItemId,
+          "legacy-attempt",
+          "unit_test",
+          "passed",
+          "human_verified",
+          "subject-r1",
+          506,
+        );
+      insertLegacyEvent.run(
+        work.workItemId,
+        "evidence.recorded",
+        JSON.stringify({ evidenceId: "evidence-legacy" }),
+        506,
+      );
+      legacy.exec("DELETE FROM work_events WHERE event_type='approval.decided'");
+      legacy.exec("DROP INDEX IF EXISTS idx_work_event_intervention_ref");
+      legacy.exec("DROP INDEX IF EXISTS idx_work_event_intervention_item");
+      legacy.exec("ALTER TABLE work_events DROP COLUMN intervention_ref");
+      legacy.exec("ALTER TABLE work_events DROP COLUMN intervention_kind");
+      legacy.exec("ALTER TABLE work_events DROP COLUMN actor_source");
+      legacy.exec("ALTER TABLE work_events DROP COLUMN actor_id");
+      legacy.exec("ALTER TABLE work_events DROP COLUMN actor_kind");
+    }
+    legacy.close();
+
+    store = new WorkOrchestrationStore(file);
+    const events = store.listEvents(work.workItemId).events;
+    const reviewEvent = events.find((event) => event.eventType === "review.decided");
+    assert.ok(reviewEvent);
+    assert.equal(reviewEvent.actorKind, "unknown");
+    assert.equal(reviewEvent.interventionKind, "review_decision");
+    const approvalEvents = events.filter((event) => event.eventType === "approval.decided");
+    assert.equal(approvalEvents.length, 1);
+    assert.equal(approvalEvents[0]?.actorKind, "unknown");
+    assert.equal(approvalEvents[0]?.actorId, "alice");
+    assert.equal(approvalEvents[0]?.actorSource, "legacy_backfill");
+    assert.equal(approvalEvents[0]?.interventionKind, "approval_decision");
+    assert.equal(approvalEvents[0]?.interventionRef, approval.approvalId);
+    for (const [eventType, interventionKind] of [
+      ["requirement.updated", "user_update"],
+      ["dag.replan_requested", "manual_replan"],
+      ["work.resumed", "resume"],
+      ["work.cancelled", "cancel"],
+      ["work_attempt.cancelled", "cancel"],
+      ["work.rework", "rework"],
+      ["evidence.recorded", "evidence_submission"],
+    ] as const) {
+      const legacyEvent = events.find((event) => event.eventType === eventType);
+      assert.ok(legacyEvent, eventType);
+      assert.equal(legacyEvent.actorKind, "unknown", eventType);
+      assert.equal(legacyEvent.interventionKind, interventionKind, eventType);
+    }
+    store.close();
+
+    store = new WorkOrchestrationStore(file);
+    assert.equal(
+      store.listEvents(work.workItemId).events.filter((event) => event.eventType === "approval.decided").length,
+      1,
+    );
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit resume and cancel actions persist human attribution while untrusted paths stay unknown", () => {
+  withStore((store) => {
+    const actor = { kind: "human" as const, id: "alice", source: "mcp" };
+    const resumeWork = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "resume-actor",
+      sourceType: "mcp",
+      title: "Resume actor",
+      description: "verify explicit resume attribution",
+    });
+    const blocked = store.blockWork(
+      resumeWork.workItemId,
+      "alice",
+      "team-a",
+      resumeWork.stateRevision,
+      "manual",
+      "waiting",
+      100,
+      {
+        resumeCondition: "manual",
+        blockedByType: "review",
+      },
+    );
+    store.resumeBlockedWork(blocked.workItemId, "alice", "team-a", blocked.stateRevision, "queued", 200, undefined, {
+      actor,
+    });
+    const resumed = store.listEvents(resumeWork.workItemId).events.find((event) => event.eventType === "work.resumed");
+    assert.ok(resumed);
+    assert.equal(resumed.actorKind, "human");
+    assert.equal(resumed.actorId, "alice");
+    assert.equal(resumed.actorSource, "mcp");
+    assert.equal(resumed.interventionKind, "resume");
+
+    const cancelWork = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "cancel-actor",
+      sourceType: "mcp",
+      title: "Cancel actor",
+      description: "verify explicit cancellation attribution",
+    });
+    store.transitionWork(
+      cancelWork.workItemId,
+      "alice",
+      "team-a",
+      cancelWork.stateRevision,
+      "cancelled",
+      300,
+      undefined,
+      actor,
+    );
+    const cancelled = store
+      .listEvents(cancelWork.workItemId)
+      .events.find((event) => event.eventType === "work.cancelled");
+    assert.ok(cancelled);
+    assert.equal(cancelled.actorKind, "human");
+    assert.equal(cancelled.actorId, "alice");
+    assert.equal(cancelled.actorSource, "mcp");
+    assert.equal(cancelled.interventionKind, "cancel");
+  });
+});
+
+test("aggregate intervention analytics excludes unknown completed work from the autonomous-rate denominator", () => {
+  withStore((store) => {
+    const createCompleted = (key: string, actorKind?: "human" | "agent") => {
+      const created = store.createOrReuseWork({
+        principalId: "alice",
+        scope: "team-a",
+        idempotencyKey: key,
+        sourceType: "mcp",
+        title: key,
+        description: "aggregate intervention analytics fixture",
+      });
+      const current = store.setCurrentSubjectRevision(
+        created.workItemId,
+        "alice",
+        "team-a",
+        created.stateRevision,
+        "subject-r1",
+      );
+      if (actorKind !== undefined || key === "unknown") {
+        store.submitReviewDecision(created.workItemId, "alice", "team-a", {
+          expectedRevision: current.stateRevision,
+          subjectRevision: "subject-r1",
+          decision: "accepted",
+          actorPrincipalId: actorKind === "agent" ? "agent:reviewer" : "alice",
+          ...(actorKind ? { actorKind, actorSource: actorKind === "agent" ? "expert_review" : "mcp" } : {}),
+        });
+      }
+      if (key === "human-partial") {
+        const beforeUnknown = store.getWork(created.workItemId, "alice", "team-a");
+        store.submitReviewDecision(created.workItemId, "alice", "team-a", {
+          expectedRevision: beforeUnknown.stateRevision,
+          subjectRevision: "subject-r1",
+          decision: "accepted",
+          actorPrincipalId: "legacy-reviewer",
+        });
+      }
+      const latest = store.getWork(created.workItemId, "alice", "team-a");
+      store.transitionWork(created.workItemId, "alice", "team-a", latest.stateRevision, "completed", 100);
+    };
+    createCompleted("autonomous");
+    createCompleted("human", "human");
+    createCompleted("agent", "agent");
+    createCompleted("unknown");
+    createCompleted("human-partial", "human");
+    const running = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "running",
+      sourceType: "mcp",
+      title: "running",
+      description: "not part of completed denominator",
+    });
+    const summary = store.getWorkInterventionAnalyticsSummary();
+    assert.equal(summary.completion.completedWorkItems, 5);
+    assert.equal(summary.completion.autonomousCompletedWorkItems, 2);
+    assert.equal(summary.completion.humanAssistedCompletedWorkItems, 2);
+    assert.equal(summary.completion.unknownAttributionCompletedWorkItems, 1);
+    assert.equal(summary.completion.partiallyAttributedHumanAssistedCompletedWorkItems, 1);
+    assert.equal(summary.completion.fullyAttributedCompletedWorkItems, 3);
+    assert.equal(summary.completion.classifiedCompletedWorkItems, 4);
+    assert.equal(summary.completion.autonomousCompletionRate, 0.5);
+    assert.equal(summary.completion.attributionCoverageRate, 3 / 5);
+    assert.equal(summary.completion.classificationCoverageRate, 4 / 5);
+    assert.equal(summary.interventions.byActorKind.human, 2);
+    assert.equal(summary.interventions.byActorKind.agent, 1);
+    assert.equal(summary.interventions.byActorKind.unknown, 2);
+    assert.ok(running.workItemId);
+  });
+});
+
+test("per-WorkItem intervention summary counts the full event history while bounding detail payloads", () => {
+  withStore((store) => {
+    const created = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "intervention-summary-bounds",
+      sourceType: "mcp",
+      title: "Intervention summary bounds",
+      description: "verify aggregate counts do not truncate with details",
+    });
+    let current = store.setCurrentSubjectRevision(
+      created.workItemId,
+      "alice",
+      "team-a",
+      created.stateRevision,
+      "subject-r1",
+    );
+    for (let index = 0; index < 105; index += 1) {
+      current = store.getWork(created.workItemId, "alice", "team-a");
+      store.submitReviewDecision(created.workItemId, "alice", "team-a", {
+        expectedRevision: current.stateRevision,
+        subjectRevision: "subject-r1",
+        decision: "accepted",
+        actorPrincipalId: index % 2 === 0 ? "alice" : "agent:reviewer",
+        actorKind: index % 2 === 0 ? "human" : "agent",
+        actorSource: index % 2 === 0 ? "mcp" : "expert_review",
+      });
+    }
+    const summary = store.getWorkInterventionSummary(created.workItemId);
+    assert.equal(summary.total, 105);
+    assert.equal(summary.details.length, 100);
+    assert.equal(summary.truncated, 5);
+    assert.equal(summary.byActorKind.human, 53);
+    assert.equal(summary.byActorKind.agent, 52);
+    assert.equal(summary.byKind.review_decision, 105);
   });
 });

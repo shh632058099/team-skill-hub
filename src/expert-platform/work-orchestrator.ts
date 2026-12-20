@@ -8,6 +8,8 @@ import {
   type WorkApprovalRecord,
   type WorkAttemptReason,
   type WorkAttemptRecord,
+  type WorkActorKind,
+  type WorkEventActor,
   type WorkEvidenceRecord,
   type WorkItemRecord,
   type WorkOrchestrationClaim,
@@ -123,6 +125,9 @@ export interface WorkReviewInput {
   decision: ReviewDecision;
   reason?: string;
   actorPrincipalId?: string;
+  actorId?: string;
+  actorKind?: WorkActorKind;
+  actorSource?: string;
 }
 
 export interface WorkApprovalInput {
@@ -135,6 +140,8 @@ export interface WorkApprovalInput {
 export interface WorkApprovalActor {
   actor: string;
   role: "admin" | "developer";
+  actorKind?: WorkActorKind;
+  actorSource?: string;
 }
 
 const TERMINAL_WORK = new Set(["completed", "failed", "cancelled"]);
@@ -569,6 +576,7 @@ export class WorkOrchestrator {
     scope: string,
     expectedRevision: number,
     now = Date.now(),
+    actor?: WorkEventActor,
   ): WorkDetail {
     const current = this.workStore.getWork(workItemId, principalId, scope);
     if (current.stateRevision !== expectedRevision) throw new Error("STALE_WORK_REVISION");
@@ -609,6 +617,7 @@ export class WorkOrchestrator {
         attempt ? "running" : pendingRework ? "rework" : "queued",
         now,
         fence,
+        actor ? { actor } : {},
       );
       if (pendingRework) {
         resumed = this.workStore.scheduleNextAction(
@@ -944,6 +953,8 @@ export class WorkOrchestrator {
           decision: "rework",
           reason: feedback.reason?.trim() || "Expert task feedback requested rework",
           actorPrincipalId: principalId,
+          actorKind: "unknown",
+          actorSource: "mcp_explicit_feedback",
         },
         now,
       );
@@ -964,6 +975,7 @@ export class WorkOrchestrator {
         }),
         whatShouldChange: feedback.reason,
         createdBy: principalId,
+        actor: { kind: "unknown", id: principalId, source: "mcp_explicit_feedback" },
       },
       now,
     );
@@ -1055,6 +1067,8 @@ export class WorkOrchestrator {
           subjectType: "workspace_revision",
           subjectRevision: input.subjectRevision,
           decision: input.decision,
+          actorKind: actor.actorKind ?? "unknown",
+          actorSource: actor.actorSource,
         },
         now,
       );
@@ -1102,6 +1116,8 @@ export class WorkOrchestrator {
         subjectType: "publication_artifact",
         subjectRevision: input.subjectRevision,
         decision: input.decision,
+        actorKind: actor.actorKind ?? "unknown",
+        actorSource: actor.actorSource,
       },
       now,
     );
@@ -1492,7 +1508,13 @@ export class WorkOrchestrator {
     return this.detail(workItemId, principalId, scope);
   }
 
-  cancelWork(workItemId: string, principalId: string, scope: string, now = Date.now()): WorkDetail {
+  cancelWork(
+    workItemId: string,
+    principalId: string,
+    scope: string,
+    now = Date.now(),
+    actor?: WorkEventActor,
+  ): WorkDetail {
     const detail = this.detail(workItemId, principalId, scope);
     if (TERMINAL_WORK.has(detail.work.status)) return detail;
     if (detail.currentTask && (detail.currentTask.status === "queued" || detail.currentTask.status === "running")) {
@@ -1600,9 +1622,20 @@ export class WorkOrchestrator {
         "cancelled",
         "cancelled",
         now,
+        undefined,
+        actor,
       );
     } else {
-      this.workStore.transitionWork(workItemId, principalId, scope, current.stateRevision, "cancelled", now);
+      this.workStore.transitionWork(
+        workItemId,
+        principalId,
+        scope,
+        current.stateRevision,
+        "cancelled",
+        now,
+        undefined,
+        actor,
+      );
     }
     this.workStore.requestTerminalWorkspaceCleanup(workItemId, now);
     if (detail.work.orchestrationEngine === "dynamic-dag") {
@@ -2033,6 +2066,8 @@ export class WorkOrchestrator {
         decision: review.decision,
         ...(review.reason ? { reason: review.reason } : {}),
         actorPrincipalId: `agent:${reviewTask.expertId}`,
+        actorKind: "agent",
+        actorSource: "expert_review",
       },
       now,
     );

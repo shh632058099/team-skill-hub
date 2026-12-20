@@ -72,6 +72,89 @@ function currentPublication(
       .at(-1) ?? null
   );
 }
+export function currentPushedPublicationForContext(
+  store: WorkOrchestrationStore,
+  publications: Pick<WorkPublicationStore, "listPublications">,
+  context: WorkDagExecutionContext,
+): WorkPublicationRecord | null {
+  const currentWork = store.getWorkInternal(context.work.workItemId);
+  if (
+    context.dagRevision !== currentWork.currentDagRevision ||
+    context.work.activeWorkAttemptId !== currentWork.activeWorkAttemptId
+  ) {
+    return null;
+  }
+  const currentAttempt = currentWork.activeWorkAttemptId
+    ? store.getActiveAttempt(context.work.workItemId)
+    : (store.listAttempts(context.work.workItemId).at(-1) ?? null);
+  if (
+    !currentAttempt ||
+    (currentWork.activeWorkAttemptId && currentAttempt.workAttemptId !== currentWork.activeWorkAttemptId) ||
+    (!currentWork.activeWorkAttemptId && currentAttempt.status !== "succeeded")
+  ) {
+    return null;
+  }
+  const target = deliveryTarget(store, context);
+  if (!target.repositoryId || !target.subjectRevision) return null;
+  const candidates = publications
+    .listPublications(context.work.workItemId)
+    .filter(
+      (item) =>
+        item.workItemId === context.work.workItemId &&
+        item.workAttemptId === currentAttempt.workAttemptId &&
+        item.repositoryId === target.repositoryId &&
+        item.sourceSubjectRevision === target.subjectRevision &&
+        item.state === "pushed" &&
+        Boolean(item.commitSha) &&
+        Boolean(item.executionSnapshot),
+    );
+  return candidates.length === 1 ? candidates[0]! : null;
+}
+
+export function currentChangeRequestForContext(
+  store: WorkOrchestrationStore,
+  publications: Pick<WorkPublicationStore, "listPublications">,
+  requests: Pick<WorkChangeRequestStore, "getByPublication">,
+  context: WorkDagExecutionContext,
+): WorkChangeRequestRecord | null {
+  const publication = currentPushedPublicationForContext(store, publications, context);
+  if (!publication) return null;
+  const currentWorkAttemptId = publication.workAttemptId;
+  const request = requests.getByPublication(publication.publicationId);
+  if (!request) return null;
+  const snapshot = publication.executionSnapshot;
+  const expectedRepositoryIdentity =
+    publication.repositoryId + "@" + (publication.repositoryIdentityRevision ?? publication.publicationPolicyRevision);
+  if (
+    !snapshot ||
+    !publication.commitSha ||
+    request.workItemId !== publication.workItemId ||
+    request.workAttemptId !== currentWorkAttemptId ||
+    request.publicationId !== publication.publicationId ||
+    request.ownerWorkerId !== publication.ownerWorkerId ||
+    request.repositoryIdentity !== expectedRepositoryIdentity ||
+    request.repositoryUrl !== snapshot.repositoryUrl ||
+    request.headBranch !== publication.branchName ||
+    request.headCommit.toLowerCase() !== publication.commitSha.toLowerCase() ||
+    request.baseBranch !== snapshot.defaultBranch ||
+    request.idempotencyKey !== "publication:" + publication.publicationId ||
+    request.credentialGrantRef !== snapshot.credentialRef
+  ) {
+    throw new Error("CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH");
+  }
+  if (request.state === "created") {
+    if (!request.provider || !request.externalId || !request.url) {
+      throw new Error("CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH");
+    }
+    assertChangeRequestResultMatchesRepository(request.repositoryUrl, {
+      provider: request.provider,
+      externalId: request.externalId,
+      url: request.url,
+    });
+  }
+  return request;
+}
+
 class PublicationDagAdapter implements WorkDagExecutorAdapter {
   readonly kind = "publication" as const;
 
@@ -261,64 +344,35 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
 
   async reconcile(context: WorkDagExecutionContext): Promise<DagNodeResult | null> {
     const target = deliveryTarget(this.store, context);
-    const publication = currentPublication(this.publications, context.work.workItemId, target);
-    if (!publication) return null;
-    const request = this.requests.getByPublication(publication.publicationId);
-    if (!request) return null;
-    if (request.state === "blocked") {
-      return { status: "failed", summary: request.lastErrorCode ?? "CHANGE_REQUEST_CREATE_FAILED" };
-    }
-    if (request.state !== "created") return null;
-    const snapshot = publication.executionSnapshot;
-    const expectedRepositoryIdentity =
-      publication.repositoryId +
-      "@" +
-      (publication.repositoryIdentityRevision ?? publication.publicationPolicyRevision);
-    if (
-      !publication.commitSha ||
-      !snapshot ||
-      !request.provider ||
-      !request.externalId ||
-      !request.url ||
-      request.workItemId !== publication.workItemId ||
-      request.workAttemptId !== publication.workAttemptId ||
-      request.publicationId !== publication.publicationId ||
-      request.ownerWorkerId !== publication.ownerWorkerId ||
-      request.repositoryIdentity !== expectedRepositoryIdentity ||
-      request.repositoryUrl !== snapshot.repositoryUrl ||
-      request.headBranch !== publication.branchName ||
-      request.headCommit.toLowerCase() !== publication.commitSha.toLowerCase() ||
-      request.baseBranch !== snapshot.defaultBranch ||
-      request.idempotencyKey !== "publication:" + publication.publicationId ||
-      request.credentialGrantRef !== snapshot.credentialRef
-    ) {
-      return { status: "failed", summary: "CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH" };
-    }
+    let request: WorkChangeRequestRecord | null;
     try {
-      assertChangeRequestResultMatchesRepository(request.repositoryUrl, {
-        provider: request.provider,
-        externalId: request.externalId,
-        url: request.url,
-      });
+      request = currentChangeRequestForContext(this.store, this.publications, this.requests, context);
     } catch (error) {
       return {
         status: "failed",
         summary: error instanceof Error ? error.message : "CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH",
       };
     }
+    if (!request) return null;
+    if (request.state === "blocked") {
+      return { status: "failed", summary: request.lastErrorCode ?? "CHANGE_REQUEST_CREATE_FAILED" };
+    }
+    if (request.state !== "created") return null;
+    const publication =
+      this.publications
+        .listPublications(context.work.workItemId)
+        .find((item) => item.publicationId === request.publicationId) ?? null;
+    if (!publication?.commitSha) return null;
     return {
       status: "succeeded",
-      summary: request.url,
+      summary: request.url!,
       facts: [{ key: "change_request.created", value: true }],
       artifacts: [
         {
           artifactId: "change-request:" + request.provider + ":" + request.externalId,
           type: "change_request",
-          ref: request.url,
-          subjectRevision:
-            publication.commitSha === null
-              ? publication.sourceSubjectRevision
-              : "publication:" + publication.publicationId + ":" + publication.commitSha,
+          ref: request.url!,
+          subjectRevision: "publication:" + publication.publicationId + ":" + publication.commitSha,
           resourceIdentity: target.resourceKey,
         },
       ],

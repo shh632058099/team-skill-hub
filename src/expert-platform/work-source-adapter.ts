@@ -86,6 +86,7 @@ export class WorkSourceIngestion {
         },
         "source-observation:" + observation.observationId,
         now,
+        { kind: "external", id: observation.sourceType, source: "source_adapter" },
       );
     } catch (error) {
       if (error instanceof Error && error.message === "DAG_WAIT_NOT_FOUND") return;

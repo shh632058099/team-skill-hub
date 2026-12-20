@@ -1,7 +1,9 @@
-import { stableDigest, type DagGraph, type DagScalar, type DagState } from "./work-dag.js";
+import { stableDigest, type DagGraph, type DagScalar, type DagState, type DagWaitCondition } from "./work-dag.js";
 import type { PlannerFrozenInput } from "./work-dag-policy.js";
 import type { WorkDagOutputContractSnapshot } from "./work-dag-output-contracts.js";
 import type { ExecutionEnvironmentBinding } from "./verification-policy.js";
+import type { AgentSemanticHandoff } from "./agent-semantic-handoff.js";
+import type { PlannerGuidanceMetadata } from "./work-dag-playbooks.js";
 
 export interface WorkDagRevisionRecord {
   workItemId: string;
@@ -18,6 +20,7 @@ export interface WorkDagRevisionRecord {
   graph: DagGraph;
   semanticDigest: string;
   outputContractSnapshot: WorkDagOutputContractSnapshot | null;
+  guidance?: PlannerGuidanceMetadata | null;
   createdAt: number;
 }
 
@@ -36,6 +39,7 @@ export interface WorkDagProposalRecord {
   reasonCode: string;
   graph: DagGraph;
   status: WorkDagProposalStatus;
+  guidance?: PlannerGuidanceMetadata | null;
   decisionCodes: string[];
   acceptedRevision: number | null;
   createdAt: number;
@@ -101,6 +105,7 @@ export interface DagNodeResult {
   executionContractId?: string;
   executionContractDigest?: string;
   summary?: string;
+  handoff?: AgentSemanticHandoff;
   facts?: DagNodeFactOutput[];
   artifacts?: DagNodeArtifactOutput[];
   evidence?: DagNodeEvidenceOutput[];
@@ -168,6 +173,7 @@ export interface WorkDagWaitRecord {
   nodeExecutionId: string;
   correlationKey: string;
   capability: string;
+  condition: DagWaitCondition | null;
   state: WorkDagWaitState;
   expiresAt: number | null;
   signalEventId: string | null;

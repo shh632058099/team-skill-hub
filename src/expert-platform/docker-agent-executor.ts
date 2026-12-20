@@ -671,6 +671,9 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
                 "[mcp_servers.skillhub]",
                 `url = ${tomlString(url)}`,
                 'bearer_token_env_var = "SKILLHUB_EXPERT_MCP_API_KEY"',
+                ...(claim.collaborationToken
+                  ? [`http_headers = { "x-skill-hub-execution-token" = ${tomlString(claim.collaborationToken)} }`]
+                  : []),
                 `enabled_tools = ${JSON.stringify(mcp.allowedTools)}`,
                 `required = ${mcp.required === true}`,
                 'default_tools_approval_mode = "approve"',
@@ -689,7 +692,16 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
             writeFileSync(
               mcpConfigFilePath,
               JSON.stringify({
-                mcpServers: { skillhub: { type: "http", url, headers: { Authorization: `Bearer ${token}` } } },
+                mcpServers: {
+                  skillhub: {
+                    type: "http",
+                    url,
+                    headers: {
+                      Authorization: "Bearer " + token,
+                      ...(claim.collaborationToken ? { "x-skill-hub-execution-token": claim.collaborationToken } : {}),
+                    },
+                  },
+                },
               }),
               { mode: 0o644, flag: "wx" },
             );

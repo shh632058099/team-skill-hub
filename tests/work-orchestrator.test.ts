@@ -1744,6 +1744,14 @@ test("configured reviewer expert runs an independent owner-affine review task an
     assert.equal(completed.attempts[0]!.status, "succeeded");
     assert.equal(completed.reviews.at(-1)?.decision, "accepted");
     assert.equal(completed.reviews.at(-1)?.actorPrincipalId, "agent:ota");
+    const agentReviewEvent = f.work
+      .listEvents(detail.work.workItemId)
+      .events.find((event) => event.eventType === "review.decided");
+    assert.ok(agentReviewEvent);
+    assert.equal(agentReviewEvent.actorKind, "agent");
+    assert.equal(agentReviewEvent.actorId, "agent:ota");
+    assert.equal(agentReviewEvent.actorSource, "expert_review");
+    assert.equal(agentReviewEvent.interventionKind, "review_decision");
     assert.equal(completed.gate.ready, true);
   } finally {
     f.close();
@@ -1935,6 +1943,14 @@ test("rework feedback replay creates exactly one new WorkAttempt", () => {
     assert.equal(reworked.attempts[1]!.whatShouldChange, "补验证");
     assert.equal(reworked.attempts[1]!.createdBy, "alice");
     assert.equal(reworked.work.status, "running");
+    const feedbackEvent = f.work
+      .listEvents(detail.work.workItemId)
+      .events.find((event) => event.eventType === "work.rework");
+    assert.ok(feedbackEvent);
+    assert.equal(feedbackEvent.actorKind, "unknown");
+    assert.equal(feedbackEvent.actorId, "alice");
+    assert.equal(feedbackEvent.actorSource, "mcp_explicit_feedback");
+    assert.equal(feedbackEvent.interventionKind, "rework");
 
     const replay = f.orchestrator.handleTaskFeedback(taskId, "alice", "team-a", feedback, 5_000)!;
     assert.equal(replay.attempts.length, 2);

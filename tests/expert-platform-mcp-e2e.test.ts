@@ -38,6 +38,7 @@ async function callMcp(
   id: number,
   name: string,
   args: Record<string, unknown>,
+  executionToken?: string,
 ): Promise<Record<string, unknown>> {
   const response = await fetch(url, {
     method: "POST",
@@ -46,6 +47,7 @@ async function callMcp(
       accept: "application/json, text/event-stream",
       "x-skill-hub-api-key": apiKey,
       "x-skill-hub-client": "codex",
+      ...(executionToken ? { "x-skill-hub-execution-token": executionToken } : {}),
     },
     body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }),
   });
@@ -180,6 +182,24 @@ metadata:
     assert.ok(readonlyTools.some((item) => item.name === "search_knowledge"));
     assert.ok(readonlyTools.some((item) => item.name === "discover"));
     assert.ok(readonlyTools.some((item) => item.name === "get_server_info"));
+    assert.ok(readonlyTools.some((item) => item.name === "consult_expert"));
+    assert.ok(readonlyTools.some((item) => item.name === "recall_expert"));
+    await assert.rejects(
+      () =>
+        callMcp(mcpUrl, "worker-readonly-test-key", 985, "consult_expert", {
+          expertId: "ota",
+          question: "Please give a second opinion.",
+        }),
+      /COLLABORATION_CONTEXT_REQUIRED/,
+    );
+    await assert.rejects(
+      () =>
+        callMcp(mcpUrl, apiKey, 986, "consult_expert", {
+          expertId: "ota",
+          question: "Please give a second opinion.",
+        }),
+      /MCP_TOOL_FORBIDDEN_FOR_PRINCIPAL/,
+    );
     for (const name of [
       "discover",
       "list_skills",
@@ -322,6 +342,62 @@ metadata:
     assert.ok(hub);
 
     tasks = new ExpertTaskStore(runtimeDb);
+    const collaborationParent = tasks.submit({
+      principalId: "ota-test-client",
+      scope: "rd",
+      idempotencyKey: "dag:mcp-collaboration-source",
+      sourceClient: "work_dag",
+      workItemId: "work-mcp-collaboration",
+      workAttemptId: "attempt-mcp-collaboration",
+      workflowId: "workflow-mcp-collaboration",
+      workflowVersion: 1,
+      problem: "parent node",
+      expertId: "ota",
+    });
+    const collaborationParentClaim = tasks.claim("ota-worker", Date.now(), 60_000)!;
+    assert.equal(collaborationParentClaim.taskId, collaborationParent.taskId);
+    const collaborationChild = tasks.submit({
+      principalId: "ota-test-client",
+      scope: "rd",
+      idempotencyKey: "collaboration:mcp-child",
+      sourceClient: "work_dag_collaboration",
+      problem: "read-only second opinion",
+      expertId: "ota",
+      executionKind: "agent",
+      executionWorkspaceAccess: "read-only",
+      excludedWorkerId: "ota-worker",
+    });
+    const collaborationChildClaim = tasks.claim("other-worker", Date.now() + 1, 60_000)!;
+    assert.equal(collaborationChildClaim.taskId, collaborationChild.taskId);
+    tasks.recordCollaborationLink({
+      parentTaskId: collaborationParent.taskId,
+      parentRunId: collaborationParentClaim.runId,
+      parentNodeExecutionId: "node-execution-mcp-collaboration",
+      workItemId: "work-mcp-collaboration",
+      workAttemptId: "attempt-mcp-collaboration",
+      childTaskId: collaborationChild.taskId,
+      mode: "recall",
+      expertId: "ota",
+      requestDigest: "c".repeat(64),
+    });
+    tasks.complete(collaborationChildClaim, "second opinion result", Date.now() + 2);
+    const collaborationResult = await callMcp(
+      mcpUrl,
+      "worker-readonly-test-key",
+      985,
+      "get_expert_task_result",
+      { taskId: collaborationChild.taskId },
+      collaborationParentClaim.collaborationToken,
+    );
+    assert.equal(collaborationResult.result, "second opinion result");
+    await assert.rejects(
+      () =>
+        callMcp(mcpUrl, "worker-readonly-test-key", 986, "get_expert_task_result", {
+          taskId: collaborationChild.taskId,
+        }),
+      /TASK_NOT_FOUND_OR_FORBIDDEN/,
+    );
+    tasks.complete(collaborationParentClaim, "parent complete");
     const unauthorizedExpertTask = tasks.submit({
       principalId: "ota-test-client",
       scope: "rd",

@@ -457,3 +457,21 @@ test("expert admin Work Items use submission time, omit Workflow column, and gro
   assert.match(ADMIN_EXPERTS_HTML, /task-work-created-time/);
   assert.match(ADMIN_EXPERTS_HTML, /提交：/);
 });
+
+test("Running Tray is a distinct DAG Studio card board, not another WorkItem table", () => {
+  const runningTray = ADMIN_EXPERTS_HTML.match(/<section id="runningTray"[\s\S]*?<section id="artifactCenter"/)?.[0];
+  assert.ok(runningTray);
+  assert.match(runningTray, /id="runningTrayCards"/);
+  assert.match(runningTray, /DAG Studio/);
+  assert.match(runningTray, /Work Items 是全量清单/);
+  assert.doesNotMatch(runningTray, /runningTrayRows/);
+  assert.match(ADMIN_EXPERTS_HTML, /function renderRunningWorkItemCard/);
+  assert.match(ADMIN_EXPERTS_HTML, /\/admin\/api\/work-dag-card-board/);
+  assert.match(ADMIN_EXPERTS_HTML, /renderDagCardFlow\(item\.cardFlow,flow\)/);
+  assert.match(ADMIN_EXPERTS_HTML, /\$\('runningTrayPrev'\)\.disabled=true;\$\('runningTrayNext'\)\.disabled=true/);
+  assert.match(ADMIN_EXPERTS_HTML, /stateEl\.textContent='正在加载 DAG 卡片…';\$\('runningTrayPrev'\)\.disabled=true/);
+
+  const scripts = [...ADMIN_EXPERTS_HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]!);
+  assert.ok(scripts.length > 0);
+  for (const script of scripts) assert.doesNotThrow(() => new Function(script));
+});

@@ -134,6 +134,8 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.match(html, /高级执行与审计信息/);
     assert.match(html, /Dynamic DAG/);
     assert.match(html, /id="workDagSummary"/);
+    assert.match(html, /id="workDagCardFlow"/);
+    assert.match(html, /卡片从 DAG 节点\/执行投影/);
     assert.match(html, /id="workDagNodeRows"/);
     assert.match(html, /id="workDagRevisionRows"/);
     assert.match(html, /id="workDagProposalRows"/);
@@ -952,6 +954,11 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.ok(["queued", "running"].includes(workDetailBeforeBody.work.status));
     assert.equal(workDetailBeforeBody.work.orchestrationEngine, "dynamic-dag");
     assert.ok(workDetailBeforeBody.attempts.length <= 1);
+    assert.ok(workDetailBeforeBody.analytics);
+    assert.equal(workDetailBeforeBody.analytics.semantics, "observed_only");
+    assert.equal(workDetailBeforeBody.analytics.cost, null);
+    assert.equal(typeof workDetailBeforeBody.analytics.retries, "number");
+    assert.ok(workDetailBeforeBody.analytics.impact);
     const rerunDetail = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId);
     assert.equal(rerunDetail.status, 200);
     const rerunDetailBody = await rerunDetail.json();
@@ -965,17 +972,21 @@ test("Admin expert configuration UI manages definitions and execution configurat
       }),
     });
     assert.equal(invalidDeploymentRerun.status, 404);
+    const rerunDetailAfterInvalidDeployment = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId);
+    assert.equal(rerunDetailAfterInvalidDeployment.status, 200);
+    const rerunDetailAfterInvalidDeploymentBody = await rerunDetailAfterInvalidDeployment.json();
     const rerunResponse = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId + "/rerun", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        expectedRevision: rerunDetailBody.work.stateRevision,
+        expectedRevision: rerunDetailAfterInvalidDeploymentBody.work.stateRevision,
         reason: "test rerun",
         deploymentId: "ota-from-url-alt",
       }),
     });
-    assert.equal(rerunResponse.status, 200);
-    const rerunResponseBody = await rerunResponse.json();
+    const rerunResponseText = await rerunResponse.text();
+    assert.equal(rerunResponse.status, 200, rerunResponseText);
+    const rerunResponseBody = JSON.parse(rerunResponseText);
     assert.equal(rerunResponseBody.work.workItemId, rerunWork.workItemId);
     assert.ok(
       rerunResponseBody.dag.replanRequests.some(
@@ -1116,6 +1127,16 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.equal(reviewedWork.reviews.length, 1);
     assert.equal(reviewedWork.reviews[0].decision, "accepted");
     assert.equal(reviewedWork.reviews[0].actorPrincipalId, "admin-http");
+
+    const reviewAuditStore = new WorkOrchestrationStore(runtimeDb);
+    const adminReviewEvent = reviewAuditStore
+      .listEvents(reviewWork.workItemId)
+      .events.find((event) => event.eventType === "review.decided");
+    assert.ok(adminReviewEvent);
+    assert.equal(adminReviewEvent.actorKind, "unknown");
+    assert.equal(adminReviewEvent.actorId, "admin-http");
+    assert.equal(adminReviewEvent.actorSource, "development");
+    reviewAuditStore.close();
 
     const blockedStore = new WorkOrchestrationStore(runtimeDb);
     const latestAdminWork = blockedStore.getWork(adminWork.workItemId, "team-a", "org");

@@ -1,8 +1,20 @@
 import { randomUUID } from "node:crypto";
-import type { WorkItemRecord, WorkOrchestrationStore, WorkflowDefinition } from "./work-orchestration-store.js";
+import type {
+  WorkEventActor,
+  WorkItemRecord,
+  WorkOrchestrationStore,
+  WorkflowDefinition,
+} from "./work-orchestration-store.js";
 import { subjectForResource, type DagGraph, type DagNode } from "./work-dag.js";
 import { WorkDagPlannerCoordinator, WorkDagScheduler } from "./work-dag-engine.js";
 import type { WorkDagNodeExecutionRecord, WorkDagProposalRecord } from "./work-dag-runtime.js";
+import type { ExpertTaskStore } from "./task-store.js";
+import {
+  classifyWorkNodeProgress,
+  projectTaskProgress,
+  DEFAULT_WORK_PROGRESS_WINDOW_MS,
+  type WorkProgressPolicy,
+} from "./work-progress-diagnostics.js";
 import { DEFAULT_WORK_DAG_PLANNING_POLICY } from "./work-dag-policy.js";
 import {
   deterministicWorkspaceFailureCode,
@@ -117,7 +129,100 @@ export class WorkDagRuntime {
     private readonly store: WorkOrchestrationStore,
     private readonly planner: WorkDagPlannerCoordinator,
     private readonly scheduler: WorkDagScheduler,
+    private readonly tasks?: ExpertTaskStore,
   ) {}
+
+  /**
+   * Read-only progress diagnosis over the current accepted DAG revision.
+   * The report never changes leases, execution state, retries or graph state.
+   */
+  inspectProgress(
+    workItemId: string,
+    principalId: string,
+    scope: string,
+    policy: WorkProgressPolicy = { progressWindowMs: DEFAULT_WORK_PROGRESS_WINDOW_MS },
+    now = Date.now(),
+  ) {
+    const work = this.store.getWork(workItemId, principalId, scope);
+    if (work.orchestrationEngine !== "dynamic-dag" || work.currentDagRevision < 1) {
+      return {
+        workItemId,
+        observedAt: now,
+        nodes: [] as Array<{
+          nodeId: string;
+          nodeExecutionId: string;
+          kind: string;
+          state: string;
+          classification: string;
+          lastProgressAt: number | null;
+          quietDurationMs: number | null;
+          recommendedAction: "observe" | "wait" | "reconcile" | "escalate";
+        }>,
+      };
+    }
+    const revision = this.store.getDagRevision(workItemId, work.currentDagRevision);
+    const current = latestCurrentExecutions(revision.graph.nodes, this.store.listDagExecutions(workItemId));
+    const facts = this.store.listDagFacts(workItemId);
+    const evidence = this.store.listDagEvidence(workItemId);
+    const artifacts = this.store.listDagArtifacts(workItemId);
+    const nodes = revision.graph.nodes.flatMap((node) => {
+      const execution = current.get(node.id);
+      if (!execution) return [];
+      const wait = this.store.getDagWaitByExecution(execution.nodeExecutionId);
+      let task: ReturnType<NonNullable<ExpertTaskStore>["getProgressObservation"]> | null = null;
+      const ref = execution.externalRef;
+      if (this.tasks && ref?.startsWith("expert-task:")) {
+        const taskId = ref.slice("expert-task:".length);
+        try {
+          const observation = this.tasks.getProgressObservation(taskId, principalId, scope);
+          if (
+            observation.workItemId === workItemId &&
+            (observation.workAttemptId === null || observation.workAttemptId === work.activeWorkAttemptId)
+          ) {
+            task = observation;
+          }
+        } catch {
+          task = null;
+        }
+      }
+      const projectedTask = task ? projectTaskProgress(task, task.events) : null;
+      const durableProgressAt = [
+        ...facts.filter((item) => item.sourceExecutionId === execution.nodeExecutionId).map((item) => item.createdAt),
+        ...evidence
+          .filter((item) => item.sourceExecutionId === execution.nodeExecutionId)
+          .map((item) => item.createdAt),
+        ...artifacts
+          .filter((item) => item.sourceExecutionId === execution.nodeExecutionId)
+          .map((item) => item.createdAt),
+      ].reduce<number | null>((latest, value) => (latest === null ? value : Math.max(latest, value)), null);
+      const diagnosis = classifyWorkNodeProgress(
+        {
+          nodeId: node.id,
+          nodeExecutionId: execution.nodeExecutionId,
+          kind: node.kind,
+          state: execution.state,
+          workStatus: work.status,
+          createdAt: execution.createdAt,
+          startedAt: execution.startedAt,
+          claimLeaseUntil: execution.claimLeaseUntil,
+          deferred: execution.externalRef !== null,
+          waitState: wait?.state ?? null,
+          durableProgressAt,
+          task: projectedTask,
+        },
+        policy,
+        now,
+      );
+      return [
+        {
+          kind: node.kind,
+          state: execution.state,
+          ...diagnosis,
+        },
+      ];
+    });
+    return { workItemId, observedAt: now, workStatus: work.status, nodes };
+  }
 
   private planningBudget(work: WorkItemRecord): number {
     return (
@@ -155,7 +260,7 @@ export class WorkDagRuntime {
     expectedRevision: number,
     reason = "Manual rerun",
     now = Date.now(),
-    options: { deploymentId?: string } = {},
+    options: { deploymentId?: string; actor?: WorkEventActor } = {},
   ) {
     const work = this.store.getWork(workItemId, principalId, scope);
     if (work.stateRevision !== expectedRevision) throw new Error("STALE_WORK_REVISION");
@@ -585,6 +690,23 @@ export class WorkDagRuntime {
       }
 
       const failureSummary = failure.execution.result?.summary ?? "";
+      if (failure.node.kind === "wait" && ["WAIT_EXPIRED", "WAIT_CANCELLED"].includes(failureSummary)) {
+        return this.block(
+          workItemId,
+          principalId,
+          scope,
+          failureSummary,
+          JSON.stringify({
+            reasonCode: failureSummary,
+            action: "review_or_replan",
+            nodeId: failure.node.id,
+            nodeExecutionId: failure.execution.nodeExecutionId,
+          }),
+          now,
+          "dag_wait",
+          failure.execution.nodeExecutionId,
+        );
+      }
       const executorFailureCode = safeExecutorFailureCode(failureSummary);
       const deterministicWorkspaceCode = deterministicWorkspaceFailureCode(failureSummary);
       const executorDisposition = executorFailureDisposition(failureSummary);
@@ -784,7 +906,9 @@ export class WorkDagRuntime {
   async reconcileActive(now = Date.now(), limit = 100): Promise<string[]> {
     const bounded = Math.max(1, Math.min(500, Math.floor(limit)));
     const processed: string[] = [];
-    for (const workItemId of this.store.listReconciliationWorkIds(now, bounded, "dynamic-dag")) {
+    const candidates = this.store.listReconciliationWorkIds(now, Math.min(500, bounded + 32), "dynamic-dag");
+    const ordered = this.scheduler.orderReconciliationWorkIds(candidates, now).slice(0, bounded);
+    for (const workItemId of ordered) {
       const work = this.store.getWorkInternal(workItemId);
       if (work.orchestrationEngine !== "dynamic-dag") continue;
       try {

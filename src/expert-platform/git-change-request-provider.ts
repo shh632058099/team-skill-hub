@@ -32,6 +32,18 @@ type GitLabMergeRequest = {
   source_branch?: string;
   target_branch?: string;
 };
+export interface GitLabMergeRequestStatus {
+  state: string;
+  mergedAt: string | null;
+}
+
+export interface GitLabPipelineStatus {
+  id: number;
+  sha: string;
+  ref: string;
+  status: string;
+  createdAt: string | null;
+}
 
 function required(value: string, code: string): string {
   const normalized = value.trim();
@@ -291,9 +303,13 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
     repositoryUrl: string,
     apiToken: string,
     private readonly fetchImpl: FetchLike = fetch,
+    private readonly requestTimeoutMs = 10_000,
   ) {
     this.target = parseRepositoryTarget(repositoryUrl);
     this.apiToken = required(apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
+    if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 60_000) {
+      throw new Error("CHANGE_REQUEST_STATUS_TIMEOUT_INVALID");
+    }
   }
 
   private async request(url: string, token: string, init: RequestInit): Promise<Response> {
@@ -305,6 +321,35 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
         ...(init.headers ?? {}),
       },
     });
+  }
+  async getStatus(externalId: string): Promise<GitLabMergeRequestStatus> {
+    const id = required(externalId, "CHANGE_REQUEST_EXTERNAL_ID_INVALID");
+    if (!/^\d+$/.test(id)) throw new Error("CHANGE_REQUEST_EXTERNAL_ID_INVALID");
+    const url =
+      this.target.origin + "/api/v4/projects/" + encodeURIComponent(this.target.projectPath) + "/merge_requests/" + id;
+    const signal = AbortSignal.timeout(this.requestTimeoutMs);
+    let response: Response;
+    try {
+      response = await this.request(url, this.apiToken, { method: "GET", signal, redirect: "error" });
+    } catch {
+      if (signal.aborted) throw new Error("CHANGE_REQUEST_STATUS_TIMEOUT");
+      throw new Error("CHANGE_REQUEST_STATUS_READ_FAILED");
+    }
+    if (!response.ok) throw new Error("CHANGE_REQUEST_STATUS_READ_FAILED");
+    const mr = (await response.json().catch(() => undefined)) as GitLabMergeRequest | undefined;
+    if (!mr || !Number.isSafeInteger(mr.iid) || String(mr.iid) !== id || !mr.web_url) {
+      throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+    }
+    assertChangeRequestResultMatchesTarget(this.target, { provider: "gitlab", externalId: id, url: mr.web_url });
+    if (mr.state !== "opened" && mr.state !== "closed" && mr.state !== "merged") {
+      throw new Error("CHANGE_REQUEST_RESPONSE_INVALID");
+    }
+    const mergedAt = mr.merged_at ?? null;
+    if (mergedAt !== null && (typeof mergedAt !== "string" || !Number.isFinite(Date.parse(mergedAt)))) {
+      throw new Error("CHANGE_REQUEST_RESPONSE_INVALID");
+    }
+    if (mergedAt !== null && mr.state !== "merged") throw new Error("CHANGE_REQUEST_RESPONSE_INVALID");
+    return { state: mr.state, mergedAt };
   }
 
   private result(input: CreateChangeRequestInput, mr: GitLabMergeRequest): ChangeRequestResult {
@@ -382,12 +427,99 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
   }
 }
 
+export function createHubGitLabPipelineStatusProvider(
+  repositoryUrl: string,
+  instanceOrigin: string,
+  apiToken: string,
+  fetchImpl: FetchLike = fetch,
+  requestTimeoutMs = 10_000,
+): { getLatestForCommit(commitSha: string, branchName: string): Promise<GitLabPipelineStatus | null> } {
+  const allowedOrigin = new URL(required(instanceOrigin, "GITLAB_INSTANCE_ORIGIN_INVALID")).origin;
+  let target: RepositoryTarget;
+  try {
+    if (changeRequestProviderIdForRepositoryUrl(repositoryUrl) !== "gitlab") throw new Error();
+    target = parseRepositoryTarget(repositoryUrl);
+  } catch {
+    throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+  }
+  if (target.origin !== allowedOrigin) throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
+  const token = required(apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
+  if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 60_000) {
+    throw new Error("GITLAB_PIPELINE_STATUS_TIMEOUT_INVALID");
+  }
+  return {
+    async getLatestForCommit(commitSha: string, branchName: string): Promise<GitLabPipelineStatus | null> {
+      if (!/^[a-f0-9]{40}([a-f0-9]{24})?$/i.test(commitSha)) throw new Error("GITLAB_PIPELINE_COMMIT_INVALID");
+      const branch = required(branchName, "GITLAB_PIPELINE_REF_INVALID");
+      const query = new URLSearchParams({ sha: commitSha, ref: branch, order_by: "id", sort: "desc", per_page: "100" });
+      let response: Response;
+      try {
+        response = await fetchImpl(
+          `${target.origin}/api/v4/projects/${encodeURIComponent(target.projectPath)}/pipelines?${query.toString()}`,
+          {
+            method: "GET",
+            headers: { "private-token": token, accept: "application/json" },
+            signal: AbortSignal.timeout(requestTimeoutMs),
+            redirect: "error",
+          },
+        );
+      } catch {
+        throw new Error("GITLAB_PIPELINE_STATUS_READ_FAILED");
+      }
+      if (!response.ok) throw new Error("GITLAB_PIPELINE_STATUS_READ_FAILED");
+      const payload: unknown = await response.json().catch(() => undefined);
+      if (!Array.isArray(payload) || payload.length > 100) throw new Error("GITLAB_PIPELINE_RESPONSE_INVALID");
+      const pipelines = payload.map((entry): GitLabPipelineStatus => {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+          throw new Error("GITLAB_PIPELINE_RESPONSE_INVALID");
+        }
+        const row = entry as Record<string, unknown>;
+        const createdAt = row.created_at;
+        if (
+          !Number.isSafeInteger(row.id) ||
+          (row.id as number) <= 0 ||
+          typeof row.sha !== "string" ||
+          !/^[a-f0-9]{40}([a-f0-9]{24})?$/i.test(row.sha) ||
+          row.sha.toLowerCase() !== commitSha.toLowerCase() ||
+          row.ref !== branch ||
+          typeof row.status !== "string" ||
+          ![
+            "created",
+            "waiting_for_resource",
+            "preparing",
+            "pending",
+            "running",
+            "success",
+            "failed",
+            "canceled",
+            "skipped",
+            "manual",
+            "scheduled",
+          ].includes(row.status) ||
+          (createdAt !== undefined && createdAt !== null && typeof createdAt !== "string")
+        ) {
+          throw new Error("GITLAB_PIPELINE_RESPONSE_INVALID");
+        }
+        return {
+          id: row.id as number,
+          sha: row.sha,
+          ref: row.ref,
+          status: row.status,
+          createdAt: typeof createdAt === "string" ? createdAt : null,
+        };
+      });
+      return pipelines.sort((a, b) => b.id - a.id)[0] ?? null;
+    },
+  };
+}
+
 export function createHubGitLabChangeRequestProvider(
   repositoryUrl: string,
   instanceOrigin: string,
   apiToken: string,
   fetchImpl: FetchLike = fetch,
-): ChangeRequestProvider {
+  requestTimeoutMs = 10_000,
+): GitLabChangeRequestProvider {
   const allowedOrigin = new URL(required(instanceOrigin, "GITLAB_INSTANCE_ORIGIN_INVALID")).origin;
   let repositoryOrigin: string;
   try {
@@ -403,6 +535,7 @@ export function createHubGitLabChangeRequestProvider(
     repositoryUrl,
     required(apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE"),
     fetchImpl,
+    requestTimeoutMs,
   );
 }
 

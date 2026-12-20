@@ -14,6 +14,13 @@ const artifacts = path.join(root, "artifacts", "worker-runtime");
 const stageRoot = mkdtempSync(path.join(tmpdir(), "team-skill-hub-worker-runtime-"));
 const stage = path.join(stageRoot, `worker-runtime-${metadata.version}`);
 const archive = path.join(artifacts, `worker-runtime-${metadata.version}.tar.gz`);
+const isolatedGlobalNpmrc = path.join(stageRoot, "global-npmrc");
+const npmEnvironment = { ...process.env };
+for (const key of Object.keys(npmEnvironment)) {
+  if (key.toLowerCase() === "npm_config_allow_scripts") delete npmEnvironment[key];
+}
+npmEnvironment.npm_config_userconfig = "/dev/null";
+npmEnvironment.npm_config_globalconfig = isolatedGlobalNpmrc;
 rmSync(stage, { recursive: true, force: true });
 mkdirSync(stage, { recursive: true });
 cpSync(source, path.join(stage, "src"), { recursive: true });
@@ -38,9 +45,12 @@ chmodSync(path.join(stage, "install-worker.sh"), 0o755);
 chmodSync(path.join(stage, "worker-control.sh"), 0o755);
 chmodSync(path.join(stage, "check-worker-config.js"), 0o755);
 chmodSync(path.join(stage, "team-skill-hub-worker@.service"), 0o644);
+// Keep the packaging install explicitly scriptless and isolate it from user-level
+// npm allowScripts policy, which npm rejects for this temporary project scope.
 execFileSync("npm", ["ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"], {
   cwd: stage,
   stdio: "inherit",
+  env: npmEnvironment,
 });
 rmSync(archive, { force: true });
 execFileSync("tar", ["-czf", archive, "-C", stage, "."], { stdio: "inherit" });

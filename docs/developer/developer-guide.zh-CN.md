@@ -151,6 +151,8 @@ Skill 使用 Artifact Bundle 模型。创建新 Skill 时可以提交完整目�
 
 提交只会创建待管理员审核的 Artifact Bundle，不会直接写正式仓库。
 
+对于已经完成的 Dynamic DAG WorkItem，可以调用 `mine_work_skill_candidate`，从当前有效且通过验证的 Evidence 中确定性地生成 Skill 候选。该工具按 WorkItem 所有者授权，并且默认只预览：不传 `submit=true` 时只返回候选内容；同时提供 repository 和 namespace 时，还会返回目标目录 Diff。只有显式指定目标 repository、namespace 和 `submit=true` 才会提交；提交仍走同一套 Skill Bundle 导入服务，进入管理员审核，不会直接发布。repository scope 必须与 WorkItem 绑定的仓库一致；work scope 不会自动提升为 repository、expert 或 team scope。原始 Prompt、模型总结、stdout/stderr、Artifact URL 或内容不会被采集。
+
 ## 8. 如何回流 Knowledge
 
 Knowledge 适合沉淀“当前事实”，例如设计说明、接口说明、故障根因、测试结论和项目约束。
