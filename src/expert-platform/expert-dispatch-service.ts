@@ -19,8 +19,6 @@ export interface DispatchInput {
   deploymentId?: string;
   workItemId?: string;
   workAttemptId?: string;
-  workflowId?: string;
-  workflowVersion?: number;
   workspaceKey?: string;
   workspacePermissionModel?: "shared-gid-v1" | "single-uid-v2";
   workspaceOwnerUid?: number;
@@ -357,8 +355,6 @@ export class ExpertDispatchService {
       sourceRequestId: input.sourceRequestId,
       workItemId: input.workItemId,
       workAttemptId: input.workAttemptId,
-      workflowId: input.workflowId,
-      workflowVersion: input.workflowVersion,
       workspaceKey: input.workspaceKey,
       workspacePermissionModel: input.workspacePermissionModel,
       workspaceOwnerUid: input.workspaceOwnerUid,

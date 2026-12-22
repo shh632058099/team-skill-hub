@@ -349,8 +349,6 @@ metadata:
       sourceClient: "work_dag",
       workItemId: "work-mcp-collaboration",
       workAttemptId: "attempt-mcp-collaboration",
-      workflowId: "workflow-mcp-collaboration",
-      workflowVersion: 1,
       problem: "parent node",
       expertId: "ota",
     });

@@ -43,9 +43,9 @@ export interface GitLabIssuePublicProjectConfig {
   principalId: string;
   scope: string;
   expertId: string;
-  workflowId: string;
   deploymentId?: string;
   repositoryId?: string;
+  workspaceMutationAuthorization: "allowed" | "forbidden";
   credentialConfigured: boolean;
 }
 
@@ -108,9 +108,12 @@ function parseProject(value: unknown, env: NodeJS.ProcessEnv): Omit<GitLabIssueC
   const principalId = text(input.principalId, 200);
   const scope = text(input.scope, 200);
   const expertId = text(input.expertId, 200);
-  const workflowId = text(input.workflowId, 200);
   const deploymentId = text(input.deploymentId, 200);
   const repositoryId = text(input.repositoryId, 200);
+  const workspaceMutationAuthorization = input.workspaceMutationAuthorization ?? "forbidden";
+  if (workspaceMutationAuthorization !== "allowed" && workspaceMutationAuthorization !== "forbidden") {
+    throw new Error("GITLAB_ISSUE_MAPPING_INVALID");
+  }
   if (!deploymentId || !repositoryId) throw new Error("repository_mapping_missing");
   if (
     !Number.isSafeInteger(projectId) ||
@@ -119,7 +122,6 @@ function parseProject(value: unknown, env: NodeJS.ProcessEnv): Omit<GitLabIssueC
     !principalId ||
     !scope ||
     !expertId ||
-    !workflowId ||
     managedStatusLabels.has(triggerLabel)
   )
     throw new Error("GITLAB_ISSUE_MAPPING_INVALID");
@@ -131,9 +133,9 @@ function parseProject(value: unknown, env: NodeJS.ProcessEnv): Omit<GitLabIssueC
       principalId,
       scope,
       expertId,
-      workflowId,
       deploymentId,
       repositoryId,
+      workspaceMutationAuthorization,
       ...(Number.isSafeInteger(input.priority) ? { priority: Number(input.priority) } : {}),
     },
     apiToken,
@@ -250,9 +252,9 @@ export function loadGitLabIssueIntegrationConfig(
           principalId: mapping.principalId,
           scope: mapping.scope,
           expertId: mapping.expertId,
-          workflowId: mapping.workflowId,
           ...(mapping.deploymentId ? { deploymentId: mapping.deploymentId } : {}),
           ...(mapping.repositoryId ? { repositoryId: mapping.repositoryId } : {}),
+          workspaceMutationAuthorization: mapping.workspaceMutationAuthorization ?? "forbidden",
           credentialConfigured: Boolean(apiToken),
         })),
         warnings: unique,

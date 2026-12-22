@@ -7,28 +7,11 @@ import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import { evaluatePredicate, type DagGraph } from "../src/expert-platform/work-dag.js";
 import { WORK_DAG_POLICY_VALIDATOR_VERSION } from "../src/expert-platform/work-dag-policy.js";
-import {
-  workDagPolicyContextDigest,
-  workflowOnlyDagPolicyContext,
-} from "../src/expert-platform/work-dag-policy-context.js";
+import { genericDagPolicyContext, workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
 
 function setup(withWorkCompletionApproval = false) {
   const dir = mkdtempSync(join(tmpdir(), "work-dag-runtime-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("dynamic-test", 1, {
-    ...structuredClone(base),
-    validation: { requiredEvidence: [], required: [] },
-    completion: {
-      require: withWorkCompletionApproval
-        ? ["required_approvals_approved", "no_unresolved_blocker"]
-        : ["no_unresolved_blocker"],
-      ...(withWorkCompletionApproval
-        ? { requiredApprovals: [{ scope: "work_completion" as const, subjectType: "workspace_revision" as const }] }
-        : {}),
-    },
-    graph: { mode: "dynamic-dag" },
-  });
   const work = store.createOrReuseWork({
     principalId: "a",
     scope: "s",
@@ -36,7 +19,12 @@ function setup(withWorkCompletionApproval = false) {
     sourceType: "mcp",
     title: "t",
     description: "d",
-    workflowId: "dynamic-test",
+    policy: {
+      requiredEvidence: [],
+      ...(withWorkCompletionApproval
+        ? { requiredApprovals: [{ scope: "work_completion" as const, subjectType: "workspace_revision" as const }] }
+        : {}),
+    },
   });
   store.ensureRequirementSnapshot(work.workItemId);
   return { dir, store, workId: work.workItemId };
@@ -449,8 +437,7 @@ test("resource output provenance and requirement bindings survive store restart"
       10,
     );
     store.setCurrentSubjectRevision(workId, "a", "s", updated.work.stateRevision, "workspace:base", 11);
-    const workflow = store.getWorkflow("dynamic-test").definition;
-    const policyContext = workflowOnlyDagPolicyContext("dynamic-test", 1, workflow);
+    const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
     policyContext.verificationStepContracts = [
       { stepId: "unit", evidenceType: "unit_test", timeoutMs: 30_000, inputDigest: "a".repeat(64) },
     ];

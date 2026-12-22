@@ -91,7 +91,7 @@ export interface CreateWorkDagOutputContractSnapshotInput {
   policyContext?: WorkDagPolicyContext;
   obligations?: readonly DagObligation[];
   requirementIds?: readonly string[];
-  workflowRequiredEvidence?: readonly string[];
+  policyRequiredEvidence?: readonly string[];
   requirements?: readonly WorkRequirement[];
 }
 
@@ -486,7 +486,7 @@ export function createWorkDagOutputContractSnapshot(
   );
   const verificationTypes = new Set<string>([
     ...verifiers.map((node) => node.capability),
-    ...(input.workflowRequiredEvidence ?? []).filter((type) => type !== "expert_result" && type !== "publication"),
+    ...(input.policyRequiredEvidence ?? []).filter((type) => type !== "expert_result" && type !== "publication"),
   ]);
   for (const resourcePolicy of [
     ...(input.policyContext?.repository ? [input.policyContext.repository] : []),

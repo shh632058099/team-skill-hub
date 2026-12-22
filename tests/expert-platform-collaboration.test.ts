@@ -16,8 +16,6 @@ test("DAG Agent claims receive scoped collaboration tokens with bounded usage", 
       sourceClient: "work_dag",
       workItemId: "work-1",
       workAttemptId: "attempt-1",
-      workflowId: "workflow-1",
-      workflowVersion: 1,
       problem: "implement",
       executionKind: "agent",
     });
@@ -86,8 +84,6 @@ test("collaboration links are bound to the running parent and isolated read-only
       sourceClient: "work_dag",
       workItemId: "work-2",
       workAttemptId: "attempt-2",
-      workflowId: "workflow-2",
-      workflowVersion: 1,
       problem: "review",
     });
     const child = store.submit({
@@ -158,8 +154,6 @@ test("a fast child completion is attached to the parent even if it finishes befo
       sourceClient: "work_dag",
       workItemId: "work-fast",
       workAttemptId: "attempt-fast",
-      workflowId: "workflow-fast",
-      workflowVersion: 1,
       problem: "parent",
     });
     const child = store.submit({

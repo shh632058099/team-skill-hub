@@ -8,7 +8,7 @@ import { WorkDagScheduler } from "../src/expert-platform/work-dag-engine.js";
 import { createDeliveryDagAdapters } from "../src/expert-platform/work-dag-delivery-adapters.js";
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 import {
-  workflowOnlyDagPolicyContext,
+  genericDagPolicyContext,
   workDagPolicyContextDigest,
   type WorkDagPolicyContext,
 } from "../src/expert-platform/work-dag-policy-context.js";
@@ -19,15 +19,6 @@ function baseFixture(
 ) {
   const dir = mkdtempSync(join(tmpdir(), "dag-delivery-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("dynamic-delivery", 1, {
-    ...structuredClone(base),
-    validation: { requiredEvidence: [], required: [] },
-    review: { required: false },
-    publication: { required: false, mode: "work_branch", approvalRequired: false },
-    completion: { require: ["no_unresolved_blocker"] },
-    graph: { mode: "dynamic-dag" },
-  });
   const work = store.createOrReuseWork({
     principalId: "a",
     scope: "s",
@@ -35,7 +26,11 @@ function baseFixture(
     sourceType: "mcp",
     title: "t",
     description: "d",
-    workflowId: "dynamic-delivery",
+    policy: {
+      requiredEvidence: [],
+      reviewRequired: false,
+      publication: { required: false, approvalRequired: false },
+    },
     repositoryId,
   });
   store.ensureRequirementSnapshot(work.workItemId);
@@ -206,15 +201,6 @@ test("auto-routed workspace delivery resolves the pinned primary repository", as
   const dir = mkdtempSync(join(tmpdir(), "dag-delivery-auto-route-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-delivery-auto", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -222,12 +208,15 @@ test("auto-routed workspace delivery resolves the pinned primary repository", as
       sourceType: "mcp",
       title: "t",
       description: "d",
-      workflowId: "dynamic-delivery-auto",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId, 10);
     let current = store.getWorkInternal(work.workItemId);
-    const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
-    const policyBase = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const policyBase = genericDagPolicyContext();
     const candidate: WorkDagPolicyContext = {
       ...policyBase,
       repository: {
@@ -366,15 +355,6 @@ test("auto-routed workspace change request resolves the pinned primary repositor
   const dir = mkdtempSync(join(tmpdir(), "dag-delivery-auto-route-cr-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-delivery-auto-cr", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -382,12 +362,15 @@ test("auto-routed workspace change request resolves the pinned primary repositor
       sourceType: "mcp",
       title: "t",
       description: "d",
-      workflowId: "dynamic-delivery-auto-cr",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId, 10);
     let current = store.getWorkInternal(work.workItemId);
-    const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
-    const policyBase = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const policyBase = genericDagPolicyContext();
     const candidate: WorkDagPolicyContext = {
       ...policyBase,
       repository: {

@@ -25,12 +25,27 @@ import {
 import type { DagDeferredExecution, WorkDagExecutionContext, WorkDagExecutorAdapter } from "./work-dag-engine.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
 import { stableDigest, subjectForResource } from "./work-dag.js";
+import { classifyPermissionDeniedFailure } from "./docker-agent-executor.js";
 import { agentOutcomeProtocolInstructions } from "./agent-execution-outcome.js";
 import { formatAncestorAgentHandoffContext, parseAgentSemanticHandoff } from "./agent-semantic-handoff.js";
 import { parseAgentReviewResult } from "./work-review.js";
+import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
+
+export function effectiveDagNodeWorkspaceAccess(
+  work: Pick<WorkItemRecord, "workspaceMutationAuthorization">,
+  node: Pick<WorkDagExecutionContext["node"], "mutates">,
+): "read-only" | "read-write" {
+  // A Planner-proposed mutation can never grant user authorization. The typed
+  // WorkItem constraint is the upper bound; node intent can only narrow it.
+  return work.workspaceMutationAuthorization === "allowed" && node.mutates ? "read-write" : "read-only";
+}
 
 function nodeWorkspaceAccess(context: WorkDagExecutionContext): "read-only" | "read-write" {
-  return context.node.mutates ? "read-write" : "read-only";
+  const access = effectiveDagNodeWorkspaceAccess(context.work, context.node);
+  if (context.node.mutates && access === "read-only") {
+    throw new Error("WORKSPACE_MUTATION_NOT_AUTHORIZED");
+  }
+  return access;
 }
 
 function workspaceExecutionEnvironment(
@@ -108,22 +123,19 @@ function updateDagSubject(store: WorkOrchestrationStore, context: WorkDagExecuti
 }
 
 function verificationSteps(
-  workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>,
+  policyContext: WorkDagPolicyContext,
   resolved: ResolvedDispatch,
   capability: string,
   requiredMethod?: Readonly<Record<string, string>>,
   includeRepositoryPolicy = false,
 ): VerificationPolicyStep[] {
   const combined = [
-    ...workflow.definition.validation.required,
-    ...(includeRepositoryPolicy ||
-    workflow.definition.change?.mode === "code_change" ||
-    workflow.definition.change?.mode === "conditional_code_change"
-      ? (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [])
-      : []),
+    ...(policyContext.verificationSteps ?? []),
+    ...(includeRepositoryPolicy ? (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []) : []),
   ];
   const unique = new Map<string, VerificationPolicyStep>();
-  for (const step of normalizeVerificationPolicy(combined)) {
+  for (const rawStep of combined) {
+    const step = normalizeVerificationPolicy([rawStep])[0]!;
     const existing = unique.get(step.id);
     if (existing && JSON.stringify(existing) !== JSON.stringify(step)) throw new Error("VERIFICATION_POLICY_CONFLICT");
     unique.set(step.id, step);
@@ -192,7 +204,37 @@ function taskTerminalResult(
   const task = taskForCorrelation(tasks, context);
   if (!task || task.status === "queued" || task.status === "running") return null;
   if (task.status === "cancelled") return { status: "failed", summary: "TASK_CANCELLED" };
-  if (task.status === "failed") return { status: "failed", summary: task.result ?? "TASK_FAILED" };
+  if (task.status === "failed") {
+    const rawReason = task.result ?? "TASK_FAILED";
+    const permissionDenied = classifyPermissionDeniedFailure(rawReason);
+    if (permissionDenied) {
+      return {
+        status: "failed",
+        outcomeCategory: "permission_denied",
+        outcomeCode: permissionDenied.code,
+        summary: rawReason,
+      };
+    }
+    return { status: "failed", summary: rawReason };
+  }
+  if (
+    context.node.kind === "agent" &&
+    !context.node.mutates &&
+    task.executionWorkspaceAccess === "read-only" &&
+    task.workspaceChangeSummary &&
+    `workspace:${task.workspaceChangeSummary.contentRevision}` !== context.execution.subjectRevision &&
+    (task.workspaceChangeSummary.diffStat.filesChanged > 0 ||
+      task.workspaceChangeSummary.changedFiles.length > 0 ||
+      task.workspaceChangeSummary.addedFiles.length > 0 ||
+      task.workspaceChangeSummary.deletedFiles.length > 0)
+  ) {
+    return {
+      status: "failed",
+      outcomeCategory: "permission_denied",
+      outcomeCode: "WORKSPACE_WRITE_PERMISSION_DENIED",
+      summary: "PERMISSION_DENIED: read-only node attempted workspace mutation",
+    };
+  }
   return onSucceeded(task);
 }
 
@@ -394,7 +436,6 @@ class ExpertTaskDagAdapterBase {
         requirementRevision,
         nodeWorkspaceAccess(context),
       );
-      const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
       if (!this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
         this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
           resourceKey: resource.resourceKey,
@@ -405,7 +446,7 @@ class ExpertTaskDagAdapterBase {
           ...(resolved.deploymentSnapshot?.repository?.branch
             ? { branch: resolved.deploymentSnapshot.repository.branch }
             : {}),
-          cleanupPolicy: workflow.definition.execution.workspace.cleanup,
+          cleanupPolicy: context.work.policyContextSeed.workspaceCleanupPolicy ?? "on_terminal",
         });
       }
       return { attempt, resolved };
@@ -451,7 +492,6 @@ class ExpertTaskDagAdapterBase {
         dispatchBinding: resolved as unknown as Record<string, unknown>,
       },
     );
-    const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
     if (!this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
         resourceKey: resource.resourceKey,
@@ -462,7 +502,7 @@ class ExpertTaskDagAdapterBase {
         ...(resolved.deploymentSnapshot?.repository?.branch
           ? { branch: resolved.deploymentSnapshot.repository.branch }
           : {}),
-        cleanupPolicy: workflow.definition.execution.workspace.cleanup,
+        cleanupPolicy: currentWork.policyContextSeed.workspaceCleanupPolicy ?? "on_terminal",
       });
     }
     return { attempt: this.workStore.getWorkAttempt(attempt.workAttemptId), resolved };
@@ -502,8 +542,6 @@ class ExpertTaskDagAdapterBase {
         deploymentId: resolved.deploymentId,
         workItemId: context.work.workItemId,
         workAttemptId: attempt.workAttemptId,
-        workflowId: attempt.workflowId,
-        workflowVersion: attempt.workflowVersion,
         workspaceKey: workspace.workspaceKey,
         ...(workspace.environmentRevision > 0 &&
         workspace.environmentImage &&
@@ -541,10 +579,9 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
   readonly kind = "agent" as const;
 
   private assertAgentTurnAvailable(attempt: WorkAttemptRecord): void {
-    const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
     const work = this.workStore.getWorkInternal(attempt.workItemId);
     const used = this.tasks.reservedAgentTurnsForWorkAttempt(attempt.workAttemptId, work.principalId, work.scope);
-    if (used >= workflow.definition.lifecycle.continuation.maxTurnsPerRun) {
+    if (used >= work.policyContextSeed.limits.maxTurnsPerRun) {
       throw new Error("WORK_CONTINUATION_LIMIT_REACHED");
     }
   }
@@ -678,6 +715,7 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
       const primary = this.tasks.get(attempt.taskId, context.work.principalId, context.work.scope);
       const resource = repositoryResource(context);
       const targetWorkspace = this.workspaceForAttempt(attempt, resource.resourceKey, resource.repositoryId);
+      const desiredWorkspaceAccess = nodeWorkspaceAccess(context);
       const canReusePrimary =
         this.taskMatchesResource(context, attempt, primary) && !this.taskHasOtherActiveDagExecution(context, primary);
       if (!canReusePrimary && this.correlationPinsTask(context, primary)) {
@@ -695,6 +733,7 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
           agentProblem,
           context.execution.idempotencyKey,
           workspaceExecutionEnvironment(targetWorkspace),
+          desiredWorkspaceAccess,
         );
       } else if (canReusePrimary && primary.status === "failed") {
         this.assertAgentTurnAvailable(attempt);
@@ -735,7 +774,9 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
             ? task.commitSha !== priorSubject || priorRuntime.facts["workspace.changed"] === true
             : typeof priorRuntime.facts["workspace.changed"] === "boolean"
               ? priorRuntime.facts["workspace.changed"]
-              : undefined
+              : !context.node.mutates
+                ? false
+                : undefined
           : task.workspaceChangeSummary.diffStat.filesChanged > 0 ||
             task.workspaceChangeSummary.changedFiles.length > 0 ||
             task.workspaceChangeSummary.addedFiles.length > 0 ||
@@ -773,11 +814,11 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
 
   async execute(context: WorkDagExecutionContext): Promise<DagDeferredExecution> {
     const { attempt, resolved } = this.ensureAttempt(context);
-    const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
     const requirementSnapshot = this.workStore.getRequirementSnapshot(
       context.work.workItemId,
       executionRequirementRevision(this.workStore, context),
     );
+    const policyContext = requirementSnapshot.policyContext ?? context.work.policyContextSeed;
     const matchingRequirements = requirementSnapshot.requirements.filter(
       (requirement) =>
         requirement.strength === "required" &&
@@ -802,12 +843,19 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
       requiredMethodEntries.set(constraint.dimension, constraint.value);
     }
     const requiredMethod = requiredMethodEntries.size > 0 ? Object.fromEntries(requiredMethodEntries) : undefined;
+    const hasPinnedVerificationObligation = this.workStore
+      .getEffectiveDagObligations(context.work.workItemId)
+      .some(
+        (obligation) =>
+          obligation.satisfaction.kind === "evidence" && obligation.satisfaction.type === context.node.capability,
+      );
+    const includeRepositoryPolicy = matchingRequirements.length > 0 || hasPinnedVerificationObligation;
     const validationSnapshot = verificationSteps(
-      workflow,
+      policyContext,
       resolved,
       context.node.capability,
       requiredMethod,
-      matchingRequirements.length > 0,
+      includeRepositoryPolicy,
     );
     const dagRevision = this.workStore.getDagRevision(context.work.workItemId, context.dagRevision);
     const outputContractSnapshot = dagRevision.outputContractSnapshot;
@@ -954,27 +1002,36 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
 class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecutorAdapter {
   readonly kind = "review" as const;
 
-  private workflowDefinition(context: WorkDagExecutionContext) {
-    return this.workStore.getWorkflow(context.work.workflowId, context.work.workflowVersion).definition;
-  }
-
-  private configuredReviewerExpertId(context: WorkDagExecutionContext): string | null {
-    return this.workflowDefinition(context).review.reviewerExpertId ?? null;
-  }
-
   private sharedReviewerDeploymentId(context: WorkDagExecutionContext): string | null {
-    if (this.workflowDefinition(context).review.reviewerExpertId) return null;
     const shared = this.workStore.getSharedReviewerConfig();
     return shared.enabled ? shared.deploymentId : null;
   }
 
   private usesAgentReview(context: WorkDagExecutionContext): boolean {
-    const workflow = this.workflowDefinition(context);
-    return (
-      Boolean(workflow.review.reviewerExpertId) ||
-      Boolean(this.sharedReviewerDeploymentId(context)) ||
-      workflow.change?.mode === "conditional_code_change"
+    if (this.sharedReviewerDeploymentId(context)) return true;
+    const obligations = this.workStore.getEffectiveDagObligations(context.work.workItemId);
+    const hasUnconditionalExpertResult = obligations.some(
+      (obligation) =>
+        obligation.condition.kind === "always" &&
+        obligation.satisfaction.kind === "evidence" &&
+        obligation.satisfaction.type === "expert_result",
     );
+    if (hasUnconditionalExpertResult) return false;
+    const unconditionalReviewRequired = obligations.some(
+      (obligation) =>
+        obligation.condition.kind === "always" &&
+        obligation.satisfaction.kind === "fact" &&
+        obligation.satisfaction.key === "review.accepted" &&
+        obligation.satisfaction.equals === true,
+    );
+    const hasChangedConditionalEvidence = obligations.some(
+      (obligation) =>
+        obligation.condition.kind === "fact" &&
+        obligation.condition.key === "workspace.changed" &&
+        obligation.condition.equals === true &&
+        obligation.satisfaction.kind === "evidence",
+    );
+    return unconditionalReviewRequired && hasChangedConditionalEvidence;
   }
 
   private matchingReviewTask(
@@ -1025,12 +1082,12 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       if (keyed) return "expert-task:" + keyed.taskId + authoritySuffix;
       const attempt = this.workStore.getActiveAttempt(context.work.workItemId);
       if (attempt) {
+        const reviewerDeploymentId = this.sharedReviewerDeploymentId(context);
         const existing = this.matchingReviewTask(
           context,
           attempt,
-          this.configuredReviewerExpertId(context) ??
-            (this.sharedReviewerDeploymentId(context) ? undefined : attempt.expertId),
-          this.sharedReviewerDeploymentId(context),
+          reviewerDeploymentId ? undefined : attempt.expertId,
+          reviewerDeploymentId,
         );
         if (existing) {
           if (
@@ -1052,13 +1109,13 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
     }
     return "human-review:" + context.work.workItemId + ":" + (context.work.currentSubjectRevision ?? "missing");
   }
-  private dispatchAgentReview(context: WorkDagExecutionContext, reviewerExpertId?: string): TaskRecord {
+  private dispatchAgentReview(context: WorkDagExecutionContext): TaskRecord {
     const current = this.workStore.getWorkInternal(context.work.workItemId);
     const requirementRevision = executionRequirementRevision(this.workStore, context);
     const resource = repositoryResource(context);
     const attempt = this.workStore.getActiveAttempt(current.workItemId) ?? this.ensureAttempt(context).attempt;
-    const reviewerDeploymentId = reviewerExpertId ? null : this.sharedReviewerDeploymentId(context);
-    const effectiveReviewerExpertId = reviewerExpertId ?? (reviewerDeploymentId ? undefined : attempt.expertId);
+    const reviewerDeploymentId = this.sharedReviewerDeploymentId(context);
+    const effectiveReviewerExpertId = reviewerDeploymentId ? undefined : attempt.expertId;
     const downstreamRequirements = downstreamRequirementsForReview(this.workStore, context);
     const workspace =
       resource.resourceKey === "workspace"
@@ -1234,8 +1291,6 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         deploymentId: resolved.deploymentId,
         workItemId: current.workItemId,
         workAttemptId: attempt.workAttemptId,
-        workflowId: attempt.workflowId,
-        workflowVersion: attempt.workflowVersion,
         workspaceKey: workspace.workspaceKey,
         ...(workspace.environmentRevision > 0 &&
         workspace.environmentImage &&
@@ -1376,7 +1431,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
   async execute(context: WorkDagExecutionContext): Promise<DagDeferredExecution> {
     const current = this.workStore.getWorkInternal(context.work.workItemId);
     if (this.usesAgentReview(context)) {
-      const task = this.dispatchAgentReview(context, this.configuredReviewerExpertId(context) ?? undefined);
+      const task = this.dispatchAgentReview(context);
       return {
         kind: "deferred",
         externalRef: context.execution.externalRef ?? "expert-task-key:" + taskKey(context),
@@ -1415,7 +1470,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
     if (this.usesAgentReview(context)) {
       let task = taskForCorrelation(this.tasks, context);
       if (!task || !taskBelongsToExecution(this.tasks, context, task)) {
-        this.dispatchAgentReview(context, this.configuredReviewerExpertId(context) ?? undefined);
+        this.dispatchAgentReview(context);
         task = taskForCorrelation(this.tasks, context);
         if (!task || !taskBelongsToExecution(this.tasks, context, task)) return null;
       }

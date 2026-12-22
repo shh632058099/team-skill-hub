@@ -4,10 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
-import {
-  workDagPolicyContextDigest,
-  workflowOnlyDagPolicyContext,
-} from "../src/expert-platform/work-dag-policy-context.js";
+import { genericDagPolicyContext, workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
 import {
   DagExternalOutcomeUnknownError,
   WorkDagPlannerCoordinator,
@@ -20,13 +17,6 @@ import type { DagGraph } from "../src/expert-platform/work-dag.js";
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "work-dag-engine-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("dynamic-engine", 1, {
-    ...structuredClone(base),
-    validation: { requiredEvidence: [], required: [] },
-    completion: { require: ["no_unresolved_blocker"] },
-    graph: { mode: "dynamic-dag" },
-  });
   const work = store.createOrReuseWork({
     principalId: "a",
     scope: "s",
@@ -34,7 +24,7 @@ function setup() {
     sourceType: "mcp",
     title: "t",
     description: "inspect",
-    workflowId: "dynamic-engine",
+    policy: { requiredEvidence: [], reviewRequired: false },
   });
   store.ensureRequirementSnapshot(work.workItemId);
   return { dir, store, workId: work.workItemId };
@@ -63,6 +53,31 @@ test("Planner coordinator resolves a per-WorkItem Planner factory and audits the
     const revision = store.getDagRevision(workId, 1);
     assert.equal(revision?.plannerIdentity, "llm:bst:gpt-6-luna");
     assert.equal(revision?.plannerVersion, "deployment-v1-fingerprint");
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Planner coordinator consumes the persisted generic policy context without Workflow lookup or Planner fields", async () => {
+  const { dir, store, workId } = setup();
+  try {
+    const snapshot = store.getRequirementSnapshot(workId, 1);
+    let observedPolicyContext: unknown;
+    const planner: WorkDagPlanner = {
+      identity: "workflow-free-planner",
+      version: "1",
+      async propose(input) {
+        assert.equal(Object.hasOwn(input, "workflow"), false);
+        assert.equal(Object.hasOwn(input.work, "workflowId"), false);
+        assert.equal(Object.hasOwn(input.work, "workflowVersion"), false);
+        observedPolicyContext = input.policyContext;
+        return single("workflow-free-agent");
+      },
+    };
+    const result = await new WorkDagPlannerCoordinator(store, planner).replan(workId, "a", "s", "initial", 100);
+    assert.equal(result?.status, "accepted", JSON.stringify(store.listDagDecisions(workId)));
+    assert.deepEqual(observedPolicyContext, snapshot.policyContext);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -133,8 +148,7 @@ test("rejected DAG proposal persists the original routing issue in decision code
   const { dir, store, workId } = setup();
   try {
     const work = store.getWorkInternal(workId);
-    const workflow = store.getWorkflow(work.workflowId, work.workflowVersion);
-    const baseContext = workflowOnlyDagPolicyContext(work.workflowId, work.workflowVersion, workflow.definition);
+    const baseContext = genericDagPolicyContext();
     const withRoutingIssue = { ...baseContext, routingIssue: "EXPERT_NOT_FOUND" };
     const policyContext = {
       ...withRoutingIssue,

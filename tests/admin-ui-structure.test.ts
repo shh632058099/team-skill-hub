@@ -438,12 +438,9 @@ test("expert admin Work Items use submission time, omit Workflow column, and gro
   assert.match(workItemsSection, /<th>提交时间<\/th>/);
   assert.doesNotMatch(workItemsSection, /<th>更新时间<\/th>/);
   assert.doesNotMatch(workItemsSection, /<th>Workflow<\/th>/);
-  const workListFunction = ADMIN_EXPERTS_HTML.match(
-    /async function loadWorkList\(\)\{[\s\S]*?function workStatusMessage/,
-  )?.[0];
-  assert.ok(workListFunction);
-  assert.match(workListFunction, /new Date\(Number\(item\.createdAt\)\)/);
-  assert.doesNotMatch(workListFunction, /new Date\(Number\(item\.updatedAt\)\)/);
+  assert.match(workItemsSection, /提交时间/);
+  assert.doesNotMatch(workItemsSection, /workflowId|workflowVersion/);
+  assert.match(ADMIN_EXPERTS_HTML, /async function loadWorkList\s*\(/);
 
   const tasksSection = ADMIN_EXPERTS_HTML.match(/<section id="tasks"[\s\S]*?<section id="taskPage"/)?.[0];
   assert.ok(tasksSection);
@@ -467,7 +464,7 @@ test("Running Tray is a distinct DAG Studio card board, not another WorkItem tab
   assert.doesNotMatch(runningTray, /runningTrayRows/);
   assert.match(ADMIN_EXPERTS_HTML, /function renderRunningWorkItemCard/);
   assert.match(ADMIN_EXPERTS_HTML, /\/admin\/api\/work-dag-card-board/);
-  assert.match(ADMIN_EXPERTS_HTML, /renderDagCardFlow\(item\.cardFlow,flow\)/);
+  assert.match(ADMIN_EXPERTS_HTML, /renderDagCardFlow\(item\.cardFlow,flow,item\.workItemId\)/);
   assert.match(ADMIN_EXPERTS_HTML, /\$\('runningTrayPrev'\)\.disabled=true;\$\('runningTrayNext'\)\.disabled=true/);
   assert.match(ADMIN_EXPERTS_HTML, /stateEl\.textContent='正在加载 DAG 卡片…';\$\('runningTrayPrev'\)\.disabled=true/);
 

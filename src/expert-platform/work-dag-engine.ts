@@ -1,6 +1,6 @@
 import type { WorkItemRecord, WorkOrchestrationStore } from "./work-orchestration-store.js";
 import { sourceEventResourceIdentity, type DagGraph, type DagKind, type DagNode } from "./work-dag.js";
-import { workflowOnlyDagPolicyContext, type WorkDagPolicyContext } from "./work-dag-policy-context.js";
+import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
 import type { DagNodeResult, WorkDagNodeExecutionRecord, WorkDagProposalRecord } from "./work-dag-runtime.js";
 import { WorkDagSeedPlanner } from "./work-dag-planners.js";
 import { selectRecentPlannerAgentHandoffs, type PlannerAgentHandoff } from "./agent-semantic-handoff.js";
@@ -21,15 +21,13 @@ export interface WorkDagPlannerContext {
     | "workItemId"
     | "title"
     | "status"
-    | "workflowId"
-    | "workflowVersion"
+    | "workspaceMutationAuthorization"
     | "currentSubjectRevision"
     | "repositoryId"
     | "activeWorkAttemptId"
   > & {
     sourceEventResource: string | null;
   };
-  workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>;
   requirementSnapshot: ReturnType<WorkOrchestrationStore["getRequirementSnapshot"]>;
   policyContext: WorkDagPolicyContext;
   runtime: ReturnType<WorkOrchestrationStore["getDagContext"]>;
@@ -69,11 +67,7 @@ export interface WorkDagPlanner {
 }
 
 export interface WorkDagPlannerFactory {
-  create(input: {
-    work: WorkItemRecord;
-    workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>;
-    policyContext: WorkDagPolicyContext;
-  }): WorkDagPlanner;
+  create(input: { work: WorkItemRecord; policyContext: WorkDagPolicyContext }): WorkDagPlanner;
 }
 
 function boundedErrorCode(error: unknown): string {
@@ -126,16 +120,21 @@ function fallbackGuidanceSelection(
   reasonCode: string,
 ): PlannerGuidanceSelection {
   const resourceCount = Object.keys(input.policyContext.resourcePolicies ?? {}).length;
-  const changeMode = input.workflow.definition.change?.mode;
   const normalizedReason = reasonCode.toLowerCase();
-  const workflowId = input.workflow.workflowId.toLowerCase();
+  const changeRequested = input.requirementSnapshot.requirements.some(
+    (requirement) =>
+      requirement.strength === "required" &&
+      requirement.satisfaction.kind === "fact" &&
+      (requirement.satisfaction.key === "workspace.changed" ||
+        requirement.satisfaction.key === "change_request.created" ||
+        requirement.satisfaction.key === "publication.succeeded"),
+  );
   const sopId =
     resourceCount > 1
       ? "cross-repository"
-      : ["bug-fix", "build-fix", "review-fix-verify"].includes(workflowId) ||
-          /rework|repair|verification|failure/.test(normalizedReason)
+      : /rework|repair|verification|failure/.test(normalizedReason)
         ? "bug-fix"
-        : changeMode === "code_change" || changeMode === "conditional_code_change"
+        : changeRequested
           ? "feature-change"
           : null;
   if (!sopId) return emptyGuidanceSelection();
@@ -149,7 +148,7 @@ function fallbackGuidanceSelection(
 }
 
 export interface WorkDagPolicyContextProvider {
-  resolve(work: WorkItemRecord, workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>): WorkDagPolicyContext;
+  resolve(work: WorkItemRecord, persistedContext: WorkDagPolicyContext | null): WorkDagPolicyContext;
 }
 
 export class WorkDagPlannerCoordinator {
@@ -172,11 +171,11 @@ export class WorkDagPlannerCoordinator {
     now = Date.now(),
   ): Promise<WorkDagProposalRecord | null> {
     let work = this.store.getWork(workItemId, principalId, scope);
-    let workflow = this.store.getWorkflow(work.workflowId, work.workflowVersion);
     let requirementSnapshot = this.store.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
     let policyContext =
-      this.policyContextProvider?.resolve(work, workflow) ??
-      workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+      this.policyContextProvider?.resolve(work, requirementSnapshot.policyContext ?? null) ??
+      requirementSnapshot.policyContext;
+    if (!policyContext) throw new Error("WORK_DAG_POLICY_CONTEXT_REQUIRED");
 
     if (
       policyContext.digest !== requirementSnapshot.policyContextDigest &&
@@ -193,10 +192,10 @@ export class WorkDagPlannerCoordinator {
       );
       work = bound.work;
       requirementSnapshot = bound.snapshot;
-      workflow = this.store.getWorkflow(work.workflowId, work.workflowVersion);
       policyContext =
-        this.policyContextProvider?.resolve(work, workflow) ??
-        workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+        this.policyContextProvider?.resolve(work, requirementSnapshot.policyContext ?? null) ??
+        requirementSnapshot.policyContext;
+      if (!policyContext) throw new Error("WORK_DAG_POLICY_CONTEXT_REQUIRED");
     }
 
     const input = this.store.getDagPlannerInput(workItemId);
@@ -225,8 +224,7 @@ export class WorkDagPlannerCoordinator {
         workItemId: work.workItemId,
         title: work.title,
         status: work.status,
-        workflowId: work.workflowId,
-        workflowVersion: work.workflowVersion,
+        workspaceMutationAuthorization: work.workspaceMutationAuthorization,
         currentSubjectRevision: work.currentSubjectRevision,
         repositoryId: work.repositoryId,
         activeWorkAttemptId: work.activeWorkAttemptId,
@@ -236,7 +234,6 @@ export class WorkDagPlannerCoordinator {
             : null,
       },
       frozen: input.frozen,
-      workflow,
       requirementSnapshot,
       policyContext,
       runtime: this.store.getDagContext(workItemId),
@@ -254,7 +251,7 @@ export class WorkDagPlannerCoordinator {
     let guidance: PlannerGuidanceSnapshot;
     let planner: WorkDagPlanner | undefined;
     try {
-      planner = "create" in this.planner ? this.planner.create({ work, workflow, policyContext }) : this.planner;
+      planner = "create" in this.planner ? this.planner.create({ work, policyContext }) : this.planner;
       guidance = buildPlannerGuidanceSnapshot(this.guidanceCatalog, {
         repository: policyContext.repository?.repositoryId,
         expert: policyContext.deployment?.expertId,

@@ -83,6 +83,28 @@ test("MCP adapter uses session scope plus idempotency key as stable source ident
   }
 });
 
+test("MCP adapter durably seeds typed requirements before source reconciliation", () => {
+  const f = fixture();
+  try {
+    const requirement = {
+      id: "user:required-build",
+      source: "user" as const,
+      strength: "required" as const,
+      condition: { kind: "always" as const },
+      satisfaction: { kind: "evidence" as const, type: "build" },
+    };
+    const submitted = f.adapter.submit({ ...input("typed-requirement"), requirements: [requirement] }, context, 1000);
+    const snapshot = f.work.getRequirementSnapshot(
+      submitted.work.workItemId,
+      submitted.work.currentRequirementRevision,
+    );
+    assert.ok(snapshot.requirements.some((item) => item.id === requirement.id));
+    assert.deepEqual(submitted.work.userRequirements, [requirement]);
+  } finally {
+    f.close();
+  }
+});
+
 test("MCP terminal source signal cancels a post-cutover Dynamic DAG Work before execution starts", () => {
   const f = fixture();
   try {

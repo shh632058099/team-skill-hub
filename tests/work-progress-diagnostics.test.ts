@@ -152,7 +152,6 @@ test("runtime progress inspection is owner scoped and leaves current execution u
       sourceType: "mcp",
       title: "Inspect",
       description: "Inspect repository",
-      workflowId: "investigation",
     });
     store.ensureRequirementSnapshot(work.workItemId, 1);
     const runtime = new WorkDagRuntime(
@@ -169,8 +168,6 @@ test("runtime progress inspection is owner scoped and leaves current execution u
               problem: "inspect",
               workItemId: work.workItemId,
               workAttemptId: attempt.workAttemptId,
-              workflowId: work.workflowId,
-              workflowVersion: work.workflowVersion,
             });
             const claim = tasks.claim("worker", 103, 1000)!;
             tasks.recordActivity(claim, "model.started", 1, "", 0, 104);

@@ -10,9 +10,28 @@ import {
   StaticWorkDagOrganizationPolicyProvider,
   WorkDagPolicyContextResolver,
   createWorkDagOrganizationPolicyProviderFromEnv,
-  workflowOnlyDagPolicyContext,
+  genericDagPolicyContext,
+  workDagPolicyContextRef,
 } from "../src/expert-platform/work-dag-policy-context.js";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
+
+function persistedPolicyContext(workStore: WorkOrchestrationStore, workItemId: string) {
+  let work = workStore.getWorkInternal(workItemId);
+  if (work.currentRequirementRevision === 0) {
+    workStore.ensureRequirementSnapshot(workItemId);
+    work = workStore.getWorkInternal(workItemId);
+  }
+  return workStore.getRequirementSnapshot(workItemId, work.currentRequirementRevision).policyContext ?? null;
+}
+
+test("generic policy context identity excludes Workflow catalog ids and fields", () => {
+  const first = genericDagPolicyContext();
+  const second = genericDagPolicyContext({ usage: { replansUsed: 2, reworksUsed: 1, continuationTurns: 3 } });
+  assert.equal(Object.hasOwn(first, "workflowRef"), false);
+  assert.equal(Object.hasOwn(first, "workflowDigest"), false);
+  assert.equal(workDagPolicyContextRef(first), workDagPolicyContextRef(second));
+  assert.equal(first.digest, second.digest);
+});
 
 test("policy context is derived from pinned deployment and repository capabilities", () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-policy-context-"));
@@ -94,21 +113,22 @@ test("policy context is derived from pinned deployment and repository capabiliti
       sourceType: "mcp",
       title: "Inspect OTA",
       description: "Inspect OTA",
-      workflowId: "investigation",
       expertId: "ota",
       repositoryId: "repo",
       deploymentId: "ota-ro",
+      workspaceMutationAuthorization: "forbidden",
     });
-    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
+    const requirementSnapshot = workStore.ensureRequirementSnapshot(work.workItemId);
     const resolver = new WorkDagPolicyContextResolver(
       workStore,
       new ExpertDispatchService(experts, tasks),
       experts,
       tasks,
     );
-    const context = resolver.resolve(work, workflow);
+    const context = resolver.resolve(work, requirementSnapshot.policyContext ?? null);
 
     assert.equal(context.routingIssue, undefined);
+    assert.equal(context.executionConstraints?.userWorkspaceMutationAuthorization, "forbidden");
     assert.equal(context.deployment?.deploymentId, "ota-ro");
     assert.equal(context.repository?.repositoryId, "repo");
     assert.deepEqual(context.repository?.verificationCapabilities, ["build", "unit", "unit_test"]);
@@ -161,7 +181,7 @@ test("policy context is derived from pinned deployment and repository capabiliti
       { deploymentId: "ota-bst" },
     );
     const rerunWork = workStore.getWorkInternal(work.workItemId);
-    const rerunContext = resolver.resolve(rerunWork, workflow);
+    const rerunContext = resolver.resolve(rerunWork, persistedPolicyContext(workStore, rerunWork.workItemId));
     assert.equal(rerunContext.routingIssue, undefined);
     assert.equal(rerunContext.deployment?.deploymentId, "ota-bst");
     const rerunModel = resolver.resolvePlannerModelConfig(rerunWork, rerunContext);
@@ -173,15 +193,11 @@ test("policy context is derived from pinned deployment and repository capabiliti
       "Rerun must not mutate the original WorkItem routing intent",
     );
 
-    const baseA = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition, {
-      replansUsed: 0,
-      reworksUsed: 0,
-      continuationTurns: 0,
+    const baseA = genericDagPolicyContext({
+      usage: { replansUsed: 0, reworksUsed: 0, continuationTurns: 0 },
     });
-    const baseB = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition, {
-      replansUsed: 7,
-      reworksUsed: 1,
-      continuationTurns: 5,
+    const baseB = genericDagPolicyContext({
+      usage: { replansUsed: 7, reworksUsed: 1, continuationTurns: 5 },
     });
     assert.equal(baseA.digest, baseB.digest, "dynamic usage must not change pinned policy identity");
   } finally {
@@ -228,15 +244,13 @@ test("Planner model config resolves from the selected Deployment and then the im
       sourceType: "mcp",
       title: "Inspect OTA",
       description: "Inspect OTA",
-      workflowId: "investigation",
       expertId: "ota",
       repositoryId: "repo",
       deploymentId: "ota-model",
     });
-    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const dispatch = new ExpertDispatchService(experts, tasks);
     const resolver = new WorkDagPolicyContextResolver(workStore, dispatch, experts, tasks);
-    const initialContext = resolver.resolve(work, workflow);
+    const initialContext = resolver.resolve(work, persistedPolicyContext(workStore, work.workItemId));
     const initial = resolver.resolvePlannerModelConfig(work, initialContext);
     assert.equal(initial.deploymentId, "ota-model");
     assert.equal(initial.deploymentConfigVersion, 1);
@@ -250,12 +264,11 @@ test("Planner model config resolves from the selected Deployment and then the im
       sourceType: "mcp",
       title: "Inspect OTA stale",
       description: "Inspect OTA stale",
-      workflowId: "investigation",
       expertId: "ota",
       repositoryId: "repo",
       deploymentId: "ota-model-stale",
     });
-    const staleContext = resolver.resolve(staleWork, workflow);
+    const staleContext = resolver.resolve(staleWork, persistedPolicyContext(workStore, staleWork.workItemId));
     experts.putDeployment({
       ...deployment,
       id: "ota-model-stale",
@@ -288,7 +301,7 @@ test("Planner model config resolves from the selected Deployment and then the im
       executor: { ...deployment.executor, modelConfig: { ...deployment.executor.modelConfig, model: "live-model-v2" } },
     });
     const activeWork = workStore.getWorkInternal(work.workItemId);
-    const activeContext = resolver.resolve(activeWork, workflow);
+    const activeContext = resolver.resolve(activeWork, persistedPolicyContext(workStore, activeWork.workItemId));
     const pinned = resolver.resolvePlannerModelConfig(activeWork, activeContext);
     assert.equal(pinned.modelConfig.model, "gpt-6-luna", "active Attempt must ignore live Deployment changes");
     assert.equal(pinned.deploymentConfigVersion, 1);
@@ -341,11 +354,9 @@ test("default Rerun retains the previous Attempt Deployment instead of silently 
       sourceType: "mcp",
       title: "Inspect OTA",
       description: "Inspect OTA",
-      workflowId: "investigation",
       expertId: "ota",
       repositoryId: "repo",
     });
-    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const dispatch = new ExpertDispatchService(experts, tasks);
     const binding = dispatch.resolve({
       principalId: "alice",
@@ -397,7 +408,7 @@ test("default Rerun retains the previous Attempt Deployment instead of silently 
     );
     const rerunWork = workStore.getWorkInternal(work.workItemId);
     const resolver = new WorkDagPolicyContextResolver(workStore, dispatch, experts, tasks);
-    const context = resolver.resolve(rerunWork, workflow);
+    const context = resolver.resolve(rerunWork, persistedPolicyContext(workStore, rerunWork.workItemId));
     assert.equal(
       context.routingIssue,
       "RERUN_DEPLOYMENT_FORBIDDEN",
@@ -472,11 +483,9 @@ test("policy context prefers caller backend when explicit expert and repository 
       sourceRef: "request-1",
       title: "Inspect OTA",
       description: "Inspect OTA",
-      workflowId: "investigation",
       expertId: "ota",
       repositoryId: "repo",
     });
-    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const resolver = new WorkDagPolicyContextResolver(
       workStore,
       new ExpertDispatchService(experts, tasks),
@@ -484,7 +493,7 @@ test("policy context prefers caller backend when explicit expert and repository 
       tasks,
     );
 
-    const context = resolver.resolve(work, workflow);
+    const context = resolver.resolve(work, persistedPolicyContext(workStore, work.workItemId));
 
     assert.equal(context.routingIssue, undefined);
     assert.equal(context.deployment?.deploymentId, "ota-claude-ro");
@@ -540,9 +549,8 @@ test("policy context auto routing selects a workspace-write deployment for code-
       sourceRef: "request-1",
       title: "Fix OTA",
       description: "在 OTA 仓库实现 CRC 查表",
-      workflowId: "feature-change",
+      workspaceMutationAuthorization: "allowed",
     });
-    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const resolver = new WorkDagPolicyContextResolver(
       workStore,
       new ExpertDispatchService(experts, tasks),
@@ -550,7 +558,7 @@ test("policy context auto routing selects a workspace-write deployment for code-
       tasks,
     );
 
-    const context = resolver.resolve(work, workflow);
+    const context = resolver.resolve(work, persistedPolicyContext(workStore, work.workItemId));
 
     assert.equal(context.routingIssue, undefined);
     assert.equal(context.deployment?.expertId, "ota");
@@ -612,7 +620,6 @@ test("policy context auto routing follows current RequirementSnapshot before ori
       sourceType: "mcp",
       title: "route current requirement",
       description: "legacy diagnosis",
-      workflowId: "investigation",
       repositoryId: "repo",
     });
     const initial = workStore.ensureRequirementSnapshot(work.workItemId);
@@ -637,14 +644,13 @@ test("policy context auto routing follows current RequirementSnapshot before ori
     );
     current = updated.work;
 
-    const workflow = workStore.getWorkflow(current.workflowId, current.workflowVersion);
     const resolver = new WorkDagPolicyContextResolver(
       workStore,
       new ExpertDispatchService(experts, tasks),
       experts,
       tasks,
     );
-    const context = resolver.resolve(current, workflow);
+    const context = resolver.resolve(current, persistedPolicyContext(workStore, current.workItemId));
 
     assert.equal(context.routingIssue, undefined);
     assert.equal(context.deployment?.expertId, "snapshot");
@@ -716,20 +722,23 @@ test("repository verification policy is pinned into RequirementSnapshot and gate
       sourceType: "mcp",
       title: "Fix OTA",
       description: "Fix OTA",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+      },
       expertId: "ota-write",
       repositoryId: "repo",
       deploymentId: "ota-write-deployment",
     });
     const first = workStore.ensureRequirementSnapshot(work.workItemId, 100);
-    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const resolver = new WorkDagPolicyContextResolver(
       workStore,
       new ExpertDispatchService(experts, tasks),
       experts,
       tasks,
     );
-    const context = resolver.resolve(work, workflow);
+    const context = resolver.resolve(work, persistedPolicyContext(workStore, work.workItemId));
     const current = workStore.getWorkInternal(work.workItemId);
     const bound = workStore.bindRequirementPolicyContext(
       work.workItemId,
@@ -823,12 +832,10 @@ test("organization policy provider is authoritative, pinned and environment-conf
       sourceType: "mcp",
       title: "Review",
       description: "Review only",
-      workflowId: "investigation",
       expertId: "reviewer",
       repositoryId: "repo",
       deploymentId: "reviewer-ro",
     });
-    const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const provider = new StaticWorkDagOrganizationPolicyProvider({
       ref: "organization:restricted@7",
       allowedNodeKinds: ["agent", "verification", "review", "approval", "wait"],
@@ -840,7 +847,7 @@ test("organization policy provider is authoritative, pinned and environment-conf
       tasks,
       [],
       provider,
-    ).resolve(work, workflow);
+    ).resolve(work, persistedPolicyContext(workStore, work.workItemId));
     assert.equal(context.organization.ref, "organization:restricted@7");
     assert.ok(context.organization.digest.length > 20);
     assert.equal(context.organization.allowedNodeKinds.includes("publication"), false);

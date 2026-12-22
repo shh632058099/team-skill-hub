@@ -146,7 +146,7 @@ test("predicate visibility is filtered by contract consumer and canonical scope"
       ],
       edges: [],
     },
-    workflowRequiredEvidence: ["build"],
+    policyRequiredEvidence: ["build"],
   });
   const scopedContext = {
     ...context,
@@ -315,7 +315,7 @@ test("predicate visibility is filtered by contract consumer and canonical scope"
 test("execution-scoped evidence may retain subject provenance without becoming subject-bound", () => {
   const outputContracts = createWorkDagOutputContractSnapshot({
     graph: { nodes: [node("agent")], edges: [] },
-    workflowRequiredEvidence: ["expert_result"],
+    policyRequiredEvidence: ["expert_result"],
   });
   const contract = outputContracts.evidence.expert_result!;
   const executionContext: DagContext = {
@@ -414,7 +414,7 @@ test("evidence and artifact predicates reject stale or version-mismatched record
       ],
       edges: [],
     },
-    workflowRequiredEvidence: ["build"],
+    policyRequiredEvidence: ["build"],
   });
   const evidenceContract = outputContracts.evidence.build!;
   const artifactContract = outputContracts.artifacts.change_request!;

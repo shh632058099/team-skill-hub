@@ -46,9 +46,9 @@ export interface GitLabIssueProjectMapping {
   principalId: string;
   scope: string;
   expertId: string;
-  workflowId: string;
   deploymentId?: string;
   repositoryId?: string;
+  workspaceMutationAuthorization?: "allowed" | "forbidden";
   priority?: number;
 }
 

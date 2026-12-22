@@ -36,7 +36,6 @@ function createReadyWork(
       sourceType: "mcp",
       title: key,
       description: "Inspect",
-      workflowId: "investigation",
       priority,
     },
     now,
@@ -167,7 +166,6 @@ test("fair WorkItem scheduling interleaves eligible tenant groups and preserves 
         sourceType: "mcp",
         title: "unplanned",
         description: "Inspect",
-        workflowId: "investigation",
       },
       100,
     ).workItemId;
@@ -192,13 +190,6 @@ const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcd
 function setup() {
   const dir = mkdtempSync(join(tmpdir(), "work-dag-scheduler-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("dynamic-verify", 1, {
-    ...structuredClone(base),
-    validation: { requiredEvidence: ["ctest"], required: [] },
-    completion: { require: ["required_evidence_passed", "no_unresolved_blocker"] },
-    graph: { mode: "dynamic-dag" },
-  });
   const work = store.createOrReuseWork({
     principalId: "a",
     scope: "s",
@@ -206,7 +197,7 @@ function setup() {
     sourceType: "mcp",
     title: "t",
     description: "d",
-    workflowId: "dynamic-verify",
+    policy: { requiredEvidence: ["ctest"] },
   });
   store.ensureRequirementSnapshot(work.workItemId);
   const current = store.getWorkInternal(work.workItemId);
@@ -656,7 +647,7 @@ test("a new WorkItem starts with a clean execution environment instead of inheri
       sourceType: "mcp",
       title: "another",
       description: "separate environment",
-      workflowId: "dynamic-verify",
+      policy: { requiredEvidence: ["ctest"] },
     });
     store.ensureRequirementSnapshot(second.workItemId);
     const current = store.getWorkInternal(second.workItemId);

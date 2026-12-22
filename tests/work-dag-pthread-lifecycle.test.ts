@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { WorkOrchestrationStore, type WorkflowDefinition } from "../src/expert-platform/work-orchestration-store.js";
+import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import {
   WorkDagPlannerCoordinator,
   WorkDagScheduler,
@@ -12,7 +12,6 @@ import {
 import { WorkDagSeedPlanner } from "../src/expert-platform/work-dag-planners.js";
 import { WorkDagRuntime } from "../src/expert-platform/work-dag-runtime-service.js";
 import {
-  workflowOnlyDagPolicyContext,
   workDagPolicyContextDigest,
   workDagPolicyContextRef,
   type WorkDagPolicyContext,
@@ -30,29 +29,6 @@ const REQUEST =
 function fixture(repositoryId?: string) {
   const dir = mkdtempSync(join(tmpdir(), "dag-pthread-lifecycle-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("pthread-review", 1, {
-    ...structuredClone(base),
-    change: { mode: "conditional_code_change", delivery: "merge_request" },
-    validation: { requiredEvidence: ["build", "unit_test"], required: [] },
-    review: { required: true },
-    publication: { required: true, mode: "work_branch", approvalRequired: false },
-    completion: {
-      require: [
-        "latest_work_attempt_succeeded",
-        "required_evidence_passed",
-        "no_unresolved_blocker",
-        "review_accepted",
-        "publication_succeeded",
-        "change_request_created",
-      ],
-    },
-    planning: {
-      maxReplans: 8,
-      replanPolicy: ["always_after_agent_turn", "on_failure", "on_review_rework", "manual"],
-    },
-    graph: { mode: "dynamic-dag" },
-  } satisfies WorkflowDefinition);
   const work = store.createOrReuseWork({
     principalId: "a",
     scope: "s",
@@ -60,7 +36,27 @@ function fixture(repositoryId?: string) {
     sourceType: "mcp",
     title: "Review pthread implementation",
     description: REQUEST,
-    workflowId: "pthread-review",
+    workspaceMutationAuthorization: "allowed",
+    requirements: [
+      {
+        id: "user:review:pthread",
+        source: "user",
+        strength: "required",
+        condition: { kind: "always" },
+        satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+      },
+    ],
+    policy: {
+      requiredEvidence: ["build", "unit_test"],
+      reviewRequired: true,
+      conditionalOnWorkspaceChange: true,
+      publication: { required: true, approvalRequired: false },
+      changeRequestRequired: true,
+      dagRuntimePolicy: {
+        maxReplans: 8,
+        replanPolicy: ["always_after_agent_turn", "on_failure", "on_review_rework", "manual"],
+      },
+    },
     ...(repositoryId ? { repositoryId } : {}),
   });
   store.ensureRequirementSnapshot(work.workItemId, 50);
@@ -69,11 +65,7 @@ function fixture(repositoryId?: string) {
   return { dir, store, workId: work.workItemId };
 }
 
-function deploymentPolicyContext(
-  workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>,
-  configVersion: number,
-): WorkDagPolicyContext {
-  const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+function deploymentPolicyContext(base: WorkDagPolicyContext, configVersion: number): WorkDagPolicyContext {
   const candidate: WorkDagPolicyContext = {
     ...base,
     deployment: {
@@ -88,10 +80,9 @@ function deploymentPolicyContext(
 }
 
 function autoRoutedRepositoryPolicyContext(
-  workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>,
+  base: WorkDagPolicyContext,
   repositoryId = "pthread-auto-repo",
 ): WorkDagPolicyContext {
-  const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
   const candidate: WorkDagPolicyContext = {
     ...base,
     repository: {
@@ -389,9 +380,10 @@ test("15273878 / e157ea06: pthread review findings trigger repair, changed-subje
     let policyResolutions = 0;
     let registryVersion = 1;
     const policyContextProvider = {
-      resolve(_work: unknown, workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>) {
+      resolve(_work: unknown, persistedContext: WorkDagPolicyContext | null) {
         policyResolutions++;
-        return deploymentPolicyContext(workflow, registryVersion);
+        assert.ok(persistedContext);
+        return deploymentPolicyContext(persistedContext, registryVersion);
       },
     };
     const runtime = new WorkDagRuntime(
@@ -439,8 +431,7 @@ test("15273878 / e157ea06: pthread review findings trigger repair, changed-subje
         snapshot: (() => {
           const current = f.store.getWorkInternal(f.workId);
           const snapshot = f.store.getRequirementSnapshot(f.workId, current.currentRequirementRevision);
-          const workflow = f.store.getWorkflow(current.workflowId, current.workflowVersion);
-          const resolved = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+          const resolved = snapshot.policyContext!;
           return {
             requirementRevision: current.currentRequirementRevision,
             policyContextDigest: snapshot.policyContextDigest,
@@ -503,8 +494,11 @@ test("explicit and auto-routed repository mismatch is rejected when policy conte
   const f = fixture("explicit-repo");
   try {
     const current = f.store.getWorkInternal(f.workId);
-    const workflow = f.store.getWorkflow(current.workflowId, current.workflowVersion);
-    const mismatchedPolicy = autoRoutedRepositoryPolicyContext(workflow, "routed-repo");
+    const persistedContext = f.store.getRequirementSnapshot(
+      f.workId,
+      current.currentRequirementRevision,
+    ).policyContext!;
+    const mismatchedPolicy = autoRoutedRepositoryPolicyContext(persistedContext, "routed-repo");
 
     assert.throws(
       () =>
@@ -531,8 +525,9 @@ test("auto-routed repository identity lets accepted no-change review complete wi
     const execution = adapters(f.store, f.workId, "no_findings");
     const repositoryId = "pthread-auto-repo";
     const policyContextProvider = {
-      resolve(_work: unknown, workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>) {
-        return autoRoutedRepositoryPolicyContext(workflow, repositoryId);
+      resolve(_work: unknown, persistedContext: WorkDagPolicyContext | null) {
+        assert.ok(persistedContext);
+        return autoRoutedRepositoryPolicyContext(persistedContext, repositoryId);
       },
     };
     const runtime = new WorkDagRuntime(

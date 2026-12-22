@@ -61,8 +61,6 @@ test("MCP injects only a live execution token's expert and WorkItem scopes into 
       sourceClient: "work_dag",
       workItemId: "work-1",
       workAttemptId: "attempt-1",
-      workflowId: "workflow-1",
-      workflowVersion: 1,
       problem: "implement",
       expertId: "ota-expert",
       executionKind: "agent",

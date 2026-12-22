@@ -633,7 +633,7 @@ sudo journalctl -u team-skill-hub-worker@claude-01 -f
   "title": "只读仓库结构与风险分析",
   "description": "请只读分析这个仓库的目录结构、主要模块、构建方式和测试组织，并指出三个有具体源码依据的技术风险。每个结论必须引用真实文件路径和函数；不要修改文件、构建、运行测试、提交代码或创建 PR。",
   "idempotencyKey": "yocto-readonly-review-请替换为本次唯一值",
-  "workflowId": "替换为当前只读 Workflow ID",
+  "workspaceMutationAuthorization": "forbidden",
   "routingMode": "auto"
 }
 ```

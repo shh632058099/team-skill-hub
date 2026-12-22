@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { WorkflowDefinition } from "../src/expert-platform/work-orchestration-store.js";
-import {
-  workflowOnlyDagPolicyContext,
-  workDagPolicyContextDigest,
-} from "../src/expert-platform/work-dag-policy-context.js";
+import { genericDagPolicyContext, workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
+import { resolveWorkPolicySnapshot, type WorkPolicyInput } from "../src/expert-platform/work-dag-runtime-policy.js";
 import { type DagGraph, type DagNode } from "../src/expert-platform/work-dag.js";
 import { createWorkDagOutputContractSnapshot } from "../src/expert-platform/work-dag-output-contracts.js";
 import {
@@ -14,35 +11,38 @@ import {
   detectPlanDeadlock,
 } from "../src/expert-platform/work-dag-policy.js";
 
-function workflow(mode: "readonly" | "code_change", requiredEvidence: string[] = []): WorkflowDefinition {
+function policyFixture(
+  mode: "readonly" | "code_change",
+  options: { requiredEvidence?: string[]; policy?: WorkPolicyInput } = {},
+) {
+  const workspaceMutationAuthorization = mode === "code_change" ? ("allowed" as const) : ("forbidden" as const);
+  const policy: WorkPolicyInput =
+    mode === "code_change"
+      ? {
+          requiredEvidence: options.requiredEvidence ?? [],
+          reviewRequired: true,
+          publication: { required: true, approvalRequired: false },
+          changeRequestRequired: true,
+          ...options.policy,
+        }
+      : {
+          requiredEvidence: options.requiredEvidence ?? [],
+          reviewRequired: false,
+          ...options.policy,
+        };
+  const snapshot = resolveWorkPolicySnapshot({
+    workspaceMutationAuthorization,
+    policy,
+  });
+  const policyContext = genericDagPolicyContext({
+    workspaceMutationAuthorization,
+    dagRuntimePolicy: snapshot.dagRuntimePolicy,
+    lifecyclePolicy: snapshot.lifecyclePolicy,
+  });
   return {
-    lifecycle: {
-      attempt: { maxWorkAttempts: 3, maxReworks: 2 },
-      continuation: { maxTurnsPerRun: 10 },
-      retry: { failure: { enabled: true, maxRunsPerWorkAttempt: 2, initialBackoffMs: 1, maxBackoffMs: 10 } },
-      blocked: { timeoutPolicy: "manual" },
-    },
-    execution: { workspace: { strategy: "isolated", reuseOnContinuation: true, cleanup: "on_terminal" } },
-    validation: { requiredEvidence, required: [] },
-    review: { required: mode === "code_change" },
-    change: { mode, ...(mode === "code_change" ? { delivery: "merge_request" as const } : {}) },
-    ...(mode === "code_change"
-      ? { publication: { required: true, mode: "work_branch" as const, approvalRequired: false } }
-      : {}),
-    completion: {
-      require:
-        mode === "code_change"
-          ? [
-              "latest_work_attempt_succeeded",
-              "required_evidence_passed",
-              "no_unresolved_blocker",
-              "review_accepted",
-              "publication_succeeded",
-              "change_request_created",
-            ]
-          : ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"],
-    },
-    graph: { mode: "dynamic-dag" },
+    snapshot,
+    obligations: snapshot.pinnedPolicyObligations,
+    policyContext,
   };
 }
 const node = (id: string, kind: DagNode["kind"], mutates = false): DagNode => ({
@@ -56,14 +56,13 @@ const node = (id: string, kind: DagNode["kind"], mutates = false): DagNode => ({
 });
 
 test("dynamic validator uses explicit PolicyContext mutation constraint instead of inferring deny from missing obligations", () => {
-  const wf = workflow("readonly");
   const mutating: DagGraph = {
     nodes: [{ ...node("change", "agent", true), capability: "repair", resource: "workspace" }],
     edges: [],
   };
-  const baseContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const baseContext = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   assert.equal(
-    validateDagProposal(mutating, wf, [], {
+    validateDagProposal(mutating, [], {
       outstandingOnly: true,
       policyContext: {
         ...baseContext,
@@ -74,7 +73,7 @@ test("dynamic validator uses explicit PolicyContext mutation constraint instead 
     false,
   );
   assert.equal(
-    validateDagProposal(mutating, wf, [], {
+    validateDagProposal(mutating, [], {
       outstandingOnly: true,
       policyContext: {
         ...baseContext,
@@ -86,9 +85,30 @@ test("dynamic validator uses explicit PolicyContext mutation constraint instead 
   );
 });
 
+test("explicit user authorization forbids mutating DAG nodes in addition to organization policy", () => {
+  const mutating: DagGraph = {
+    nodes: [{ ...node("change", "agent", true), capability: "repair", resource: "workspace" }],
+    edges: [],
+  };
+  const baseContext = genericDagPolicyContext({ workspaceMutationAuthorization: "allowed" });
+  const policyContext = {
+    ...baseContext,
+    executionConstraints: {
+      ...baseContext.executionConstraints!,
+      userWorkspaceMutationAuthorization: "forbidden" as const,
+    },
+  };
+  assert.ok(
+    validateDagProposal(mutating, [], {
+      outstandingOnly: true,
+      policyContext,
+      reasonCode: "initial",
+    }).codes.includes("PLAN_WORKSPACE_WRITE_NOT_ALLOWED"),
+  );
+});
+
 test("validator preserves the concrete routing issue alongside the generic executor capability gate", () => {
-  const wf = workflow("readonly");
-  const baseContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const baseContext = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const withRoutingIssue = { ...baseContext, routingIssue: "EXPERT_NOT_FOUND" };
   const policyContext = {
     ...withRoutingIssue,
@@ -99,7 +119,7 @@ test("validator preserves the concrete routing issue alongside the generic execu
     edges: [],
   };
 
-  const result = validateDagProposal(graph, wf, [], { policyContext });
+  const result = validateDagProposal(graph, [], { policyContext });
 
   assert.equal(result.accepted, false);
   assert.ok(result.codes.includes("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE"));
@@ -109,7 +129,7 @@ test("validator preserves the concrete routing issue alongside the generic execu
     nodes: [node("agent", "agent")],
     edges: [{ from: "agent", to: "missing-node" }],
   };
-  const invalidResult = validateDagProposal(invalidGraph, wf, [], { policyContext });
+  const invalidResult = validateDagProposal(invalidGraph, [], { policyContext });
 
   assert.equal(invalidResult.accepted, false);
   assert.ok(invalidResult.codes.includes("PLAN_INVALID_GRAPH"));
@@ -117,8 +137,7 @@ test("validator preserves the concrete routing issue alongside the generic execu
 });
 
 test("validator requires reachable contract-authorized producers for node and edge predicates", () => {
-  const wf = workflow("code_change");
-  const policyContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "allowed" });
   const producer = {
     ...node("producer", "agent", true),
     capability: "code_change",
@@ -149,7 +168,7 @@ test("validator requires reachable contract-authorized producers for node and ed
     graph: DagGraph,
     options: { factRecords?: (typeof validFactRecord)[]; facts?: Record<string, boolean> } = {},
   ) =>
-    validateDagProposal(graph, wf, [], {
+    validateDagProposal(graph, [], {
       outstandingOnly: true,
       policyContext,
       outputContracts,
@@ -245,11 +264,10 @@ test("validator requires satisfaction path for unresolved conditions unless an a
       satisfaction: { kind: "evidence" as const, type: "build" },
     },
   ];
-  const noReplanWorkflow: WorkflowDefinition = {
-    ...workflow("code_change", ["build"]),
-    planning: { maxReplans: 5, replanPolicy: ["on_failure"] },
-  };
-  const noReplanPolicy = workflowOnlyDagPolicyContext("wf", 1, noReplanWorkflow);
+  const noReplanPolicy = genericDagPolicyContext({
+    workspaceMutationAuthorization: "allowed",
+    dagRuntimePolicy: { schemaVersion: 1, maxReplans: 5, replanPolicy: ["on_failure"] },
+  });
   noReplanPolicy.verificationStepContracts = [
     { stepId: "build", evidenceType: "build", timeoutMs: 30_000, inputDigest: "a".repeat(64) },
   ];
@@ -258,7 +276,7 @@ test("validator requires satisfaction path for unresolved conditions unless an a
     graph,
     policyContext: noReplanPolicy,
     obligations,
-    workflowRequiredEvidence: noReplanWorkflow.validation.requiredEvidence,
+    policyRequiredEvidence: ["build"],
   });
   const runtime = {
     subject: "subject",
@@ -271,7 +289,7 @@ test("validator requires satisfaction path for unresolved conditions unless an a
     cancelled: false,
     outputContracts: noReplanContracts,
   };
-  const noReplan = validateDagProposal(graph, noReplanWorkflow, obligations, {
+  const noReplan = validateDagProposal(graph, obligations, {
     outstandingOnly: true,
     policyContext: noReplanPolicy,
     outputContracts: noReplanContracts,
@@ -279,11 +297,10 @@ test("validator requires satisfaction path for unresolved conditions unless an a
   });
   assert.ok(noReplan.codes.includes("PLAN_MISSING_REQUIRED_EVIDENCE_PATH"));
 
-  const replanWorkflow: WorkflowDefinition = {
-    ...noReplanWorkflow,
-    planning: { maxReplans: 5, replanPolicy: ["always_after_agent_turn"] },
-  };
-  const replanPolicy = workflowOnlyDagPolicyContext("wf", 1, replanWorkflow);
+  const replanPolicy = genericDagPolicyContext({
+    workspaceMutationAuthorization: "allowed",
+    dagRuntimePolicy: { schemaVersion: 1, maxReplans: 5, replanPolicy: ["always_after_agent_turn"] },
+  });
   replanPolicy.verificationStepContracts = [
     { stepId: "build", evidenceType: "build", timeoutMs: 30_000, inputDigest: "a".repeat(64) },
   ];
@@ -292,9 +309,9 @@ test("validator requires satisfaction path for unresolved conditions unless an a
     graph,
     policyContext: replanPolicy,
     obligations,
-    workflowRequiredEvidence: replanWorkflow.validation.requiredEvidence,
+    policyRequiredEvidence: ["build"],
   });
-  const replan = validateDagProposal(graph, replanWorkflow, obligations, {
+  const replan = validateDagProposal(graph, obligations, {
     outstandingOnly: true,
     policyContext: replanPolicy,
     outputContracts: replanContracts,
@@ -304,10 +321,6 @@ test("validator requires satisfaction path for unresolved conditions unless an a
 });
 
 test("validator preserves review-before-publication for unresolved conditional review obligations", () => {
-  const wf: WorkflowDefinition = {
-    ...workflow("code_change", []),
-    planning: { maxReplans: 5, replanPolicy: ["on_failure"] },
-  };
   const graph: DagGraph = {
     nodes: [
       { ...node("condition-agent", "agent", true), capability: "code_change", subject: null, resource: "workspace" },
@@ -324,7 +337,10 @@ test("validator preserves review-before-publication for unresolved conditional r
       satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
     },
   ];
-  const policyContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const policyContext = genericDagPolicyContext({
+    workspaceMutationAuthorization: "allowed",
+    dagRuntimePolicy: { schemaVersion: 1, maxReplans: 5, replanPolicy: ["on_failure"] },
+  });
   const outputContracts = createWorkDagOutputContractSnapshot({ graph, policyContext, obligations });
   const runtime = {
     subject: "subject",
@@ -337,7 +353,7 @@ test("validator preserves review-before-publication for unresolved conditional r
     cancelled: false,
     outputContracts,
   };
-  const result = validateDagProposal(graph, wf, obligations, {
+  const result = validateDagProposal(graph, obligations, {
     outstandingOnly: true,
     policyContext,
     outputContracts,
@@ -347,8 +363,7 @@ test("validator preserves review-before-publication for unresolved conditional r
 });
 
 test("validator requires a producer path for an unknown condition even when satisfaction is already true", () => {
-  const wf = workflow("code_change");
-  const policyContext = workflowOnlyDagPolicyContext("wf", 1, wf);
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "allowed" });
   const producer = {
     ...node("condition-producer", "agent", true),
     capability: "code_change",
@@ -364,7 +379,7 @@ test("validator requires a producer path for an unknown condition even when sati
     },
   ];
   const graph: DagGraph = { nodes: [], edges: [] };
-  const result = validateDagProposal(graph, wf, obligations, {
+  const result = validateDagProposal(graph, obligations, {
     outstandingOnly: true,
     policyContext,
     outputContracts,
@@ -386,30 +401,40 @@ test("validator requires a producer path for an unknown condition even when sati
 });
 
 test("policy validator rejects writable plans under readonly policy", () => {
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const graph: DagGraph = { nodes: [node("modify", "agent", true)], edges: [] };
-  assert.deepEqual(validateDagProposal(graph, workflow("readonly"), []).codes, ["PLAN_WORKSPACE_WRITE_NOT_ALLOWED"]);
+  assert.deepEqual(validateDagProposal(graph, [], { policyContext }).codes, ["PLAN_WORKSPACE_WRITE_NOT_ALLOWED"]);
 });
 
-test("code-change agents cannot understate their real writable workspace", () => {
-  const wf = workflow("code_change");
-  const readonlyAgent: DagGraph = {
-    nodes: [{ ...node("agent", "agent", false), resource: "workspace" }],
-    edges: [],
-  };
-  assert.ok(validateDagProposal(readonlyAgent, wf, []).codes.includes("PLAN_WORKSPACE_WRITE_NOT_ALLOWED"));
-
+test("mutating agents cannot bypass readonly policy by naming a fake resource", () => {
+  const readonlyPolicyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const fakeResource: DagGraph = {
     nodes: [{ ...node("agent", "agent", true), resource: "planner-fake-workspace" }],
     edges: [],
   };
-  assert.ok(validateDagProposal(fakeResource, wf, []).codes.includes("PLAN_WORKSPACE_WRITE_NOT_ALLOWED"));
+  assert.ok(
+    validateDagProposal(fakeResource, [], { policyContext: readonlyPolicyContext }).codes.includes(
+      "PLAN_WORKSPACE_WRITE_NOT_ALLOWED",
+    ),
+  );
+
+  const readonlyAgent: DagGraph = {
+    nodes: [{ ...node("agent", "agent", false), resource: "workspace" }],
+    edges: [],
+  };
+  assert.equal(
+    validateDagProposal(readonlyAgent, [], { policyContext: readonlyPolicyContext }).codes.includes(
+      "PLAN_WORKSPACE_WRITE_NOT_ALLOWED",
+    ),
+    false,
+  );
 });
 
 test("policy validator proves mandatory evidence and review/publication path exists", () => {
-  const wf = {
-    ...workflow("code_change", ["build", "unit_test"]),
-    planning: { maxReplans: 5, replanPolicy: ["manual" as const] },
-  };
+  const { obligations, policyContext } = policyFixture("code_change", {
+    requiredEvidence: ["build", "unit_test"],
+    policy: { dagRuntimePolicy: { maxReplans: 5, replanPolicy: ["manual"] } },
+  });
   const graph: DagGraph = {
     nodes: [
       { ...node("agent", "agent", true), resource: "workspace" },
@@ -429,15 +454,15 @@ test("policy validator proves mandatory evidence and review/publication path exi
       { from: "push", to: "cr" },
     ],
   };
-  assert.deepEqual(validateDagProposal(graph, wf, []).codes, []);
+  assert.deepEqual(validateDagProposal(graph, obligations, { policyContext }).codes, []);
   assert.ok(
     validateDagProposal(
       {
         nodes: graph.nodes.filter((n) => n.id !== "unit"),
         edges: graph.edges.filter((e) => e.from !== "unit" && e.to !== "unit"),
       },
-      wf,
-      [],
+      obligations,
+      { policyContext },
     ).codes.includes("PLAN_MISSING_REQUIRED_EVIDENCE_PATH"),
   );
   assert.ok(
@@ -446,8 +471,8 @@ test("policy validator proves mandatory evidence and review/publication path exi
         nodes: graph.nodes.filter((n) => n.id !== "review"),
         edges: graph.edges.filter((e) => e.from !== "review" && e.to !== "review"),
       },
-      wf,
-      [],
+      obligations,
+      { policyContext },
     ).codes.includes("PLAN_PUBLICATION_WITHOUT_REVIEW"),
   );
 
@@ -462,24 +487,21 @@ test("policy validator proves mandatory evidence and review/publication path exi
       { from: "prepare", to: "cr" },
     ],
   };
-  assert.ok(validateDagProposal(wrongCr, wf, []).codes.includes("PLAN_CHANGE_REQUEST_WITHOUT_PUBLICATION"));
+  assert.ok(
+    validateDagProposal(wrongCr, obligations, { policyContext }).codes.includes(
+      "PLAN_CHANGE_REQUEST_WITHOUT_PUBLICATION",
+    ),
+  );
 });
 test("publication approval policy requires prepare -> approval -> push ordering", () => {
-  const wf: WorkflowDefinition = {
-    ...workflow("code_change"),
-    publication: { required: true, mode: "work_branch", approvalRequired: true },
-    completion: {
-      require: [
-        "latest_work_attempt_succeeded",
-        "no_unresolved_blocker",
-        "review_accepted",
-        "required_approvals_approved",
-        "publication_succeeded",
-        "change_request_created",
-      ],
+  const { obligations, policyContext } = policyFixture("code_change", {
+    requiredEvidence: [],
+    policy: {
+      publication: { required: true, approvalRequired: true },
       requiredApprovals: [{ scope: "publish_work_branch", subjectType: "publication_artifact" }],
+      dagRuntimePolicy: { maxReplans: 5, replanPolicy: ["manual"] },
     },
-  };
+  });
   const good: DagGraph = {
     nodes: [
       node("review", "review"),
@@ -495,7 +517,7 @@ test("publication approval policy requires prepare -> approval -> push ordering"
       { from: "push", to: "cr" },
     ],
   };
-  assert.deepEqual(validateDagProposal(good, wf, []).codes, []);
+  assert.deepEqual(validateDagProposal(good, obligations, { policyContext }).codes, []);
   const noApproval = {
     nodes: good.nodes.filter((n) => n.id !== "approval"),
     edges: [
@@ -504,7 +526,9 @@ test("publication approval policy requires prepare -> approval -> push ordering"
       { from: "push", to: "cr" },
     ],
   };
-  assert.ok(validateDagProposal(noApproval, wf, []).codes.includes("PLAN_PUBLICATION_WITHOUT_APPROVAL"));
+  assert.ok(
+    validateDagProposal(noApproval, obligations, { policyContext }).codes.includes("PLAN_PUBLICATION_WITHOUT_APPROVAL"),
+  );
   const approvalBeforePrepare = {
     nodes: good.nodes,
     edges: [
@@ -515,23 +539,139 @@ test("publication approval policy requires prepare -> approval -> push ordering"
     ],
   };
   assert.ok(
-    validateDagProposal(approvalBeforePrepare, wf, []).codes.includes("PLAN_APPROVAL_WITHOUT_PREPARED_PUBLICATION"),
+    validateDagProposal(approvalBeforePrepare, obligations, { policyContext }).codes.includes(
+      "PLAN_APPROVAL_WITHOUT_PREPARED_PUBLICATION",
+    ),
   );
 });
 
+test("unrequested approval nodes are rejected while declared satisfied approvals remain valid across replan", () => {
+  const withoutApproval = policyFixture("code_change", {
+    requiredEvidence: [],
+    policy: {
+      publication: { required: true, approvalRequired: false },
+      dagRuntimePolicy: { maxReplans: 5, replanPolicy: ["manual"] },
+    },
+  });
+  const unrequestedGraph = {
+    nodes: [
+      node("agent", "agent", true),
+      node("review", "review"),
+      { ...node("approve", "approval"), capability: "work_completion" },
+      { ...node("prepare", "publication"), capability: "prepare" },
+      { ...node("push", "publication"), capability: "push" },
+      { ...node("cr", "change_request"), capability: "create" },
+    ],
+    edges: [
+      { from: "agent", to: "review" },
+      { from: "review", to: "approve" },
+      { from: "approve", to: "prepare" },
+      { from: "prepare", to: "push" },
+      { from: "push", to: "cr" },
+    ],
+  };
+  assert.ok(
+    validateDagProposal(unrequestedGraph, withoutApproval.obligations, {
+      policyContext: withoutApproval.policyContext,
+    }).codes.includes("PLAN_UNREQUESTED_APPROVAL"),
+  );
+
+  const withDeclaredApproval = policyFixture("code_change", {
+    requiredEvidence: [],
+    policy: {
+      publication: { required: true, approvalRequired: false },
+      requiredApprovals: [{ scope: "work_completion", subjectType: "workspace_revision" }],
+      dagRuntimePolicy: { maxReplans: 5, replanPolicy: ["manual"] },
+    },
+  });
+  const satisfiedResult = validateDagProposal(unrequestedGraph, withDeclaredApproval.obligations, {
+    outstandingOnly: true,
+    policyContext: withDeclaredApproval.policyContext,
+    runtime: {
+      subject: "s1",
+      facts: { "approval.work_completion.workspace_revision.approved": true },
+      factRecords: [
+        {
+          key: "approval.work_completion.workspace_revision.approved",
+          value: true,
+          subject: "s1",
+          stale: false,
+        },
+      ],
+      evidence: [],
+      artifacts: [],
+      blockers: [],
+      cancelled: false,
+    },
+  });
+  assert.ok(!satisfiedResult.codes.includes("PLAN_UNREQUESTED_APPROVAL"));
+});
+
+test("verification node capability must match declared evidenceType rather than step id alias", () => {
+  const { obligations, policyContext } = policyFixture("code_change", {
+    requiredEvidence: ["unit_test"],
+    policy: {
+      publication: { required: false, approvalRequired: false },
+      dagRuntimePolicy: { maxReplans: 5, replanPolicy: ["manual"] },
+      verificationSteps: [
+        {
+          id: "unit-test",
+          type: "command",
+          argv: ["sh", "-lc", "echo ok"],
+          timeoutMs: 60_000,
+          evidenceType: "unit_test",
+        },
+      ],
+    },
+  });
+  const baseContext = {
+    ...policyContext,
+    verificationSteps: [
+      {
+        id: "unit-test",
+        type: "command" as const,
+        argv: ["sh", "-lc", "echo ok"],
+        timeoutMs: 60_000,
+        evidenceType: "unit_test",
+      },
+    ],
+  };
+  const badGraph = {
+    nodes: [node("agent", "agent", true), { ...node("verify", "verification"), capability: "unit-test" }],
+    edges: [{ from: "agent", to: "verify" }],
+  };
+  const badResult = validateDagProposal(badGraph, obligations, { policyContext: baseContext });
+  assert.ok(badResult.codes.includes("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE"));
+  assert.ok(badResult.codes.includes("PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE"));
+
+  const goodGraph = {
+    nodes: [node("agent", "agent", true), { ...node("verify", "verification"), capability: "unit_test" }],
+    edges: [{ from: "agent", to: "verify" }],
+  };
+  const goodResult = validateDagProposal(goodGraph, obligations, { policyContext: baseContext });
+  assert.ok(!goodResult.codes.includes("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE"));
+  assert.ok(!goodResult.codes.includes("PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE"));
+});
+
 test("parallel mutation of the same writable resource is rejected unless ordered", () => {
-  const wf = workflow("code_change");
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "allowed" });
   const left = { ...node("left", "agent", true), resource: "workspace" };
   const right = { ...node("right", "agent", true), resource: "workspace" };
   const parallel: DagGraph = { nodes: [left, right], edges: [] };
-  assert.ok(validateDagProposal(parallel, wf, []).codes.includes("PLAN_PARALLEL_WRITE_CONFLICT"));
+  assert.ok(validateDagProposal(parallel, [], { policyContext }).codes.includes("PLAN_PARALLEL_WRITE_CONFLICT"));
   const serial: DagGraph = { nodes: [left, right], edges: [{ from: "left", to: "right" }] };
-  assert.equal(validateDagProposal(serial, wf, []).codes.includes("PLAN_PARALLEL_WRITE_CONFLICT"), false);
+  assert.equal(
+    validateDagProposal(serial, [], { policyContext }).codes.includes("PLAN_PARALLEL_WRITE_CONFLICT"),
+    false,
+  );
 });
 
 test("outstanding-only validation does not require already satisfied policy paths", () => {
-  const wf = workflow("code_change", ["build", "unit_test"]);
-  assert.deepEqual(validateDagProposal({ nodes: [], edges: [] }, wf, [], { outstandingOnly: true }).codes, []);
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "allowed" });
+  assert.deepEqual(
+    validateDagProposal({ nodes: [], edges: [] }, [], { outstandingOnly: true, policyContext }).codes,
+    [],
+  );
   const outstanding = [
     {
       id: "policy:publication_succeeded",
@@ -540,13 +680,14 @@ test("outstanding-only validation does not require already satisfied policy path
     },
   ];
   assert.ok(
-    validateDagProposal({ nodes: [], edges: [] }, wf, outstanding, { outstandingOnly: true }).codes.includes(
+    validateDagProposal({ nodes: [], edges: [] }, outstanding, { outstandingOnly: true, policyContext }).codes.includes(
       "PLAN_PUBLICATION_PATH_MISSING",
     ),
   );
 });
 
 test("user obligations can only strengthen a plan and must have a production path", () => {
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const graph: DagGraph = { nodes: [{ ...node("ctest", "verification"), capability: "ctest" }], edges: [] };
   const obligations = [
     {
@@ -555,16 +696,16 @@ test("user obligations can only strengthen a plan and must have a production pat
       satisfaction: { kind: "evidence" as const, type: "ctest" },
     },
   ];
-  assert.deepEqual(validateDagProposal(graph, workflow("readonly"), obligations).codes, []);
+  assert.deepEqual(validateDagProposal(graph, obligations, { policyContext }).codes, []);
   assert.ok(
-    validateDagProposal({ nodes: [], edges: [] }, workflow("readonly"), obligations).codes.includes(
+    validateDagProposal({ nodes: [], edges: [] }, obligations, { policyContext }).codes.includes(
       "PLAN_MISSING_REQUIRED_EVIDENCE_PATH",
     ),
   );
 });
 
 test("validator fails closed when an outstanding required fact or artifact has no known producer", () => {
-  const wf = workflow("readonly");
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const agentGraph: DagGraph = {
     nodes: [{ ...node("agent", "agent"), capability: "analysis", subject: null }],
     edges: [],
@@ -577,7 +718,7 @@ test("validator fails closed when an outstanding required fact or artifact has n
     },
   ];
   assert.ok(
-    validateDagProposal(agentGraph, wf, unknownFact, { outstandingOnly: true }).codes.includes(
+    validateDagProposal(agentGraph, unknownFact, { outstandingOnly: true, policyContext }).codes.includes(
       "PLAN_MISSING_REQUIRED_OBLIGATION_PATH",
     ),
   );
@@ -590,14 +731,14 @@ test("validator fails closed when an outstanding required fact or artifact has n
     },
   ];
   assert.ok(
-    validateDagProposal(agentGraph, wf, unknownArtifact, { outstandingOnly: true }).codes.includes(
+    validateDagProposal(agentGraph, unknownArtifact, { outstandingOnly: true, policyContext }).codes.includes(
       "PLAN_MISSING_REQUIRED_OBLIGATION_PATH",
     ),
   );
 });
 
 test("validator recognizes deterministic producers for platform facts and artifacts", () => {
-  const wf = workflow("readonly");
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const graph: DagGraph = {
     nodes: [
       { ...node("agent", "agent"), capability: "analysis", subject: null },
@@ -631,7 +772,7 @@ test("validator recognizes deterministic producers for platform facts and artifa
     },
   ];
   assert.equal(
-    validateDagProposal(graph, wf, obligations, { outstandingOnly: true }).codes.includes(
+    validateDagProposal(graph, obligations, { outstandingOnly: true, policyContext }).codes.includes(
       "PLAN_MISSING_REQUIRED_OBLIGATION_PATH",
     ),
     false,
@@ -647,21 +788,27 @@ test("agent-only partial revision is legal only with mandatory after-agent repla
       satisfaction: { kind: "evidence" as const, type: "unit_test" },
     },
   ];
-  const strict = {
-    ...workflow("readonly", ["unit_test"]),
-    planning: { maxReplans: 5, replanPolicy: ["manual" as const] },
-  };
-  assert.ok(validateDagProposal(graph, strict, obligations).codes.includes("PLAN_MISSING_REQUIRED_EVIDENCE_PATH"));
-  const dynamic = { ...strict, planning: { maxReplans: 5, replanPolicy: ["always_after_agent_turn" as const] } };
-  assert.deepEqual(validateDagProposal(graph, dynamic, obligations).codes, []);
+  const strictPolicy = genericDagPolicyContext({
+    workspaceMutationAuthorization: "forbidden",
+    dagRuntimePolicy: { schemaVersion: 1, maxReplans: 5, replanPolicy: ["manual"] },
+  });
+  assert.ok(
+    validateDagProposal(graph, obligations, { policyContext: strictPolicy }).codes.includes(
+      "PLAN_MISSING_REQUIRED_EVIDENCE_PATH",
+    ),
+  );
+  const dynamicPolicy = genericDagPolicyContext({
+    workspaceMutationAuthorization: "forbidden",
+    dagRuntimePolicy: { schemaVersion: 1, maxReplans: 5, replanPolicy: ["always_after_agent_turn"] },
+  });
+  assert.deepEqual(validateDagProposal(graph, obligations, { policyContext: dynamicPolicy }).codes, []);
 });
 
 test("initial conditional review may stage unconditional obligations for the guaranteed deadlock replan", () => {
-  const wf: WorkflowDefinition = {
-    ...workflow("code_change", ["build", "unit_test"]),
-    change: { mode: "conditional_code_change", delivery: "merge_request" },
-    planning: { maxReplans: 5, replanPolicy: ["on_failure", "on_review_rework"] },
-  };
+  const policyContext = genericDagPolicyContext({
+    workspaceMutationAuthorization: "allowed",
+    dagRuntimePolicy: { schemaVersion: 1, maxReplans: 5, replanPolicy: ["on_failure", "on_review_rework"] },
+  });
   const graph: DagGraph = {
     nodes: [{ ...node("review", "review"), capability: "review", subject: null, resource: "workspace" }],
     edges: [],
@@ -685,16 +832,16 @@ test("initial conditional review may stage unconditional obligations for the gua
   ];
 
   assert.deepEqual(
-    validateDagProposal(graph, wf, obligations, { outstandingOnly: true, reasonCode: "initial" }).codes,
+    validateDagProposal(graph, obligations, { outstandingOnly: true, policyContext, reasonCode: "initial" }).codes,
     [],
   );
 });
 
 test("evidence consumers never count as producers for required evidence", () => {
-  const wf = {
-    ...workflow("readonly", ["ctest"]),
-    planning: { maxReplans: 5, replanPolicy: ["manual" as const] },
-  };
+  const { obligations, policyContext } = policyFixture("readonly", {
+    requiredEvidence: ["ctest"],
+    policy: { dagRuntimePolicy: { maxReplans: 5, replanPolicy: ["manual"] } },
+  });
   const graph: DagGraph = {
     nodes: [
       {
@@ -705,16 +852,13 @@ test("evidence consumers never count as producers for required evidence", () => 
     ],
     edges: [],
   };
-  const result = validateDagProposal(graph, wf, []);
+  const result = validateDagProposal(graph, obligations, { policyContext });
   assert.equal(result.accepted, false);
   assert.ok(result.codes.includes("PLAN_MISSING_REQUIRED_EVIDENCE_PATH"));
 });
 
 test("policy validator rejects executor and repository capabilities unavailable in pinned policy context", () => {
-  const wf = workflow("code_change", ["build"]);
   const policyContext = {
-    workflowRef: "wf@1",
-    workflowDigest: "wf-digest",
     organization: {
       ref: "organization:default@1",
       digest: "org-digest",
@@ -751,7 +895,7 @@ test("policy validator rejects executor and repository capabilities unavailable 
     edges: [],
   };
   assert.ok(
-    validateDagProposal(unavailableVerification, wf, [], { policyContext } as any).codes.includes(
+    validateDagProposal(unavailableVerification, [], { policyContext } as any).codes.includes(
       "PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE" as any,
     ),
   );
@@ -768,17 +912,14 @@ test("policy validator rejects executor and repository capabilities unavailable 
     ],
   };
   assert.ok(
-    validateDagProposal(forbiddenPush, wf, [], { policyContext } as any).codes.includes(
+    validateDagProposal(forbiddenPush, [], { policyContext } as any).codes.includes(
       "PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE" as any,
     ),
   );
 });
 
 test("policy validator applies repository capabilities per repo resource instead of borrowing the primary repository", () => {
-  const wf = workflow("code_change", ["build"]);
   const context: any = {
-    workflowRef: "wf@1",
-    workflowDigest: "wf",
     organization: {
       ref: "organization:default@1",
       digest: "org",
@@ -879,17 +1020,14 @@ test("policy validator applies repository capabilities per repo resource instead
     ],
     edges: [],
   };
-  const result = validateDagProposal(graph, wf, [], { policyContext: context });
+  const result = validateDagProposal(graph, [], { policyContext: context });
   assert.equal(result.accepted, false);
   assert.ok(result.codes.includes("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE" as any));
   assert.ok(result.codes.includes("PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE" as any));
 });
 
 test("policy validator enforces pinned planning rework and continuation budgets", () => {
-  const wf = workflow("code_change");
   const baseContext = {
-    workflowRef: "wf@1",
-    workflowDigest: "wf",
     organization: {
       ref: "organization:default@1",
       digest: "org",
@@ -914,19 +1052,19 @@ test("policy validator enforces pinned planning rework and continuation budgets"
     nodes: [{ ...node("agent", "agent", true), capability: "repair", resource: "workspace", subject: null }],
     edges: [],
   };
-  const replanCodes = validateDagProposal(graph, wf, [], {
+  const replanCodes = validateDagProposal(graph, [], {
     policyContext: baseContext,
     reasonCode: "manual",
   } as any).codes;
   assert.ok(replanCodes.includes("PLAN_REPLAN_LIMIT_REACHED" as any));
 
-  const reworkCodes = validateDagProposal(graph, wf, [], {
+  const reworkCodes = validateDagProposal(graph, [], {
     policyContext: { ...baseContext, usage: { ...baseContext.usage, replansUsed: 0 } },
     reasonCode: "review_rework",
   } as any).codes;
   assert.ok(reworkCodes.includes("PLAN_REWORK_LIMIT_REACHED" as any));
 
-  const continuationCodes = validateDagProposal(graph, wf, [], {
+  const continuationCodes = validateDagProposal(graph, [], {
     policyContext: {
       ...baseContext,
       usage: { ...baseContext.usage, replansUsed: 0, reworksUsed: 0 },
@@ -937,7 +1075,6 @@ test("policy validator enforces pinned planning rework and continuation budgets"
 });
 
 test("multi-repository delivery requires a producer for every mutated repository resource", () => {
-  const wf = workflow("code_change");
   const obligations = [
     {
       id: "publish@repo:a",
@@ -975,7 +1112,7 @@ test("multi-repository delivery requires a producer for every mutated repository
       { from: "push-a", to: "cr-a" },
     ],
   };
-  const rejected = validateDagProposal(onlyA, wf, obligations, { outstandingOnly: true });
+  const rejected = validateDagProposal(onlyA, obligations, { outstandingOnly: true });
   assert.equal(rejected.accepted, false);
   assert.ok(rejected.codes.includes("PLAN_MISSING_REQUIRED_EVIDENCE_PATH"));
   assert.ok(rejected.codes.includes("PLAN_MISSING_REQUIRED_OBLIGATION_PATH"));
@@ -989,7 +1126,7 @@ test("multi-repository delivery requires a producer for every mutated repository
     ],
     edges: [...onlyA.edges, { from: "prepare-b", to: "push-b" }, { from: "push-b", to: "cr-b" }],
   };
-  const accepted = validateDagProposal(both, wf, obligations, { outstandingOnly: true });
+  const accepted = validateDagProposal(both, obligations, { outstandingOnly: true });
   assert.equal(accepted.codes.includes("PLAN_MISSING_REQUIRED_EVIDENCE_PATH"), false);
   assert.equal(accepted.codes.includes("PLAN_MISSING_REQUIRED_OBLIGATION_PATH"), false);
 });
@@ -1031,8 +1168,7 @@ test("outstanding obligations with no runnable execution are deadlocked", () => 
 });
 
 test("validator rejects required CTest method when only a different test framework is configured", () => {
-  const wf = workflow("readonly", ["unit_test"]);
-  const base = workflowOnlyDagPolicyContext("test", 1, wf);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const policyContext = {
     ...base,
     repository: {
@@ -1085,7 +1221,7 @@ test("validator rejects required CTest method when only a different test framewo
       },
     ],
   };
-  const result = validateDagProposal(graph, wf, [requirement], { policyContext, requirements: [requirement] });
+  const result = validateDagProposal(graph, [requirement], { policyContext, requirements: [requirement] });
   assert.ok(result.codes.includes("PLAN_VERIFICATION_METHOD_UNAVAILABLE"), JSON.stringify(result));
 
   policyContext.repository.verificationMethods = [{ stepId: "ctest", evidenceType: "unit_test", framework: "ctest" }];
@@ -1099,13 +1235,12 @@ test("validator rejects required CTest method when only a different test framewo
     },
   ];
   policyContext.digest = workDagPolicyContextDigest(policyContext);
-  const accepted = validateDagProposal(graph, wf, [requirement], { policyContext, requirements: [requirement] });
+  const accepted = validateDagProposal(graph, [requirement], { policyContext, requirements: [requirement] });
   assert.equal(accepted.codes.includes("PLAN_VERIFICATION_METHOD_UNAVAILABLE"), false, JSON.stringify(accepted));
 });
 
 test("validator rejects contradictory required framework constraints before execution", () => {
-  const wf = workflow("readonly", ["unit_test"]);
-  const base = workflowOnlyDagPolicyContext("test", 1, wf);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const policyContext = {
     ...base,
     repository: {
@@ -1166,6 +1301,6 @@ test("validator rejects contradictory required framework constraints before exec
       value: framework,
     })),
   };
-  const result = validateDagProposal(graph, wf, [requirement], { policyContext, requirements: [requirement] });
+  const result = validateDagProposal(graph, [requirement], { policyContext, requirements: [requirement] });
   assert.ok(result.codes.includes("PLAN_VERIFICATION_METHOD_CONFLICT"), JSON.stringify(result));
 });

@@ -9,15 +9,6 @@ test("maxReworks is enforced at the authoritative WorkAttempt creation boundary"
   const dir = mkdtempSync(join(tmpdir(), "work-attempt-limit-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("rework-limit", 1, {
-      ...structuredClone(base),
-      lifecycle: {
-        ...structuredClone(base.lifecycle),
-        attempt: { maxWorkAttempts: 5, maxReworks: 1 },
-      },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -25,7 +16,11 @@ test("maxReworks is enforced at the authoritative WorkAttempt creation boundary"
       sourceType: "mcp",
       title: "t",
       description: "d",
-      workflowId: "rework-limit",
+      policy: {
+        lifecyclePolicy: {
+          attempt: { maxWorkAttempts: 5, maxReworks: 1 },
+        },
+      },
     });
     let current = store.getWorkInternal(work.workItemId);
     const initial = store.createWorkAttempt(

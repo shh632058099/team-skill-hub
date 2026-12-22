@@ -11,13 +11,6 @@ import type { DagGraph } from "../src/expert-platform/work-dag.js";
 function fixture(kind: "approval" | "wait", waitCapability = "external_ready", timeoutMs?: number) {
   const dir = mkdtempSync(join(tmpdir(), "dag-control-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("dynamic-control", 1, {
-    ...structuredClone(base),
-    validation: { requiredEvidence: [], required: [] },
-    completion: { require: ["no_unresolved_blocker"] },
-    graph: { mode: "dynamic-dag" },
-  });
   const work = store.createOrReuseWork({
     principalId: "a",
     scope: "s",
@@ -27,7 +20,7 @@ function fixture(kind: "approval" | "wait", waitCapability = "external_ready", t
     sourceRef: "work-1",
     title: "t",
     description: "d",
-    workflowId: "dynamic-control",
+    policy: { requiredEvidence: [] },
   });
   store.ensureRequirementSnapshot(work.workItemId);
   let current = store.getWorkInternal(work.workItemId);
@@ -139,13 +132,6 @@ test("publish approval binds the prepared publication artifact, not the workspac
   const dir = mkdtempSync(join(tmpdir(), "dag-publish-approval-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-publish-approval", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -153,7 +139,7 @@ test("publish approval binds the prepared publication artifact, not the workspac
       sourceType: "mcp",
       title: "t",
       description: "d",
-      workflowId: "dynamic-publish-approval",
+      policy: { requiredEvidence: [] },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     let current = store.getWorkInternal(work.workItemId);
@@ -250,7 +236,20 @@ test("running wait can be explicitly superseded and late events remain quarantin
         plannerVersion: "1",
         plannerInputDigest: input.digest,
         reasonCode: "new_information",
-        graph: { nodes: [], edges: [] },
+        graph: {
+          nodes: [
+            {
+              id: "replacement",
+              kind: "agent",
+              capability: "analysis",
+              subject: "subject-1",
+              resource: null,
+              mutates: false,
+              requirements: [],
+            },
+          ],
+          edges: [],
+        },
       },
       40,
     );

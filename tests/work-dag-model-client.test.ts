@@ -161,7 +161,6 @@ test("planner factory uses the shared Expert model env contract and a per-WorkIt
   assert.equal(factory.timeoutMs, 45_000);
   const planner = factory.create({
     work: { workItemId: "w" } as never,
-    workflow: {} as never,
     policyContext: {} as never,
   });
   assert.equal(planner.identity, "llm:bst:gpt-6-luna");
@@ -261,10 +260,82 @@ test("planner factory fails closed when common credential configuration is absen
       allowedEnvNames: ["OPENAI_API_KEY"],
     },
   }));
-  const planner = factory.create({ work: {} as never, workflow: {} as never, policyContext: {} as never });
+  const planner = factory.create({ work: {} as never, policyContext: {} as never });
   const model = (planner as unknown as { model: HttpWorkDagPlannerModel }).model;
   await assert.rejects(
     () => model.complete({ system: "system", payload: {} }),
     /EXPERT_MODEL_CREDENTIAL_NOT_CONFIGURED/,
   );
+});
+
+test("planner HTTP client retries transient 502/503 errors with backoff and succeeds", async () => {
+  let attempts = 0;
+  const model = new HttpWorkDagPlannerModel({
+    config: {
+      providerId: "router",
+      model: "gpt-test",
+      baseUrl: "https://router.example/v1",
+      wireApi: "responses",
+      allowedEnvNames: ["PLANNER_API_KEY"],
+    },
+    env: { PLANNER_API_KEY: "secret-token" },
+    maxTransientRetries: 3,
+    retryBaseDelayMs: 1,
+    retryMaxDelayMs: 5,
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) return new Response("bad gateway", { status: 502 });
+      if (attempts === 2) return new Response("unavailable", { status: 503, headers: { "retry-after": "0" } });
+      return new Response(JSON.stringify({ output_text: '{"nodes":[],"edges":[]}' }), { status: 200 });
+    },
+  });
+  const text = await model.complete({ system: "system", payload: { ok: true } });
+  assert.equal(text, '{"nodes":[],"edges":[]}');
+  assert.equal(attempts, 3);
+});
+
+test("planner HTTP client does not retry non-transient HTTP 400", async () => {
+  let attempts = 0;
+  const model = new HttpWorkDagPlannerModel({
+    config: {
+      providerId: "router",
+      model: "gpt-test",
+      baseUrl: "https://router.example/v1",
+      wireApi: "responses",
+      allowedEnvNames: ["PLANNER_API_KEY"],
+    },
+    env: { PLANNER_API_KEY: "secret-token" },
+    maxTransientRetries: 3,
+    retryBaseDelayMs: 1,
+    fetchImpl: async () => {
+      attempts += 1;
+      return new Response("bad request", { status: 400 });
+    },
+  });
+  await assert.rejects(() => model.complete({ system: "system", payload: {} }), /PLANNER_MODEL_HTTP_400/);
+  assert.equal(attempts, 1);
+});
+
+test("planner HTTP client aborts promptly during retry backoff", async () => {
+  const controller = new AbortController();
+  let attempts = 0;
+  const model = new HttpWorkDagPlannerModel({
+    config: {
+      providerId: "router",
+      model: "gpt-test",
+      baseUrl: "https://router.example/v1",
+      wireApi: "responses",
+      allowedEnvNames: ["PLANNER_API_KEY"],
+    },
+    env: { PLANNER_API_KEY: "secret-token" },
+    maxTransientRetries: 3,
+    retryBaseDelayMs: 5000,
+    fetchImpl: async () => {
+      attempts += 1;
+      setTimeout(() => controller.abort(new Error("CANCELLED_BY_TEST")), 10);
+      return new Response("bad gateway", { status: 502 });
+    },
+  });
+  await assert.rejects(() => model.complete({ system: "system", payload: {} }, controller.signal), /CANCELLED_BY_TEST/);
+  assert.equal(attempts, 1);
 });

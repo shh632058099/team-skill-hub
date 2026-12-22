@@ -9,6 +9,49 @@ import {
 } from "./model-credential-resolver.js";
 
 const FORBIDDEN_ENV = /^(PATH|HOME|CODEX_HOME|LD_PRELOAD|LD_LIBRARY_PATH|NODE_OPTIONS|BASH_ENV|ENV|IFS|SHELLOPTS)$/;
+const TRANSIENT_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
+const DEFAULT_MAX_TRANSIENT_RETRIES = 3;
+const DEFAULT_RETRY_BASE_DELAY_MS = 1000;
+const DEFAULT_RETRY_MAX_DELAY_MS = 8000;
+
+function parseRetryAfterMs(headerValue: string | null, maxDelayMs: number): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(maxDelayMs, Math.round(seconds * 1000));
+  }
+  const timestamp = Date.parse(trimmed);
+  if (Number.isFinite(timestamp)) {
+    return Math.min(maxDelayMs, Math.max(0, timestamp - Date.now()));
+  }
+  return null;
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
+}
+
 export interface WorkDagPlannerModelClientOptions {
   config: ExpertModelConfig;
   credentialEnvNames?: Readonly<Record<string, string>>;
@@ -16,6 +59,9 @@ export interface WorkDagPlannerModelClientOptions {
   env?: Readonly<Record<string, string | undefined>>;
   fetchImpl?: typeof fetch;
   maxResponseBytes?: number;
+  maxTransientRetries?: number;
+  retryBaseDelayMs?: number;
+  retryMaxDelayMs?: number;
 }
 
 export interface LoadedWorkDagPlannerConfig {
@@ -195,13 +241,46 @@ export class HttpWorkDagPlannerModel implements WorkDagPlannerModel {
       };
     }
 
-    const response = await this.fetchImpl(url, {
+    const maxRetries = Math.max(
+      0,
+      Math.min(5, Math.floor(this.options.maxTransientRetries ?? DEFAULT_MAX_TRANSIENT_RETRIES)),
+    );
+    const baseDelayMs = Math.max(
+      0,
+      Math.min(30_000, Math.floor(this.options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS)),
+    );
+    const maxDelayMs = Math.max(
+      baseDelayMs,
+      Math.min(60_000, Math.floor(this.options.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS)),
+    );
+    const requestInit: RequestInit = {
       method: "POST",
       headers,
       body: JSON.stringify(body),
       signal,
-    });
-    if (!response.ok) throw new Error("PLANNER_MODEL_HTTP_" + response.status);
+    };
+
+    let response: Response | undefined;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      let transportError: unknown = null;
+      try {
+        response = await this.fetchImpl(url, requestInit);
+      } catch (error) {
+        if (isAbortError(error, signal) || attempt === maxRetries) throw error;
+        transportError = error;
+      }
+      if (transportError === null && response) {
+        if (response.ok) break;
+        if (!TRANSIENT_HTTP_STATUSES.has(response.status) || attempt === maxRetries) {
+          throw new Error("PLANNER_MODEL_HTTP_" + response.status);
+        }
+      }
+      const retryAfterMs =
+        transportError === null && response ? parseRetryAfterMs(response.headers.get("retry-after"), maxDelayMs) : null;
+      const delayMs = retryAfterMs ?? Math.min(maxDelayMs, baseDelayMs * 2 ** attempt);
+      await waitWithAbort(delayMs, signal);
+    }
+    if (!response) throw new Error("PLANNER_MODEL_REQUEST_FAILED");
 
     const raw = await response.text();
     if (Buffer.byteLength(raw, "utf8") > this.maxResponseBytes) {

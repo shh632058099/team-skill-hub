@@ -27,6 +27,13 @@ function isWorkspaceChangedCondition(obligation: WorkDagPlannerContext["obligati
 }
 
 function hasConditionalMutationContract(input: WorkDagPlannerContext): boolean {
+  const hasUnconditionalExpertResult = input.obligations.some(
+    (obligation) =>
+      obligation.condition.kind === "always" &&
+      obligation.satisfaction.kind === "evidence" &&
+      obligation.satisfaction.type === "expert_result",
+  );
+  if (hasUnconditionalExpertResult) return false;
   const hasChangedConditionalEvidence = input.obligations.some(
     (obligation) => isWorkspaceChangedCondition(obligation) && obligation.satisfaction.kind === "evidence",
   );
@@ -38,13 +45,13 @@ function hasConditionalMutationContract(input: WorkDagPlannerContext): boolean {
       obligation.satisfaction.equals === true,
   );
   if (!hasUnconditionalReview) return false;
-  const changeMode = input.workflow.definition.change?.mode;
-  if (changeMode === "conditional_code_change") return true;
-  if (changeMode === "code_change") return false;
   return hasChangedConditionalEvidence && !requiresMutationForOpenWorldAgent(input);
 }
 
 function requiresMutationForOpenWorldAgent(input: WorkDagPlannerContext): boolean {
+  // The Planner fallback may infer useful analysis work, but it cannot grant
+  // write access when the WorkItem has no explicit user authorization.
+  if (input.work.workspaceMutationAuthorization !== "allowed") return false;
   const forbidsMutation = input.obligations.some(
     (obligation) =>
       obligation.satisfaction.kind === "fact" &&
@@ -58,8 +65,10 @@ function requiresMutationForOpenWorldAgent(input: WorkDagPlannerContext): boolea
       ((obligation.satisfaction.kind === "evidence" &&
         (obligation.satisfaction.type === "build" || obligation.satisfaction.type === "unit_test")) ||
         (obligation.satisfaction.kind === "fact" &&
-          (obligation.satisfaction.key === "publication.succeeded" ||
-            obligation.satisfaction.key === "change_request.created"))),
+          (obligation.satisfaction.key === "workspace.changed" ||
+            obligation.satisfaction.key === "publication.succeeded" ||
+            obligation.satisfaction.key === "change_request.created" ||
+            obligation.satisfaction.key === "approval.work_completion.workspace_revision.approved"))),
   );
 }
 function outstandingObligations(input: WorkDagPlannerContext) {
@@ -201,7 +210,18 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
     const needsAgent = forcedRepair || needsExpertResult || needsOpenWorldAgent;
 
     if (needsAgent) {
-      const mutates = requiresMutationForOpenWorldAgent(input) || (conditionalChange && forcedRepair);
+      const hasUserDeliveryObligation = input.obligations.some(
+        (obligation) =>
+          obligation.id.startsWith("user:") &&
+          obligation.satisfaction.kind === "fact" &&
+          (obligation.satisfaction.key === "publication.succeeded" ||
+            obligation.satisfaction.key === "change_request.created"),
+      );
+      const mutates =
+        input.work.workspaceMutationAuthorization === "allowed" &&
+        (requiresMutationForOpenWorldAgent(input) ||
+          (conditionalChange && forcedRepair) ||
+          (!conditionalChange && hasUserDeliveryObligation));
       add("agent", forcedRepair ? "repair" : mutates ? "code_change" : "analysis", {
         subject: null,
         mutates,
@@ -423,14 +443,11 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
             workItemId: input.work.workItemId,
             title: input.work.title,
             status: input.work.status,
-            workflowId: input.work.workflowId,
-            workflowVersion: input.work.workflowVersion,
             currentSubjectRevision: input.work.currentSubjectRevision,
             repositoryId: input.work.repositoryId,
             activeWorkAttemptId: input.work.activeWorkAttemptId,
             sourceEventResource: input.work.sourceEventResource,
           },
-          workflow: input.workflow,
           requirementSnapshot: input.requirementSnapshot,
           policyContext: input.policyContext,
           planningContract: plannerPolicyContract(input),

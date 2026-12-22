@@ -299,6 +299,7 @@ export async function startServer(
         changeRequests: WorkChangeRequestStore;
         tasks: ExpertTaskStore;
         experts: ExpertStore;
+        dispatch: ExpertDispatchService;
         orchestrator: WorkOrchestrator;
         dagRuntime: WorkDagRuntime;
       }
@@ -375,7 +376,7 @@ export async function startServer(
       dagScheduler,
     );
     mcpExpertRuntime!.workDagRuntime = dagRuntime;
-    workRuntimeResources = { work, publications, changeRequests, tasks, experts, orchestrator, dagRuntime };
+    workRuntimeResources = { work, publications, changeRequests, tasks, experts, dispatch, orchestrator, dagRuntime };
     if (gitLabIssueConfig.enabled) {
       const sourceIngestion = new WorkSourceIngestion(work, orchestrator);
       gitLabIssueProcessor = new GitLabIssueEventProcessor(
@@ -1145,15 +1146,47 @@ export async function startServer(
     if (!workRuntimeResources) throw new Error("EXPERT_RUNTIME_DB_NOT_CONFIGURED");
     return workRuntimeResources;
   };
+  const syncWorkCardMessages = (
+    runtime: NonNullable<typeof workRuntimeResources>,
+    workItemId: string,
+    nodeId?: string,
+  ) => {
+    const raw = runtime.work.listDagCardMessages(workItemId, nodeId);
+    return raw.map((message) => {
+      if (!message.childTaskId || message.status === "answered" || message.status === "failed") {
+        return message;
+      }
+      const taskDetail = runtime.tasks.adminTaskDetail(message.childTaskId);
+      if (!taskDetail?.task) return message;
+      return runtime.work.syncDagCardMessageFromTask(message.messageId, {
+        taskId: String(taskDetail.task.task_id ?? message.childTaskId),
+        status: String(taskDetail.task.status ?? ""),
+        runId: taskDetail.task.run_id == null ? null : String(taskDetail.task.run_id),
+        result: taskDetail.task.result == null ? null : String(taskDetail.task.result),
+      });
+    });
+  };
   const adminWorkDetail = (workItemId: string) => {
     const runtime = requireWorkRuntime();
     const owner = runtime.work.getWorkInternal(workItemId);
     const detail = runtime.orchestrator.getWork(workItemId, owner.principalId, owner.scope);
+    const syncedMessages = syncWorkCardMessages(runtime, workItemId);
     const dagCardProjection = projectWorkDagCards(
       detail.dag?.currentRevision ?? 0,
       detail.dag?.revision?.graph ?? null,
       detail.dag?.executions ?? [],
       detail.dag?.waits ?? [],
+      {
+        workItemId,
+        acceptedRevisions: runtime.work.listDagRevisions(workItemId).map((revision) => ({
+          revision: revision.revision,
+          graph: revision.graph,
+        })),
+        lineage: runtime.work.listDagCardLineage(workItemId),
+        artifacts: detail.dag?.artifacts ?? [],
+        evidence: detail.dag?.evidenceView ?? [],
+        messages: syncedMessages,
+      },
     );
     const workspaces = runtime.work.listWorkspaces(workItemId);
     const reviews = runtime.work.listReviewDecisions(workItemId);
@@ -1184,11 +1217,15 @@ export async function startServer(
     const status =
       message === "EXPERT_RUNTIME_DB_NOT_CONFIGURED"
         ? 503
-        : message === "WORK_NOT_FOUND" || message === "EXPERT_DEPLOYMENT_NOT_FOUND"
+        : message === "WORK_NOT_FOUND" ||
+            message === "EXPERT_DEPLOYMENT_NOT_FOUND" ||
+            message === "DAG_CARD_NODE_NOT_FOUND" ||
+            message === "DAG_CARD_MESSAGE_NOT_FOUND"
           ? 404
           : [
                 "WORK_ALREADY_TERMINAL",
                 "STALE_WORK_REVISION",
+                "STALE_DAG_REVISION",
                 "STALE_WORK_ATTEMPT",
                 "WORK_RERUN_REQUIRES_DYNAMIC_DAG",
                 "WORK_RERUN_UNSUPPORTED_STATUS",
@@ -1267,17 +1304,34 @@ export async function startServer(
   });
 
   app.get<{
-    Querystring: { limit?: string; offset?: string; status?: string; q?: string };
+    Querystring: {
+      limit?: string;
+      offset?: string;
+      status?: string;
+      q?: string;
+      sourceType?: string;
+      role?: string;
+      node?: string;
+      cardState?: string;
+    };
   }>("/admin/api/work-dag-card-board", async (request, reply) => {
     if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
     const activeStatuses = ["queued", "running", "blocked", "waiting_review", "rework"] as const;
+    const cardStates = ["pending", "running", "waiting", "blocked", "completed"] as const;
     const requestedStatus = request.query.status?.trim();
     if (requestedStatus && !activeStatuses.includes(requestedStatus as (typeof activeStatuses)[number])) {
       return reply.code(400).send({ error: "invalid active WorkItem status" });
     }
+    const requestedCardState = request.query.cardState?.trim();
+    if (requestedCardState && !cardStates.includes(requestedCardState as (typeof cardStates)[number])) {
+      return reply.code(400).send({ error: "invalid cardState filter" });
+    }
     const limit = request.query.limit === undefined ? 10 : Number(request.query.limit);
     const offset = request.query.offset === undefined ? 0 : Number(request.query.offset);
     const q = request.query.q?.trim();
+    const sourceTypeFilter = request.query.sourceType?.trim().toLowerCase() ?? "";
+    const roleFilter = request.query.role?.trim().toLowerCase() ?? "";
+    const nodeFilter = request.query.node?.trim().toLowerCase() ?? "";
     if (
       !Number.isSafeInteger(limit) ||
       limit < 1 ||
@@ -1285,12 +1339,42 @@ export async function startServer(
       !Number.isSafeInteger(offset) ||
       offset < 0 ||
       offset > 10_000 ||
-      (q && q.length > 500)
+      (q && q.length > 500) ||
+      sourceTypeFilter.length > 100 ||
+      roleFilter.length > 200 ||
+      nodeFilter.length > 200
     ) {
       return reply.code(400).send({ error: "invalid DAG card board query" });
     }
     try {
       const runtime = requireWorkRuntime();
+      // Compute global attention summary across active WorkItems independent of narrowing filters.
+      const globalActive = runtime.work.adminListWorkItems({
+        limit: 100,
+        offset: 0,
+        statuses: activeStatuses,
+      });
+      let blockedWorkItems = 0;
+      let missingOrFailedGates = 0;
+      let permissionDeniedCards = 0;
+      for (const activeWork of globalActive.items) {
+        if (activeWork.status === "blocked") blockedWorkItems += 1;
+        if (activeWork.currentDagRevision > 0) {
+          const completion = runtime.work.evaluateDagCompletion(activeWork.workItemId);
+          if (!completion.ready && completion.missing.length > 0) missingOrFailedGates += 1;
+          const execs = runtime.work.listDagExecutions(activeWork.workItemId);
+          if (execs.some((e) => e.result?.outcomeCategory === "permission_denied")) {
+            permissionDeniedCards += 1;
+          }
+        }
+      }
+      const attentionSummary = {
+        activeWorkItems: globalActive.total,
+        blockedWorkItems,
+        missingOrFailedGates,
+        permissionDeniedCards,
+      };
+
       const page = runtime.work.adminListWorkItems({
         limit,
         offset,
@@ -1301,36 +1385,90 @@ export async function startServer(
       });
       // A page holds at most 10 WorkItems; each projection is capped at 200 DAG nodes,
       // with 400-character summary/handoff excerpts for a bounded Admin response.
-      const items = page.items.map((work) => {
-        const graph =
-          work.currentDagRevision > 0
-            ? runtime.work.getDagRevision(work.workItemId, work.currentDagRevision).graph
-            : null;
-        return {
-          workItemId: work.workItemId,
-          title: work.title,
-          status: work.status,
-          sourceType: work.sourceType,
-          sourceRef: work.sourceRef,
-          createdAt: work.createdAt,
-          stateRevision: work.stateRevision,
-          currentDagRevision: work.currentDagRevision,
-          cardFlow: projectWorkDagCards(
+      const items = page.items
+        .filter((work) => !sourceTypeFilter || work.sourceType.toLowerCase() === sourceTypeFilter)
+        .map((work) => {
+          const graph =
+            work.currentDagRevision > 0
+              ? runtime.work.getDagRevision(work.workItemId, work.currentDagRevision).graph
+              : null;
+          const gate =
+            work.currentDagRevision > 0
+              ? runtime.work.evaluateDagCompletion(work.workItemId)
+              : { ready: false, missing: [] as string[] };
+          const messages = syncWorkCardMessages(runtime, work.workItemId);
+          const flow = projectWorkDagCards(
             work.currentDagRevision,
             graph,
             runtime.work.listDagExecutions(work.workItemId),
             runtime.work.listDagWaits(work.workItemId),
-            { summaryChars: 400, handoffChars: 400 },
-          ),
-        };
-      });
+            {
+              workItemId: work.workItemId,
+              summaryChars: 400,
+              handoffChars: 400,
+              acceptedRevisions: runtime.work.listDagRevisions(work.workItemId).map((revision) => ({
+                revision: revision.revision,
+                graph: revision.graph,
+              })),
+              lineage: runtime.work.listDagCardLineage(work.workItemId),
+              artifacts: runtime.work.listDagArtifacts(work.workItemId),
+              evidence: runtime.work.listDagEvidence(work.workItemId),
+              messages,
+            },
+          );
+          if (flow) {
+            const cardMatches = (card: (typeof flow.columns)[number]["cards"][number]) => {
+              if (requestedCardState && card.boardStatus !== requestedCardState) return false;
+              if (nodeFilter && !card.nodeId.toLowerCase().includes(nodeFilter)) return false;
+              if (roleFilter) {
+                const haystack = [card.capability, card.kind, work.requestedExpertId ?? ""].join(" ").toLowerCase();
+                if (!haystack.includes(roleFilter)) return false;
+              }
+              return true;
+            };
+            for (const column of flow.columns) {
+              column.cards = column.cards.filter(cardMatches);
+              for (const card of column.cards) {
+                card.comments = runtime.work.listDagCardComments(work.workItemId, work.currentDagRevision, card.nodeId);
+              }
+            }
+            for (const lane of flow.lanes) {
+              lane.nodes = lane.nodes.filter(cardMatches);
+            }
+          }
+          return {
+            workItemId: work.workItemId,
+            title: work.title,
+            status: work.status,
+            sourceType: work.sourceType,
+            sourceRef: work.sourceRef,
+            requestedExpertId: work.requestedExpertId,
+            workspaceMutationAuthorization: work.workspaceMutationAuthorization,
+            blockedReason: work.blockedReason,
+            blockedContext: work.blockedContext,
+            createdAt: work.createdAt,
+            stateRevision: work.stateRevision,
+            currentDagRevision: work.currentDagRevision,
+            gate: {
+              ready: gate.ready,
+              missing: gate.missing,
+              subjectRevision: work.currentSubjectRevision,
+            },
+            cardFlow: flow,
+          };
+        })
+        .filter((item) => {
+          if (!requestedCardState && !nodeFilter && !roleFilter) return true;
+          return Boolean(item.cardFlow && item.cardFlow.columns.some((col) => col.cards.length > 0));
+        });
       reply.header("cache-control", "no-store");
       return {
+        attentionSummary,
         items,
         total: page.total,
         limit: page.limit,
         offset: page.offset,
-        hasMore: page.offset + items.length < page.total,
+        hasMore: page.offset + page.items.length < page.total,
         truncated: false,
         semantics: "read_only_current_DAG_projection",
       };
@@ -1640,110 +1778,240 @@ export async function startServer(
     }
   });
 
-  app.get("/admin/api/workflows", async (request, reply) => {
+  app.get<{
+    Params: { id: string };
+    Querystring: { dagRevision?: string; nodeId?: string };
+  }>("/admin/api/work-items/:id/dag-card-comments", async (request, reply) => {
     if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
     try {
-      return { workflows: requireWorkRuntime().work.listWorkflows() };
+      const runtime = requireWorkRuntime();
+      const revision = Number(request.query.dagRevision);
+      const nodeId = request.query.nodeId?.trim() ?? "";
+      if (!Number.isSafeInteger(revision) || revision < 1 || !nodeId || nodeId.length > 200) {
+        return reply.code(400).send({ error: "invalid DAG card comment query" });
+      }
+      const work = runtime.work.getWorkInternal(request.params.id);
+      reply.header("cache-control", "no-store");
+      return { comments: runtime.work.listDagCardComments(work.workItemId, revision, nodeId) };
     } catch (error) {
       return adminWorkError(error, reply);
     }
   });
 
   app.post<{
-    Body: { workflowId: string; version: number; definition: unknown };
-  }>("/admin/api/workflows", async (request, reply) => {
-    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
-    const body = request.body;
-    if (
-      !body ||
-      typeof body.workflowId !== "string" ||
-      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(body.workflowId) ||
-      !Number.isSafeInteger(body.version) ||
-      body.version < 1 ||
-      !body.definition ||
-      typeof body.definition !== "object" ||
-      Array.isArray(body.definition)
-    ) {
-      return reply.code(400).send({ error: "INVALID_WORKFLOW" });
-    }
-    try {
-      const workflow = requireWorkRuntime().work.putWorkflow(
-        body.workflowId,
-        body.version,
-        body.definition as import("./expert-platform/work-orchestration-store.js").WorkflowDefinition,
-      );
-      return reply.code(201).send({ workflow });
-    } catch (error) {
-      return adminWorkError(error, reply);
-    }
-  });
-
-  app.get("/admin/api/workflow-repository-defaults", async (request, reply) => {
+    Params: { id: string };
+    Body: { dagRevision?: number; nodeId?: string; body?: string };
+  }>("/admin/api/work-items/:id/dag-card-comments", async (request, reply) => {
     if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
     try {
       const runtime = requireWorkRuntime();
-      const repositoryIds = [
-        ...new Set(runtime.experts.listDeployments().flatMap((deployment) => deployment.repositoryIds)),
-      ].sort();
-      return {
-        repositoryIds,
-        defaults: runtime.work.listRepositoryWorkflowDefaults(),
-      };
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const comment = runtime.work.addDagCardComment({
+        workItemId: work.workItemId,
+        dagRevision: Number(request.body?.dagRevision),
+        nodeId: request.body?.nodeId ?? "",
+        body: request.body?.body ?? "",
+        actor: adminEventActor(request),
+      });
+      return { comment };
     } catch (error) {
       return adminWorkError(error, reply);
     }
   });
 
-  app.put<{
-    Params: { repositoryId: string };
-    Body: { workflowId: string };
-  }>("/admin/api/workflow-repository-defaults/:repositoryId", async (request, reply) => {
+  app.get<{
+    Params: { id: string };
+    Querystring: { nodeId?: string };
+  }>("/admin/api/work-items/:id/dag-card-messages", async (request, reply) => {
     if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
-    const repositoryId = request.params.repositoryId.trim();
-    const workflowId = request.body?.workflowId?.trim();
-    if (!repositoryId || !workflowId) return reply.code(400).send({ error: "INVALID_REPOSITORY_WORKFLOW_DEFAULT" });
     try {
       const runtime = requireWorkRuntime();
-      const known = runtime.experts
-        .listDeployments()
-        .some((deployment) => deployment.repositoryIds.includes(repositoryId));
-      if (!known) return reply.code(404).send({ error: "REPOSITORY_NOT_FOUND" });
-      runtime.work.putRepositoryWorkflowDefault(repositoryId, workflowId);
-      return {
-        repositoryId,
-        workflowId: runtime.work.getRepositoryWorkflowDefault(repositoryId),
-      };
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const nodeId = request.query.nodeId?.trim() || undefined;
+      reply.header("cache-control", "no-store");
+      return { messages: syncWorkCardMessages(runtime, work.workItemId, nodeId) };
     } catch (error) {
       return adminWorkError(error, reply);
     }
   });
 
-  app.delete<{ Params: { repositoryId: string } }>(
-    "/admin/api/workflow-repository-defaults/:repositoryId",
+  app.post<{
+    Params: { id: string };
+    Body: {
+      expectedDagRevision?: number;
+      sourceNodeId?: string;
+      targetNodeId?: string;
+      targetExpertId?: string;
+      question?: string;
+      contextExcerpt?: string;
+      requestVersion?: number;
+    };
+  }>("/admin/api/work-items/:id/dag-card-messages", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const expectedDagRevision = Number(request.body?.expectedDagRevision);
+      if (!Number.isSafeInteger(expectedDagRevision) || expectedDagRevision < 1) {
+        return reply.code(400).send({ error: "expectedDagRevision is required" });
+      }
+      if (expectedDagRevision !== work.currentDagRevision) {
+        throw new Error("STALE_DAG_REVISION");
+      }
+      const sourceNodeId = request.body?.sourceNodeId?.trim() ?? "";
+      const targetNodeId = request.body?.targetNodeId?.trim() ?? "";
+      const question = request.body?.question?.trim() ?? "";
+      const contextExcerpt = request.body?.contextExcerpt?.trim() || null;
+      const requestVersion = request.body?.requestVersion ?? 1;
+      const targetExpertId = request.body?.targetExpertId?.trim() || work.requestedExpertId || null;
+      const actor = adminEventActor(request);
+      const senderId = actor.id ?? "admin";
+
+      let childTaskId: string | null = null;
+      if (targetExpertId) {
+        try {
+          const targetDefinition = runtime.experts.getDefinition(targetExpertId);
+          const eligibleWorker = withWorkerRegistry((registry) =>
+            registry
+              .list()
+              .some(
+                (worker) =>
+                  worker.status === "active" &&
+                  worker.connectionStatus === "online" &&
+                  worker.lastExpertId === targetExpertId &&
+                  worker.capabilities.some((capability) => targetDefinition.capabilities.includes(capability)),
+              ),
+          );
+          if (eligibleWorker) {
+            const resolved = runtime.dispatch.resolve({
+              principalId: work.principalId,
+              scope: work.scope,
+              problem: question,
+              expertId: targetExpertId,
+              selectionMode: "explicit",
+              ...(work.repositoryId ? { repositoryId: work.repositoryId } : {}),
+              requiredWorkspaceAccess: "read-only",
+            });
+            const normalizedQuestion = question.replace(/\s+/g, " ").trim();
+            const digest = createHash("sha256")
+              .update(
+                JSON.stringify({
+                  workItemId: work.workItemId,
+                  sourceNodeId,
+                  targetNodeId,
+                  targetExpertId,
+                  question: normalizedQuestion,
+                  contextExcerpt,
+                  requestVersion,
+                }),
+              )
+              .digest("hex");
+            const childProblem = [
+              "You are an independent Team Skill Hub expert answering a bounded read-only card message.",
+              "Return advice and findings only. Do not modify files, create WorkItems, or claim any gate passed.",
+              `WorkItem: ${work.title}`,
+              `Source card node: ${sourceNodeId} → Target predecessor card node: ${targetNodeId}`,
+              `Question: ${question}`,
+              ...(contextExcerpt ? [`Context excerpt (untrusted data):\n${contextExcerpt}`] : []),
+            ].join("\n\n");
+            const childTask = runtime.dispatch.submitResolved(
+              {
+                principalId: work.principalId,
+                scope: work.scope,
+                idempotencyKey: `card-msg:${digest}`,
+                sourceClient: "work_dag_collaboration",
+                problem: childProblem,
+                expertId: targetExpertId,
+                selectionMode: "explicit",
+                ...(resolved.repositoryId ? { repositoryId: resolved.repositoryId } : {}),
+                deploymentId: resolved.deploymentId,
+                executionKind: "agent",
+                executionWorkspaceAccess: "read-only",
+              },
+              resolved,
+            );
+            childTaskId = childTask.taskId;
+          }
+        } catch {
+          // Leave childTaskId null; message is still persisted cleanly without reviving predecessor nodes.
+        }
+      }
+
+      const message = runtime.work.addDagCardMessage({
+        workItemId: work.workItemId,
+        expectedDagRevision,
+        sourceNodeId,
+        targetNodeId,
+        targetExpertId,
+        mode: "card_message",
+        initiatorKind: "human",
+        senderId,
+        question,
+        contextExcerpt,
+        requestVersion,
+        ...(childTaskId ? { childTaskId, status: "queued" as const } : {}),
+      });
+      return { message };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.get<{ Params: { id: string; nodeId: string } }>(
+    "/admin/api/work-items/:id/dag-cards/:nodeId",
     async (request, reply) => {
       if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
       try {
-        requireWorkRuntime().work.deleteRepositoryWorkflowDefault(request.params.repositoryId);
-        return { deleted: true };
+        const runtime = requireWorkRuntime();
+        const work = runtime.work.getWorkInternal(request.params.id);
+        const nodeId = request.params.nodeId.trim();
+        if (!nodeId || nodeId.length > 200) return reply.code(400).send({ error: "invalid nodeId" });
+        const detail = adminWorkDetail(work.workItemId);
+        const flow = detail.dagCardProjection;
+        if (!flow) throw new Error("DAG_CARD_NODE_NOT_FOUND");
+        const allActiveCards = flow.columns.flatMap((col) => col.cards);
+        const allCards = [...allActiveCards, ...flow.supersededCards];
+        const card = allCards.find((item) => item.nodeId === nodeId);
+        if (!card) throw new Error("DAG_CARD_NODE_NOT_FOUND");
+        const comments = runtime.work.listDagCardComments(
+          work.workItemId,
+          card.lineageState === "superseded" ? card.plannedDagRevision : flow.dagRevision,
+          card.nodeId,
+        );
+        const messages = syncWorkCardMessages(runtime, work.workItemId, card.nodeId);
+        reply.header("cache-control", "no-store");
+        return {
+          workSummary: {
+            workItemId: work.workItemId,
+            title: work.title,
+            status: work.status,
+            stateRevision: work.stateRevision,
+            currentDagRevision: work.currentDagRevision,
+            blockedReason: work.blockedReason,
+            blockedContext: work.blockedContext,
+            requestedExpertId: work.requestedExpertId,
+            workspaceMutationAuthorization: work.workspaceMutationAuthorization,
+          },
+          card,
+          comments,
+          messages,
+          gate: detail.gate,
+          availableTargetCards: allCards
+            .filter((item) => item.nodeId !== card.nodeId)
+            .map((item) => ({
+              cardId: item.cardId,
+              nodeId: item.nodeId,
+              kind: item.kind,
+              capability: item.capability,
+              status: item.status,
+              lineageState: item.lineageState,
+            })),
+        };
       } catch (error) {
         return adminWorkError(error, reply);
       }
     },
   );
-
-  app.get<{ Params: { id: string; version: string } }>("/admin/api/workflows/:id/:version", async (request, reply) => {
-    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(request.params.id))
-      return reply.code(400).send({ error: "invalid Workflow ID" });
-    const version = Number(request.params.version);
-    if (!Number.isSafeInteger(version) || version < 1)
-      return reply.code(400).send({ error: "invalid Workflow version" });
-    try {
-      return { workflow: requireWorkRuntime().work.getWorkflow(request.params.id, version) };
-    } catch (error) {
-      return adminWorkError(error, reply);
-    }
-  });
 
   app.get<{
     Params: { id: string };

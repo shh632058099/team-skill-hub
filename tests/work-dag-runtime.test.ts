@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { WorkOrchestrationStore, type WorkflowDefinition } from "../src/expert-platform/work-orchestration-store.js";
+import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
+import type { WorkDagReplanPolicyEntry } from "../src/expert-platform/work-dag-runtime-policy.js";
 import {
   WorkDagPlannerCoordinator,
   WorkDagScheduler,
@@ -14,8 +15,9 @@ import { WorkDagPlannerOutputError, WorkDagSeedPlanner } from "../src/expert-pla
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 import { WorkDagRuntime } from "../src/expert-platform/work-dag-runtime-service.js";
 import {
+  genericDagPolicyContext,
   workDagPolicyContextDigest,
-  workflowOnlyDagPolicyContext,
+  type WorkDagPolicyContext,
 } from "../src/expert-platform/work-dag-policy-context.js";
 
 const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
@@ -100,7 +102,7 @@ function markLegacyRuntimeWork(dir: string, workItemId: string): void {
 function fixture(
   requiredEvidence: string[],
   maxReplans = 10,
-  replanPolicy: NonNullable<WorkflowDefinition["planning"]>["replanPolicy"] = [
+  replanPolicy: WorkDagReplanPolicyEntry[] = [
     "always_after_agent_turn",
     "on_failure",
     "on_review_rework",
@@ -112,20 +114,6 @@ function fixture(
 ) {
   const dir = mkdtempSync(join(tmpdir(), "dag-runtime-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("dynamic-runtime", 1, {
-    ...structuredClone(base),
-    change: changeMode ? { mode: changeMode } : undefined,
-    validation: { requiredEvidence, required: [] },
-    review: { required: false },
-    publication: { required: false, mode: "work_branch", approvalRequired: false },
-    completion: { require: ["required_evidence_passed", "no_unresolved_blocker"] },
-    planning: {
-      maxReplans,
-      replanPolicy,
-    },
-    graph: { mode: "dynamic-dag" },
-  });
   const work = store.createOrReuseWork({
     principalId: "a",
     scope: "s",
@@ -133,7 +121,18 @@ function fixture(
     sourceType: "mcp",
     title: "t",
     description: "do work",
-    workflowId: "dynamic-runtime",
+    workspaceMutationAuthorization:
+      changeMode === "code_change" || changeMode === "conditional_code_change" ? "allowed" : "forbidden",
+    policy: {
+      requiredEvidence,
+      reviewRequired: false,
+      conditionalOnWorkspaceChange: changeMode === "conditional_code_change",
+      publication: { required: false, approvalRequired: false },
+      dagRuntimePolicy: {
+        maxReplans,
+        replanPolicy,
+      },
+    },
   });
   store.ensureRequirementSnapshot(work.workItemId);
   if (requiredEvidence.some((type) => type !== "expert_result")) {
@@ -150,20 +149,19 @@ async function drive(runtime: WorkDagRuntime, workId: string, max = 20) {
   }
 }
 
-test("DAG runtime processes every post-cutover Work even when its Workflow snapshot says single-node", async () => {
+test("DAG runtime processes every default post-cutover WorkItem without a Workflow catalog", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-runtime-cutover-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    assert.equal(store.getWorkflow("investigation").definition.graph.mode, "single-node");
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
-      idempotencyKey: "dag-cutover-single-node-workflow",
+      idempotencyKey: "dag-cutover-default-work",
       sourceType: "mcp",
       title: "inspect",
       description: "inspect the repository",
-      workflowId: "investigation",
     });
+    assert.equal(work.orchestrationEngine, "dynamic-dag");
     store.ensureRequirementSnapshot(work.workItemId);
     const runtime = new WorkDagRuntime(
       store,
@@ -180,12 +178,45 @@ test("DAG runtime processes every post-cutover Work even when its Workflow snaps
   }
 });
 
+function completeRuntimeAttempt(store: WorkOrchestrationStore, workId: string, now: number) {
+  let attempt = store.getActiveAttempt(workId);
+  if (!attempt) {
+    const current = store.getWorkInternal(workId);
+    attempt = store.createWorkAttempt(
+      workId,
+      "a",
+      "s",
+      current.stateRevision,
+      {
+        reason: "initial",
+        expertId: "test-expert",
+        deploymentId: "test-deployment",
+        deploymentConfigVersion: 1,
+        createdBy: "a",
+      },
+      now,
+    );
+  }
+  const current = store.getWorkInternal(workId);
+  store.finishWorkAttempt(
+    workId,
+    attempt.workAttemptId,
+    "a",
+    "s",
+    current.stateRevision,
+    "succeeded",
+    "running",
+    now + 1,
+  );
+}
+
 test("runtime plans, executes and completes from durable requirements", async () => {
   const f = fixture(["expert_result"]);
   try {
     const adapter: WorkDagExecutorAdapter = {
       kind: "agent",
       async execute() {
+        completeRuntimeAttempt(f.store, f.workId, 100);
         return {
           status: "succeeded",
           evidence: [
@@ -257,8 +288,9 @@ test("542174bb: build failure triggers repair, then build and unit tests pass on
       },
     };
     const policyContextProvider = {
-      resolve(_work: unknown, workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>) {
-        const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+      resolve(_work: unknown, persistedContext: WorkDagPolicyContext | null) {
+        assert.ok(persistedContext);
+        const base = persistedContext;
         const policyContextWithoutDigest = {
           ...base,
           deployment: {
@@ -774,17 +806,6 @@ test("review executor failure blocks after retry exhaustion instead of being rep
   const dir = mkdtempSync(join(tmpdir(), "dag-review-executor-failure-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("conditional-review-failure", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: ["build", "unit_test"], required: [] },
-      review: { required: true, reviewerExpertId: "reviewer" },
-      change: { mode: "conditional_code_change" },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker", "review_accepted"] },
-      planning: { maxReplans: 10, replanPolicy: ["on_failure", "on_review_rework"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -792,12 +813,31 @@ test("review executor failure blocks after retry exhaustion instead of being rep
       sourceType: "mcp",
       title: "review first",
       description: "review first; fix only real review findings",
-      workflowId: "conditional-review-failure",
+      workspaceMutationAuthorization: "allowed",
+      requirements: [
+        {
+          id: "user:initial-review",
+          source: "user",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+        },
+      ],
+      policy: {
+        requiredEvidence: ["build", "unit_test"],
+        reviewRequired: true,
+        conditionalOnWorkspaceChange: true,
+        publication: { required: false, approvalRequired: false },
+        dagRuntimePolicy: { maxReplans: 10, replanPolicy: ["on_failure", "on_review_rework"] },
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     let currentWork = store.getWorkInternal(work.workItemId);
-    const workflow = store.getWorkflow(currentWork.workflowId, currentWork.workflowVersion);
-    const basePolicyContext = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const basePolicyContext = genericDagPolicyContext({
+      workspaceMutationAuthorization: currentWork.workspaceMutationAuthorization,
+      lifecyclePolicy: currentWork.lifecyclePolicy,
+      dagRuntimePolicy: currentWork.dagRuntimePolicy,
+    });
     const policyContextWithoutDigest = {
       ...basePolicyContext,
       deployment: {
@@ -1462,9 +1502,12 @@ test("execution-contract drift survives process restart, retires the active Atte
       },
     };
     const policyProvider = {
-      resolve(currentWork: ReturnType<WorkOrchestrationStore["getWorkInternal"]>) {
-        const workflow = restartedStore!.getWorkflow(currentWork.workflowId, currentWork.workflowVersion);
-        const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+      resolve(
+        _currentWork: ReturnType<WorkOrchestrationStore["getWorkInternal"]>,
+        persistedContext: WorkDagPolicyContext | null,
+      ) {
+        assert.ok(persistedContext);
+        const base = persistedContext;
         const policyContextWithoutDigest = {
           ...base,
           deployment: {
@@ -1790,6 +1833,7 @@ test("15273878: blocked Work at DAG revision zero consumes one manual re-plan an
     const agent: WorkDagExecutorAdapter = {
       kind: "agent",
       async execute() {
+        completeRuntimeAttempt(f.store, f.workId, 130);
         return {
           status: "succeeded",
           evidence: [
@@ -1909,6 +1953,7 @@ test("15273878: restart after accepted manual plan resumes without a duplicate D
     const agent: WorkDagExecutorAdapter = {
       kind: "agent",
       async execute() {
+        completeRuntimeAttempt(f.store, f.workId, 140);
         return {
           status: "succeeded",
           evidence: [
@@ -2006,15 +2051,6 @@ test("runtime lets a safe independent branch progress before blocking on an unre
   const dir = mkdtempSync(join(tmpdir(), "dag-runtime-scoped-unknown-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-scoped-unknown", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -2022,7 +2058,11 @@ test("runtime lets a safe independent branch progress before blocking on an unre
       sourceType: "mcp",
       title: "scoped unknown",
       description: "run independent safe work",
-      workflowId: "dynamic-scoped-unknown",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     const graph: DagGraph = {
@@ -2265,7 +2305,7 @@ test("dynamic active reconciliation does not inspect legacy WorkItems", async ()
       sourceType: "mcp",
       title: "legacy",
       description: "legacy",
-      workflowId: "dynamic-runtime",
+      policy: { requiredEvidence: ["expert_result"], reviewRequired: false },
     });
     markLegacyRuntimeWork(f.dir, legacy.workItemId);
 
@@ -2301,7 +2341,7 @@ test("active reconciliation isolates one failing WorkItem and continues with lat
       sourceType: "mcp",
       title: "second",
       description: "second work",
-      workflowId: "dynamic-runtime",
+      policy: { requiredEvidence: ["expert_result"], reviewRequired: false },
     });
     f.store.ensureRequirementSnapshot(second.workItemId);
 

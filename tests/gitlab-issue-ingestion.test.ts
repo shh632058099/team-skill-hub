@@ -8,8 +8,6 @@ import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestratio
 test("findWorkBySourceIdentity matches exact identity within the authorized principal and scope", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "gitlab-issue-lookup-"));
   const store = new WorkOrchestrationStore(path.join(dir, "runtime.sqlite"));
-  const baseWorkflow = store.getWorkflow("investigation").definition;
-  store.putWorkflow("gitlab-issues", 1, { ...structuredClone(baseWorkflow), graph: { mode: "dynamic-dag" } });
   try {
     const work = store.createOrReuseWork(
       {
@@ -23,7 +21,6 @@ test("findWorkBySourceIdentity matches exact identity within the authorized prin
         title: "Issue",
         description: "Issue description",
         expertId: "ota",
-        workflowId: "gitlab-issues",
         repositoryId: "ota-repo",
       },
       100,
@@ -78,10 +75,6 @@ function ingestionFixture() {
     runtimeProfile: "codex-readonly",
     active: true,
   });
-  work.putWorkflow("gitlab-issues", 1, {
-    ...structuredClone(work.getWorkflow("investigation").definition),
-    graph: { mode: "dynamic-dag" },
-  });
   const orchestrator = new WorkOrchestrator(work, tasks, new ExpertDispatchService(experts, tasks));
   const source = new WorkSourceIngestion(work, orchestrator);
   const adapter = new GitLabIssueAdapter();
@@ -94,9 +87,9 @@ function ingestionFixture() {
       principalId: "alice",
       scope: "team-a",
       expertId: "ota",
-      workflowId: "gitlab-issues",
       deploymentId: "ota-default",
       repositoryId: "ota-repo",
+      workspaceMutationAuthorization: "allowed",
     },
   };
   const issue = JSON.parse(
@@ -172,7 +165,7 @@ test("ineligible Issue is ignored before creation and trigger-label removal term
   }
 });
 
-test("Hub mapping controls principal, Expert, workflow and repository regardless of webhook extra fields", () => {
+test("Hub mapping controls principal, Expert and repository regardless of webhook extra fields", () => {
   const f = ingestionFixture();
   try {
     const hostile = {
@@ -186,7 +179,8 @@ test("Hub mapping controls principal, Expert, workflow and repository regardless
     assert.equal(result.work.principalId, "alice");
     assert.equal(result.work.scope, "team-a");
     assert.equal(result.work.requestedExpertId, "ota");
-    assert.equal(result.work.workflowId, "gitlab-issues");
+    assert.equal(result.work.workspaceMutationAuthorization, "allowed");
+    assert.equal("workflowId" in result.work, false);
     assert.equal(result.work.repositoryId, "ota-repo");
   } finally {
     f.close();

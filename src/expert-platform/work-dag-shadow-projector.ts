@@ -209,7 +209,7 @@ export class WorkDagShadowProjector {
       stateRevision: work.stateRevision,
       subject: work.currentSubjectRevision,
       status: work.status,
-      workflow: work.workflowId + "@" + work.workflowVersion,
+      policyRef: "work-policy@1",
       attempts: attempts.map(attemptSource),
       observations,
     };

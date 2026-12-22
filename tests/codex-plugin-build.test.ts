@@ -89,12 +89,10 @@ test("Codex plugin builder emits portable plugin, MCP auth, hooks and marketplac
     assert.match(skill, /execute the returned followUp/i);
     assert.match(skill, /followUp\.tool=wait_work/i);
     assert.match(skill, /followUp\.tool=get_work/i);
-    assert.match(skill, /omit workflowId only for read-only/i);
-    assert.match(skill, /defaults omission to investigation/i);
-    assert.match(skill, /repository modification.*explicitly set a code-change workflow/i);
-    assert.match(skill, /primary requested outcome/i);
-    assert.match(skill, /list_workflows/i);
-    assert.match(skill, /incidental build\/test failures.*do not change/i);
+    assert.match(skill, /preserve the user's goal and explicit constraints/i);
+    assert.match(skill, /let the Planner propose the dynamic DAG/i);
+    assert.match(skill, /do not select a named Workflow or call list_workflows/i);
+    assert.doesNotMatch(skill, /workflowId/);
     assert.match(skill, /submit_work.*only when.*explicit/i);
     assert.match(skill, /OTA.*must not.*submit_work/i);
 

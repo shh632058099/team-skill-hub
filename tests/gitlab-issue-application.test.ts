@@ -32,9 +32,9 @@ const mapping = (projectId: number) => ({
   principalId: "alice",
   scope: "team-a",
   expertId: "ota",
-  workflowId: "gitlab-issues",
   deploymentId: "ota-default",
   repositoryId: "ota-repo",
+  workspaceMutationAuthorization: "allowed" as const,
 });
 const envFor = (mappings: unknown[] = [mapping(42)]): NodeJS.ProcessEnv => ({
   GITLAB_ISSUE_WEBHOOK_TOKEN: "webhook-secret-do-not-expose",
@@ -53,7 +53,10 @@ test("loads multiple project mappings from Hub config and exposes only redacted 
   assert.equal(config.toPublicConfig().instanceUrl, "http://gitlab.example.test");
   const publicConfig = config.toPublicConfig();
   assert.equal(publicConfig.projects[0]?.credentialConfigured, true);
+  assert.equal(publicConfig.projects[0]?.workspaceMutationAuthorization, "allowed");
+  assert.equal("workflowId" in (publicConfig.projects[0] ?? {}), false);
   const encoded = JSON.stringify(publicConfig);
+  assert.equal(encoded.includes("workflowId"), false);
   assert.equal(encoded.includes("api-secret-do-not-expose"), false);
   assert.equal(encoded.includes("webhook-secret-do-not-expose"), false);
   assert.equal(encoded.includes("GITLAB_TOKEN"), false);
@@ -72,6 +75,9 @@ test("disables integration for missing credentials and rejects duplicate or malf
   assert.ok(duplicate.warnings.includes("duplicate_project_mapping"));
   const invalid = loadConfig(envFor([{ ...mapping(42), projectId: "42" }]));
   assert.equal(invalid.enabled, false);
+  const invalidAuthorization = loadConfig(envFor([{ ...mapping(42), workspaceMutationAuthorization: "yes" }]));
+  assert.equal(invalidAuthorization.enabled, false);
+  assert.ok(invalidAuthorization.warnings.includes("invalid_project_mapping"));
   assert.ok(invalid.warnings.includes("invalid_project_mapping"));
   const reservedTrigger = loadConfig(envFor([{ ...mapping(42), triggerLabel: "skillhub-running" }]));
   assert.equal(reservedTrigger.enabled, false);
@@ -139,10 +145,6 @@ function runtimeFixture() {
     principals: ["alice"],
     runtimeProfile: "codex-readonly",
     active: true,
-  });
-  work.putWorkflow("gitlab-issues", 1, {
-    ...structuredClone(work.getWorkflow("investigation").definition),
-    graph: { mode: "dynamic-dag" },
   });
   const orchestrator = new WorkOrchestrator(work, tasks, new ExpertDispatchService(experts, tasks));
   const ingestion = new GitLabIssueIngestion(work, new WorkSourceIngestion(work, orchestrator));

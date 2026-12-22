@@ -9,19 +9,21 @@ import { resolveWorkIntentDeterministically } from "../src/expert-platform/work-
 import { getEvidenceContract } from "../src/expert-platform/work-dag-output-contracts.js";
 import { canonicalResourceIdentity } from "../src/expert-platform/work-dag.js";
 import {
+  genericDagPolicyContext,
   policyContextObligations,
   workDagPolicyContextDigest,
   workDagRelevantPolicyDigest,
-  workflowOnlyDagPolicyContext,
 } from "../src/expert-platform/work-dag-policy-context.js";
+import { resolveWorkPolicySnapshot } from "../src/expert-platform/work-dag-runtime-policy.js";
 import {
   classifyRequirementUpdateImpact,
   downstreamReviewRequirementTexts,
   effectiveObligations,
   effectiveRequirementDigest,
+  evidenceRequirementSemanticsDigest,
+  legacyEvidenceRequirementSemanticsDigest,
   normalizeWorkRequirements,
   outputRequirementSemanticsDigest,
-  policyObligations,
 } from "../src/expert-platform/work-dag-requirements.js";
 
 const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
@@ -68,9 +70,12 @@ function verificationEvidenceProvenance(
 
 function bindInitialPolicyContext(store: WorkOrchestrationStore, workItemId: string): void {
   const current = store.getWorkInternal(workItemId);
-  const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
   const snapshot = store.getRequirementSnapshot(workItemId, current.currentRequirementRevision);
-  const basePolicy = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+  const basePolicy = genericDagPolicyContext({
+    workspaceMutationAuthorization: current.workspaceMutationAuthorization,
+    dagRuntimePolicy: current.dagRuntimePolicy,
+    lifecyclePolicy: current.lifecyclePolicy,
+  });
   const policyContext = {
     ...basePolicy,
     deployment: {
@@ -173,7 +178,6 @@ function expectedEvidenceSemanticsDigest(
   evidenceType: string,
 ): string {
   const work = store.getWorkInternal(workItemId);
-  const workflow = store.getWorkflow(work.workflowId, work.workflowVersion).definition;
   const dagRevision = store.getDagRevision(workItemId, work.currentDagRevision);
   const outputSnapshot = dagRevision.outputContractSnapshot!;
   const contract = getEvidenceContract(evidenceType, outputSnapshot)!;
@@ -182,7 +186,7 @@ function expectedEvidenceSemanticsDigest(
   const relevantPolicyDigest =
     contract.validity.policyContext === "required" ? workDagRelevantPolicyDigest(snapshot.policyContext, resource) : "";
   return outputRequirementSemanticsDigest(
-    effectiveObligations(workflow, snapshot.requirements, snapshot.unresolved, snapshot.policyObligations),
+    effectiveObligations(snapshot.requirements, snapshot.unresolved, snapshot.policyObligations),
     "evidence",
     evidenceType,
     resource,
@@ -191,7 +195,7 @@ function expectedEvidenceSemanticsDigest(
   );
 }
 
-test("RequirementSnapshot pins legacy workflow policy obligations once and runtime effective obligations ignore later workflow shape", () => {
+test("RequirementSnapshot pins policy obligations and effective obligations preserve pinned policy", () => {
   const dir = mkdtempSync(join(tmpdir(), "work-pinned-policy-obligations-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
@@ -202,16 +206,19 @@ test("RequirementSnapshot pins legacy workflow policy obligations once and runti
       sourceType: "test",
       title: "pin",
       description: "fix code",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: false },
+        changeRequestRequired: true,
+      },
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId);
     assert.ok(snapshot.policyObligations.length > 0);
     assert.ok(snapshot.policyObligations.some((item) => item.id === "policy:review_accepted"));
 
-    const changedWorkflow: any = structuredClone(store.getWorkflow("bug-fix").definition);
-    changedWorkflow.validation.requiredEvidence = ["integration_test"];
-    changedWorkflow.completion.require = [];
-    const effective = effectiveObligations(changedWorkflow, [], [], snapshot.policyObligations);
+    const effective = effectiveObligations([], [], snapshot.policyObligations);
     assert.ok(effective.some((item) => item.id === "policy:review_accepted"));
     assert.equal(
       effective.some((item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "integration_test"),
@@ -223,125 +230,143 @@ test("RequirementSnapshot pins legacy workflow policy obligations once and runti
   }
 });
 
-test("conditional code-change policy activates build/publication obligations only after a workspace change", () => {
-  const dir = mkdtempSync(join(tmpdir(), "work-conditional-policy-"));
+test("RequirementSnapshot policy identity is determined by pinned generic policy content", () => {
+  const dir = mkdtempSync(join(tmpdir(), "generic-policy-identity-"));
+  const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
-    const base = store.getWorkflow("bug-fix").definition;
-    const definition: any = {
-      ...structuredClone(base),
-      change: { mode: "conditional_code_change", delivery: "merge_request" },
-      validation: { requiredEvidence: ["build", "unit_test"], required: [] },
-      review: { required: true, reviewerExpertId: "ota" },
-      publication: { required: true, mode: "work_branch", approvalRequired: false },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-          "publication_succeeded",
-          "change_request_created",
-        ],
-      },
-      graph: { mode: "dynamic-dag" },
+    const sharedPolicy = {
+      requiredEvidence: ["expert_result"],
+      reviewRequired: false,
     };
-    const saved = store.putWorkflow("conditional-fix", 1, definition);
-    assert.equal(saved.definition.change?.mode, "conditional_code_change");
-    const obligations = policyObligations(saved.definition);
-    const build = obligations.find(
-      (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "build",
-    )!;
-    const publish = obligations.find(
-      (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "publication.succeeded",
-    )!;
-    const review = obligations.find(
-      (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "review.accepted",
-    )!;
-    assert.deepEqual(build.condition, { kind: "fact", key: "workspace.changed", equals: true });
-    assert.deepEqual(publish.condition, { kind: "fact", key: "workspace.changed", equals: true });
-    assert.deepEqual(review.condition, { kind: "always" });
-    store.close();
+    const first = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "generic-policy-a",
+      sourceType: "test",
+      title: "A",
+      description: "Inspect without changing policy content.",
+      workspaceMutationAuthorization: "forbidden",
+      policy: sharedPolicy,
+    });
+    const second = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "generic-policy-b",
+      sourceType: "test",
+      title: "B",
+      description: "Inspect without changing policy content.",
+      workspaceMutationAuthorization: "forbidden",
+      policy: sharedPolicy,
+    });
+    const third = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "generic-policy-c",
+      sourceType: "test",
+      title: "C",
+      description: "Inspect with stricter policy content.",
+      workspaceMutationAuthorization: "forbidden",
+      policy: { requiredEvidence: ["expert_result", "build"], reviewRequired: false },
+    });
+    const firstSnapshot = store.ensureRequirementSnapshot(first.workItemId);
+    const secondSnapshot = store.ensureRequirementSnapshot(second.workItemId);
+    const thirdSnapshot = store.ensureRequirementSnapshot(third.workItemId);
+    assert.equal(firstSnapshot.policyRef, "work-policy@1");
+    assert.equal(firstSnapshot.policyRef, secondSnapshot.policyRef);
+    assert.equal(firstSnapshot.policyDigest, secondSnapshot.policyDigest);
+    assert.notEqual(firstSnapshot.policyDigest, thirdSnapshot.policyDigest);
   } finally {
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("conditional code-change policy activates build, review, and publication obligations only after a workspace change", () => {
+  const resolved = resolveWorkPolicySnapshot({
+    workspaceMutationAuthorization: "allowed",
+    policy: {
+      conditionalOnWorkspaceChange: true,
+      requiredEvidence: ["build", "unit_test"],
+      reviewRequired: true,
+      publication: { required: true, approvalRequired: false },
+      changeRequestRequired: true,
+    },
+  });
+  const obligations = resolved.pinnedPolicyObligations;
+  const build = obligations.find(
+    (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "build",
+  )!;
+  const publish = obligations.find(
+    (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "publication.succeeded",
+  )!;
+  const review = obligations.find(
+    (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "review.accepted",
+  )!;
+  assert.deepEqual(build.condition, { kind: "fact", key: "workspace.changed", equals: true });
+  assert.deepEqual(publish.condition, { kind: "fact", key: "workspace.changed", equals: true });
+  assert.deepEqual(review.condition, { kind: "fact", key: "workspace.changed", equals: true });
 });
 
 test("feature-change delivery is inactive when the workspace has no changes", () => {
-  const dir = mkdtempSync(join(tmpdir(), "work-feature-no-change-delivery-"));
-  try {
-    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    const workflow = store.getWorkflow("feature-change").definition;
-    const obligations = policyObligations(workflow);
-    const build = obligations.find(
-      (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "build",
-    )!;
-    const unit = obligations.find(
-      (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "unit_test",
-    )!;
-    const review = obligations.find(
-      (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "review.accepted",
-    )!;
-    const publish = obligations.find(
-      (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "publication.succeeded",
-    )!;
-    const changeRequest = obligations.find(
-      (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "change_request.created",
-    )!;
+  const resolved = resolveWorkPolicySnapshot({
+    workspaceMutationAuthorization: "allowed",
+    policy: {
+      requiredEvidence: ["build", "unit_test"],
+      reviewRequired: true,
+      publication: { required: true, approvalRequired: false },
+      changeRequestRequired: true,
+    },
+  });
+  const obligations = resolved.pinnedPolicyObligations;
+  const build = obligations.find(
+    (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "build",
+  )!;
+  const unit = obligations.find(
+    (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "unit_test",
+  )!;
+  const review = obligations.find(
+    (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "review.accepted",
+  )!;
+  const publish = obligations.find(
+    (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "publication.succeeded",
+  )!;
+  const changeRequest = obligations.find(
+    (item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "change_request.created",
+  )!;
 
-    assert.deepEqual(build.condition, { kind: "always" });
-    assert.deepEqual(unit.condition, { kind: "always" });
-    assert.deepEqual(review.condition, { kind: "always" });
-    assert.deepEqual(publish.condition, { kind: "fact", key: "workspace.changed", equals: true });
-    assert.deepEqual(changeRequest.condition, { kind: "fact", key: "workspace.changed", equals: true });
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  assert.deepEqual(build.condition, { kind: "always" });
+  assert.deepEqual(unit.condition, { kind: "always" });
+  assert.deepEqual(review.condition, { kind: "always" });
+  assert.deepEqual(publish.condition, { kind: "fact", key: "workspace.changed", equals: true });
+  assert.deepEqual(changeRequest.condition, { kind: "fact", key: "workspace.changed", equals: true });
 });
 
-test("127f7e47: conditional code-change may omit delivery while preserving unconditional build, unit-test and review gates", () => {
-  const dir = mkdtempSync(join(tmpdir(), "work-conditional-no-delivery-"));
-  try {
-    const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
-    const base = store.getWorkflow("bug-fix").definition;
-    const saved = store.putWorkflow("conditional-no-delivery", 1, {
-      ...structuredClone(base),
-      change: { mode: "conditional_code_change" },
-      validation: { requiredEvidence: ["build", "unit_test"], required: [] },
-      review: { required: true, reviewerExpertId: "ota" },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-        ],
-      },
-      graph: { mode: "dynamic-dag" },
-    } as any);
-    assert.deepEqual(saved.definition.change, { mode: "conditional_code_change" });
-    const obligations = policyObligations(saved.definition);
-    assert.ok(obligations.some((item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "build"));
-    assert.ok(
-      obligations.some((item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "unit_test"),
-    );
-    assert.ok(
-      obligations.some((item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "review.accepted"),
-    );
-    assert.equal(
-      obligations.some(
-        (item) =>
-          item.satisfaction.kind === "fact" &&
-          (item.satisfaction.key === "publication.succeeded" || item.satisfaction.key === "change_request.created"),
-      ),
-      false,
-    );
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("127f7e47: writable policy may omit delivery while preserving unconditional build, unit-test and review gates", () => {
+  const resolved = resolveWorkPolicySnapshot({
+    workspaceMutationAuthorization: "allowed",
+    policy: {
+      requiredEvidence: ["build", "unit_test"],
+      reviewRequired: true,
+      publication: { required: false, approvalRequired: false },
+      changeRequestRequired: false,
+    },
+  });
+  const obligations = resolved.pinnedPolicyObligations;
+  assert.ok(obligations.some((item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "build"));
+  assert.ok(
+    obligations.some((item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "unit_test"),
+  );
+  assert.ok(
+    obligations.some((item) => item.satisfaction.kind === "fact" && item.satisfaction.key === "review.accepted"),
+  );
+  assert.equal(
+    obligations.some(
+      (item) =>
+        item.satisfaction.kind === "fact" &&
+        (item.satisfaction.key === "publication.succeeded" || item.satisfaction.key === "change_request.created"),
+    ),
+    false,
+  );
 });
 
 test("repository verification policy activates from an effective mutation requirement without workflow change mode", () => {
@@ -354,8 +379,6 @@ test("repository verification policy activates from an effective mutation requir
       },
     ],
     {
-      workflowRef: "readonly@1",
-      workflowDigest: "wf",
       executionConstraints: { workspaceMutation: "forbidden" },
       organization: {
         ref: "organization:default@1",
@@ -411,12 +434,10 @@ test("policy context binding revisions requirements before execution and rejects
       sourceType: "mcp",
       title: "Inspect",
       description: "Inspect",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const first = store.ensureRequirementSnapshot(work.workItemId, 100) as any;
     const strict = {
-      workflowRef: "investigation@1",
-      workflowDigest: first.policyDigest,
       organization: {
         ref: "organization:default@1",
         digest: "org",
@@ -507,15 +528,6 @@ test("legacy empty PolicyContext cannot bypass active Attempt deployment binding
   const file = join(dir, "runtime.db");
   try {
     let store = new WorkOrchestrationStore(file);
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("policy-migration", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    } as typeof base);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -523,7 +535,12 @@ test("legacy empty PolicyContext cannot bypass active Attempt deployment binding
       sourceType: "mcp",
       title: "migrate",
       description: "migrate",
-      workflowId: "policy-migration",
+      workspaceMutationAuthorization: "forbidden",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     let current = store.getWorkInternal(work.workItemId);
@@ -552,8 +569,11 @@ test("legacy empty PolicyContext cannot bypass active Attempt deployment binding
 
     store = new WorkOrchestrationStore(file);
     current = store.getWorkInternal(work.workItemId);
-    const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
-    const basePolicy = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const basePolicy = genericDagPolicyContext({
+      workspaceMutationAuthorization: current.workspaceMutationAuthorization,
+      dagRuntimePolicy: current.dagRuntimePolicy,
+      lifecyclePolicy: current.lifecyclePolicy,
+    });
     const driftedPolicy = {
       ...basePolicy,
       deployment: {
@@ -638,12 +658,18 @@ test("RequirementSnapshot is immutable, versioned, CAS fenced and preserves stro
       sourceType: "mcp",
       title: "t",
       description: "d",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: false },
+        changeRequestRequired: true,
+      },
     });
 
     const first = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.equal(first.revision, 1);
-    assert.equal(first.policyRef, work.workflowId + "@" + work.workflowVersion);
+    assert.equal(first.policyRef, "work-policy@1");
     assert.ok(first.effectiveDigest);
     const initialEffective = store.getEffectiveDagObligations(work.workItemId);
     for (const type of ["expert_result", "build", "unit_test"]) {
@@ -717,13 +743,6 @@ test("requirement updates classify compatible, semantic, and execution-contract 
   const dir = mkdtempSync(join(tmpdir(), "work-requirement-impact-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("requirement-impact", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: ["build"], required: [] },
-      completion: { require: ["required_evidence_passed", "no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -731,7 +750,11 @@ test("requirement updates classify compatible, semantic, and execution-contract 
       sourceType: "mcp",
       title: "impact",
       description: "impact",
-      workflowId: "requirement-impact",
+      workspaceMutationAuthorization: "forbidden",
+      policy: {
+        requiredEvidence: ["build"],
+        reviewRequired: false,
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId, 10);
 
@@ -794,13 +817,6 @@ test("evidence becomes stale when the requirement semantics for its type changes
   const dir = mkdtempSync(join(tmpdir(), "work-req-evidence-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-req", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -808,7 +824,11 @@ test("evidence becomes stale when the requirement semantics for its type changes
       sourceType: "mcp",
       title: "t",
       description: "d",
-      workflowId: "dynamic-req",
+      workspaceMutationAuthorization: "forbidden",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     bindInitialSubject(store, work.workItemId);
@@ -921,15 +941,6 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
   const dir = mkdtempSync(join(tmpdir(), "work-policy-context-evidence-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-policy-evidence", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -937,7 +948,12 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
       sourceType: "mcp",
       title: "t",
       description: "verify",
-      workflowId: "dynamic-policy-evidence",
+      workspaceMutationAuthorization: "forbidden",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
     });
     const initial = store.ensureRequirementSnapshot(work.workItemId, 1);
     bindInitialSubject(store, work.workItemId);
@@ -1043,9 +1059,12 @@ test("evidence becomes stale when the pinned PolicyContext identity changes", ()
       7,
     );
     current = store.getWorkInternal(work.workItemId);
-    const workflow = store.getWorkflow(current.workflowId, current.workflowVersion);
     const currentSnapshot = store.getRequirementSnapshot(work.workItemId, current.currentRequirementRevision);
-    const basePolicy = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+    const basePolicy = genericDagPolicyContext({
+      workspaceMutationAuthorization: current.workspaceMutationAuthorization,
+      dagRuntimePolicy: current.dagRuntimePolicy,
+      lifecyclePolicy: current.lifecyclePolicy,
+    });
     const changedPolicy = {
       ...basePolicy,
       organization: {
@@ -1078,15 +1097,6 @@ test("in-flight evidence keeps the requirement semantics of its accepted DAG rev
   const dir = mkdtempSync(join(tmpdir(), "work-req-inflight-evidence-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-inflight-evidence", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -1094,7 +1104,12 @@ test("in-flight evidence keeps the requirement semantics of its accepted DAG rev
       sourceType: "mcp",
       title: "t",
       description: "verify",
-      workflowId: "dynamic-inflight-evidence",
+      workspaceMutationAuthorization: "forbidden",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       repositoryId: "repo",
     });
     const initial = store.ensureRequirementSnapshot(work.workItemId, 1);
@@ -1231,15 +1246,6 @@ test("pending execution claimed after a noop requirement update binds evidence t
   const dir = mkdtempSync(join(tmpdir(), "work-req-noop-claim-evidence-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-noop-claim-evidence", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -1247,7 +1253,12 @@ test("pending execution claimed after a noop requirement update binds evidence t
       sourceType: "mcp",
       title: "t",
       description: "verify",
-      workflowId: "dynamic-noop-claim-evidence",
+      workspaceMutationAuthorization: "forbidden",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       repositoryId: "repo",
     });
     const initial = store.ensureRequirementSnapshot(work.workItemId, 1);
@@ -1411,13 +1422,6 @@ test("terminal Work rejects requirement snapshot mutation", () => {
   const dir = mkdtempSync(join(tmpdir(), "work-req-terminal-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "db.sqlite"));
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("dynamic-terminal", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "a",
       scope: "s",
@@ -1425,7 +1429,11 @@ test("terminal Work rejects requirement snapshot mutation", () => {
       sourceType: "mcp",
       title: "t",
       description: "d",
-      workflowId: "dynamic-terminal",
+      workspaceMutationAuthorization: "forbidden",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     let current = store.getWorkInternal(work.workItemId);
@@ -1469,7 +1477,7 @@ test("requirement semantics changes produce a different effective identity", () 
       sourceType: "mcp",
       title: "t",
       description: "d",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const first = store.ensureRequirementSnapshot(work.workItemId);
     const before = store.getWorkInternal(work.workItemId);
@@ -1543,12 +1551,11 @@ test("execution method constraints participate in RequirementSnapshot effective 
   const genericStore = normalizeWorkRequirements(generic);
   const ctestStore = normalizeWorkRequirements(ctest);
   assert.notDeepEqual(genericStore, ctestStore);
-  const workflow = { validation: { requiredEvidence: [] }, completion: { require: [] } } as any;
   assert.notEqual(
-    effectiveRequirementDigest("test", 1, workflow, genericStore),
-    effectiveRequirementDigest("test", 1, workflow, ctestStore),
+    effectiveRequirementDigest("work-policy@1", "policy-digest", genericStore),
+    effectiveRequirementDigest("work-policy@1", "policy-digest", ctestStore),
   );
-  const impact = classifyRequirementUpdateImpact(workflow, genericStore, ctestStore);
+  const impact = classifyRequirementUpdateImpact(genericStore, ctestStore);
   assert.deepEqual(impact.kinds, ["execution_contract_changed"]);
 });
 
@@ -1564,7 +1571,7 @@ test("initial RequirementSnapshot durably resolves explicit hard verification in
       sourceType: "mcp",
       title: "Review and verify",
       description: "Review it. Even if no code changes, run ctest before completion.",
-      workflowId: "code-review",
+      workspaceMutationAuthorization: "forbidden",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100) as any;
     assert.equal(snapshot.originalRequest, "Review it. Even if no code changes, run ctest before completion.");
@@ -1621,7 +1628,7 @@ test("delivery intent normalizes equivalent MR/PR phrasing to the same condition
         sourceType: "mcp",
         title: "Delivery",
         description,
-        workflowId: "bug-fix",
+        workspaceMutationAuthorization: "allowed",
       });
       const snapshot = store.ensureRequirementSnapshot(work.workItemId);
       assert.equal(snapshot.unresolved.length, 0, description);
@@ -1664,7 +1671,7 @@ test("latest review request keeps MR delivery conditional on actual workspace ch
       title: "Review and fix",
       description:
         "Use the Team Skill Hub expert and its remote repository workspace to review the pthread repository, focusing on example programs, multithreading correctness/safety, and C++ compatibility. Fix confirmed issues, run the relevant unit tests (and report exact commands/results), and create a merge request with the changes. If no actionable defects are found, still report review and tests, and explain whether an MR is warranted.",
-      workflowId: "review-fix-verify",
+      workspaceMutationAuthorization: "allowed",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId);
     const delivery = snapshot.requirements
@@ -1705,7 +1712,7 @@ test("mentioning whether an MR is warranted does not create a delivery requireme
       sourceType: "mcp",
       title: "Review only",
       description: "If no actionable defects are found, explain whether an MR is warranted.",
-      workflowId: "review-fix-verify",
+      workspaceMutationAuthorization: "allowed",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId);
     assert.equal(
@@ -1733,7 +1740,7 @@ test("unconditional delivery language stays unconditional", () => {
       sourceType: "mcp",
       title: "Delivery",
       description: "Always create a branch and PR even if there are no code changes.",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId);
     const delivery = snapshot.requirements.filter(
@@ -1760,7 +1767,7 @@ test("conditional branch and MR requirement resolves into typed publication obli
       sourceType: "mcp",
       title: "Publish changes",
       description: "If any code changes were made and validation passes, create a working branch and MR/PR.",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId);
     assert.equal(snapshot.unresolved.length, 0);
@@ -1789,7 +1796,7 @@ test("negated hard execution intent is preserved unresolved instead of inverted 
       sourceType: "mcp",
       title: "Do not run ctest",
       description: "You must not run ctest before completion.",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.equal(
@@ -1807,33 +1814,25 @@ test("negated hard execution intent is preserved unresolved instead of inverted 
 });
 
 test("unresolved requirement add and removal participate in update impact classification", () => {
-  const dir = mkdtempSync(join(tmpdir(), "work-unresolved-impact-"));
-  try {
-    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    const workflow = store.getWorkflow("investigation").definition;
-    const unresolved = [
-      {
-        id: "user:unresolved:custom",
-        source: "user" as const,
-        strength: "required" as const,
-        text: "must satisfy custom gate",
-        reason: "UNSUPPORTED_TYPED_REQUIREMENT",
-      },
-    ];
+  const unresolved = [
+    {
+      id: "user:unresolved:custom",
+      source: "user" as const,
+      strength: "required" as const,
+      text: "must satisfy custom gate",
+      reason: "UNSUPPORTED_TYPED_REQUIREMENT",
+    },
+  ];
 
-    const added = classifyRequirementUpdateImpact(workflow, [], [], [], unresolved);
-    assert.deepEqual(added.changedRequirementIds, ["user:unresolved:custom"]);
-    assert.deepEqual(added.addedRequiredObligationIds, ["user:unresolved:custom"]);
-    assert.ok(added.kinds.includes("execution_contract_changed"));
+  const added = classifyRequirementUpdateImpact([], [], [], unresolved);
+  assert.deepEqual(added.changedRequirementIds, ["user:unresolved:custom"]);
+  assert.deepEqual(added.addedRequiredObligationIds, ["user:unresolved:custom"]);
+  assert.ok(added.kinds.includes("execution_contract_changed"));
 
-    const removed = classifyRequirementUpdateImpact(workflow, [], [], unresolved, []);
-    assert.deepEqual(removed.changedRequirementIds, ["user:unresolved:custom"]);
-    assert.deepEqual(removed.removedRequiredObligationIds, ["user:unresolved:custom"]);
-    assert.ok(removed.kinds.includes("semantics_changed"));
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const removed = classifyRequirementUpdateImpact([], [], unresolved, []);
+  assert.deepEqual(removed.changedRequirementIds, ["user:unresolved:custom"]);
+  assert.deepEqual(removed.removedRequiredObligationIds, ["user:unresolved:custom"]);
+  assert.ok(removed.kinds.includes("semantics_changed"));
 });
 
 test("unnormalizable hard execution obligation is durable and prevents silent completion", () => {
@@ -1847,7 +1846,7 @@ test("unnormalizable hard execution obligation is durable and prevents silent co
       sourceType: "mcp",
       title: "Custom validation",
       description: "You must run frobnicate validation before completion.",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100) as any;
     assert.equal(snapshot.unresolved.length, 1);
@@ -1873,7 +1872,7 @@ test("not-required hard execution language also fails closed instead of creating
       sourceType: "mcp",
       title: "ctest optional",
       description: "ctest is not required before completion.",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.equal(
@@ -1899,7 +1898,7 @@ test("explicit required file change resolves to workspace.changed instead of unr
       sourceType: "mcp",
       title: "Make a tiny documentation change",
       description: "必须实际产生一个小的文件改动，但不改变运行行为，不做大范围格式化。",
-      workflowId: "refactor",
+      workspaceMutationAuthorization: "allowed",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.ok(
@@ -1929,7 +1928,7 @@ test("orchestration ownership directives do not become unresolved requirements",
       sourceType: "mcp",
       title: "DAG-owned mutation",
       description: "修改必须由 Team Skill Hub DAG 执行。不要在本地仓库修改。",
-      workflowId: "refactor",
+      workspaceMutationAuthorization: "allowed",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.deepEqual(snapshot.unresolved, []);
@@ -1959,7 +1958,7 @@ test("conditional code-change evidence intent is gated by workspace.changed", ()
       sourceType: "mcp",
       title: "Review and verify only if changed",
       description: "只有确定存在问题时才修改代码。若修改，必须完成编译和单元测试验证。",
-      workflowId: "review-fix-verify",
+      workspaceMutationAuthorization: "allowed",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     const evidenceRequirements = snapshot.requirements.filter(
@@ -1998,7 +1997,7 @@ test("non-code-change condition words do not negate an explicit ctest requiremen
         sourceType: "mcp",
         title: "ctest required",
         description,
-        workflowId: "investigation",
+        workspaceMutationAuthorization: "forbidden",
       });
       const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
       assert.ok(
@@ -2030,7 +2029,7 @@ test("no-form hard execution negation fails closed instead of becoming a positiv
       sourceType: "mcp",
       title: "No ctest",
       description: "You must run no ctest before completion.",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.equal(
@@ -2057,7 +2056,7 @@ test("repeated identical unresolved hard clauses are deduplicated durably", () =
       title: "Repeated custom validation",
       description:
         "You must run frobnicate validation before completion. You must run frobnicate validation before completion.",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.equal(snapshot.unresolved.length, 1);
@@ -2079,7 +2078,7 @@ test("durable requirement update can explicitly resolve an unresolved hard requi
       sourceType: "mcp",
       title: "custom gate",
       description: "You must satisfy the custom release gate.",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const initial = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.equal(initial.unresolved.length, 1);
@@ -2126,7 +2125,7 @@ test("every explicit hard intent is durable even when it is not an execution com
       sourceType: "mcp",
       title: "Do not publish",
       description: "You must not publish the result before a human approves it.",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
     });
     const snapshot = store.ensureRequirementSnapshot(work.workItemId, 100);
     assert.equal(snapshot.unresolved.length, 1);
@@ -2220,14 +2219,12 @@ test("resource-scoped requirements retain their canonical resource in effective 
       resource: "repo:repo-a",
     } as any,
   ]);
-  const obligations = effectiveObligations({} as any, requirements);
+  const obligations = effectiveObligations(requirements);
   assert.equal(obligations[0]?.resource, "repo:repo-a");
 });
 
 test("resource policy digest ignores unrelated repositories but includes shared and matching policy", () => {
-  const workflowStore = new WorkOrchestrationStore(":memory:");
-  const workflow = workflowStore.getWorkflow("investigation").definition;
-  const base = workflowOnlyDagPolicyContext("investigation", 1, workflow);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const resourcePolicy = (repositoryId: string, policyDigest: string, deploymentDigest: string) => ({
     repository: {
       repositoryId,
@@ -2273,7 +2270,30 @@ test("resource policy digest ignores unrelated repositories but includes shared 
     workDagRelevantPolicyDigest(original, null),
     workDagRelevantPolicyDigest(context("repo-b-policy-v2", "shared-policy"), null),
   );
-  workflowStore.close();
+});
+
+test("evidence semantics compatibility digests reflect pinned policy obligations and policy context without a Workflow", () => {
+  const pinnedBuild = resolveWorkPolicySnapshot({
+    workspaceMutationAuthorization: "forbidden",
+    policy: { requiredEvidence: ["build"] },
+  }).pinnedPolicyObligations;
+  const userUnit = normalizeWorkRequirements([
+    {
+      id: "user:unit",
+      source: "user",
+      strength: "required",
+      condition: { kind: "always" },
+      satisfaction: { kind: "evidence", type: "unit_test" },
+    },
+  ]);
+
+  const baseDigest = evidenceRequirementSemanticsDigest(userUnit, "build", pinnedBuild, "policy-ctx-1");
+  assert.notEqual(evidenceRequirementSemanticsDigest(userUnit, "build", [], "policy-ctx-1"), baseDigest);
+  assert.notEqual(evidenceRequirementSemanticsDigest(userUnit, "build", pinnedBuild, "policy-ctx-2"), baseDigest);
+
+  const legacyBase = legacyEvidenceRequirementSemanticsDigest(userUnit, "build", pinnedBuild, "policy-ctx-1");
+  assert.notEqual(legacyEvidenceRequirementSemanticsDigest(userUnit, "build", [], "policy-ctx-1"), legacyBase);
+  assert.notEqual(legacyEvidenceRequirementSemanticsDigest(userUnit, "build", pinnedBuild, "policy-ctx-2"), legacyBase);
 });
 
 test("RequirementSnapshot persists verifiable policy projection and pins only authorized legacy resources", () => {
@@ -2288,7 +2308,7 @@ test("RequirementSnapshot persists verifiable policy projection and pins only au
       sourceType: "mcp",
       title: "Build repo A",
       description: "Run unit tests for the repository.",
-      workflowId: "investigation",
+      workspaceMutationAuthorization: "forbidden",
       repositoryId: "repo-a",
     });
     const initial = store.ensureRequirementSnapshot(work.workItemId, 1);
@@ -2311,8 +2331,11 @@ test("RequirementSnapshot persists verifiable policy projection and pins only au
       "typed-v1",
       2,
     );
-    const workflow = store.getWorkflow(work.workflowId, work.workflowVersion).definition;
-    const base = workflowOnlyDagPolicyContext(work.workflowId, work.workflowVersion, workflow);
+    const base = genericDagPolicyContext({
+      workspaceMutationAuthorization: work.workspaceMutationAuthorization,
+      dagRuntimePolicy: work.dagRuntimePolicy,
+      lifecyclePolicy: work.lifecyclePolicy,
+    });
     const repository = {
       repositoryId: "repo-a",
       policyDigest: "repo-a-policy-v1",

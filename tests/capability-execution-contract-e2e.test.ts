@@ -1,16 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { WorkflowDefinition } from "../src/expert-platform/work-orchestration-store.js";
 import { resolveWorkIntentDeterministically } from "../src/expert-platform/work-requirement-resolver.js";
 import { effectiveObligations } from "../src/expert-platform/work-dag-requirements.js";
 import {
   normalizeVerificationPolicy,
   selectVerificationPolicySteps,
 } from "../src/expert-platform/verification-policy.js";
-import {
-  workflowOnlyDagPolicyContext,
-  workDagPolicyContextDigest,
-} from "../src/expert-platform/work-dag-policy-context.js";
+import { genericDagPolicyContext, workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
 import { validateDagProposal } from "../src/expert-platform/work-dag-policy.js";
 import {
   createWorkDagOutputContractSnapshot,
@@ -19,23 +15,6 @@ import {
 } from "../src/expert-platform/work-dag-output-contracts.js";
 import { type DagGraph } from "../src/expert-platform/work-dag.js";
 import { stableDigest } from "../src/expert-platform/work-dag.js";
-
-function workflow(): WorkflowDefinition {
-  return {
-    lifecycle: {
-      attempt: { maxWorkAttempts: 3, maxReworks: 2 },
-      continuation: { maxTurnsPerRun: 10 },
-      retry: { failure: { enabled: true, maxRunsPerWorkAttempt: 2, initialBackoffMs: 1, maxBackoffMs: 10 } },
-      blocked: { timeoutPolicy: "manual" },
-    },
-    execution: { workspace: { strategy: "isolated", reuseOnContinuation: true, cleanup: "on_terminal" } },
-    validation: { requiredEvidence: ["unit_test"], required: [] },
-    review: { required: false },
-    change: { mode: "readonly" },
-    completion: { require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"] },
-    graph: { mode: "dynamic-dag" },
-  };
-}
 
 const policySteps = normalizeVerificationPolicy([
   {
@@ -55,8 +34,8 @@ const policySteps = normalizeVerificationPolicy([
   },
 ]);
 
-function policyContext(wf: WorkflowDefinition) {
-  const base = workflowOnlyDagPolicyContext("work", 1, wf);
+function policyContext() {
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const context = {
     ...base,
     repository: {
@@ -105,7 +84,6 @@ const environment = {
 };
 
 test("Issue #10 regression: explicit CTest stays a unit_test outcome and pins only the CTest execution provider", () => {
-  const wf = workflow();
   const resolved = resolveWorkIntentDeterministically("Must run CTest and ensure the unit tests pass.");
   const requirement = resolved.requirements.find((item) => item.satisfaction.kind === "evidence");
   assert.ok(requirement);
@@ -120,9 +98,9 @@ test("Issue #10 regression: explicit CTest stays a unit_test outcome and pins on
     },
   ]);
 
-  const obligations = effectiveObligations(wf, resolved.requirements);
-  const context = policyContext(wf);
-  const validation = validateDagProposal(graph, wf, obligations, {
+  const obligations = effectiveObligations(resolved.requirements);
+  const context = policyContext();
+  const validation = validateDagProposal(graph, obligations, {
     policyContext: context,
     requirements: resolved.requirements,
   });
@@ -132,7 +110,7 @@ test("Issue #10 regression: explicit CTest stays a unit_test outcome and pins on
     graph,
     policyContext: context,
     obligations,
-    workflowRequiredEvidence: wf.validation.requiredEvidence,
+    policyRequiredEvidence: ["unit_test"],
     requirements: resolved.requirements,
   });
   const ctestContract = snapshot.executionContracts?.["verify:unit-ctest"];
@@ -200,16 +178,15 @@ test("Issue #10 regression: explicit CTest stays a unit_test outcome and pins on
 });
 
 test("generic unit-test requirement remains framework-neutral and can pin all configured providers", () => {
-  const wf = workflow();
   const resolved = resolveWorkIntentDeterministically("Must run unit tests and ensure they pass.");
   const requirement = resolved.requirements.find((item) => item.satisfaction.kind === "evidence");
   assert.ok(requirement);
   assert.equal(requirement.executionConstraints, undefined);
   const snapshot = createWorkDagOutputContractSnapshot({
     graph,
-    policyContext: policyContext(wf),
-    obligations: effectiveObligations(wf, resolved.requirements),
-    workflowRequiredEvidence: wf.validation.requiredEvidence,
+    policyContext: policyContext(),
+    obligations: effectiveObligations(resolved.requirements),
+    policyRequiredEvidence: ["unit_test"],
     requirements: resolved.requirements,
   });
   assert.ok(snapshot.executionContracts?.["verify:unit-ctest"]);
@@ -221,11 +198,10 @@ test("generic unit-test requirement remains framework-neutral and can pin all co
 });
 
 test("generic required unit-test outcome is rejected when no trusted execution provider is configured", () => {
-  const wf = workflow();
   const resolved = resolveWorkIntentDeterministically("Must run unit tests and ensure they pass.");
   const requirement = resolved.requirements.find((item) => item.satisfaction.kind === "evidence");
   assert.ok(requirement);
-  const context = policyContext(wf);
+  const context = policyContext();
   context.repository = {
     ...context.repository!,
     verificationMethods: [],
@@ -235,7 +211,7 @@ test("generic required unit-test outcome is rejected when no trusted execution p
   // Capability permission alone is not an executable provider contract.
   context.executorCapabilities.verification = ["unit_test"];
   context.digest = workDagPolicyContextDigest(context);
-  const validation = validateDagProposal(graph, wf, effectiveObligations(wf, resolved.requirements), {
+  const validation = validateDagProposal(graph, effectiveObligations(resolved.requirements), {
     policyContext: context,
     requirements: resolved.requirements,
   });

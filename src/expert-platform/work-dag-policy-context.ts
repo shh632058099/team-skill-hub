@@ -6,9 +6,16 @@ import type {
 import type { ExpertDispatchService, ResolvedDispatch } from "./expert-dispatch-service.js";
 import type { ExpertModelConfig, ExpertStore } from "./expert-store.js";
 import type { ExpertTaskStore } from "./task-store.js";
-import type { WorkItemRecord, WorkOrchestrationStore, WorkflowDefinition } from "./work-orchestration-store.js";
+import type { WorkItemRecord, WorkOrchestrationStore } from "./work-orchestration-store.js";
 import { canonicalResourceIdentity, stableDigest, type DagKind, type DagObligation } from "./work-dag.js";
-import { normalizeVerificationPolicy } from "./verification-policy.js";
+import {
+  DEFAULT_WORK_DAG_RUNTIME_POLICY,
+  DEFAULT_WORK_LIFECYCLE_POLICY,
+  type WorkDagReplanPolicyEntry,
+  type WorkDagRuntimePolicySnapshot,
+  type WorkLifecyclePolicySnapshot,
+} from "./work-dag-runtime-policy.js";
+import { normalizeVerificationPolicy, type VerificationPolicyStep } from "./verification-policy.js";
 import { requirementRoutingProblems, resolveRequirementRouting } from "./work-dag-requirements.js";
 
 export interface WorkDagOrganizationPolicyContext {
@@ -20,6 +27,7 @@ export interface WorkDagOrganizationPolicyContext {
 export interface WorkDagRepositoryPolicyContext {
   repositoryId: string;
   policyDigest: string;
+  verificationSteps?: VerificationPolicyStep[];
   verificationCapabilities: string[];
   verificationMethods?: Array<{ stepId: string; evidenceType: string; framework: string }>;
   verificationStepContracts?: Array<{
@@ -69,6 +77,7 @@ export interface WorkDagExternalActionPolicyContext {
   providerIdempotency?: CapabilityIdempotency;
 }
 export interface WorkDagPolicyLimits {
+  maxWorkAttempts?: number;
   maxReplans: number;
   maxReworks: number;
   maxTurnsPerRun: number;
@@ -81,16 +90,19 @@ export interface WorkDagPolicyUsage {
 }
 
 export interface WorkDagPolicyContext {
-  workflowRef: string;
-  workflowDigest: string;
+  /** Stable identity of the effective generic runtime policy snapshot. */
   executionConstraints?: {
     workspaceMutation: "allowed" | "forbidden" | "unspecified";
+    /** Effective user authorization upper bound, independent of Planner node intent. */
+    userWorkspaceMutationAuthorization?: "allowed" | "forbidden";
   };
   organization: WorkDagOrganizationPolicyContext;
   repository: WorkDagRepositoryPolicyContext | null;
   deployment: WorkDagDeploymentPolicyContext | null;
   executorCapabilities: Record<DagKind, string[]>;
   externalActionPolicies?: Record<string, WorkDagExternalActionPolicyContext>;
+  verificationSteps?: VerificationPolicyStep[];
+  workspaceCleanupPolicy?: "on_terminal" | "retain";
   verificationStepContracts?: Array<{
     stepId: string;
     evidenceType: string;
@@ -101,6 +113,7 @@ export interface WorkDagPolicyContext {
   resourcePolicies?: Record<string, WorkDagResourcePolicyContext>;
   limits: WorkDagPolicyLimits;
   usage: WorkDagPolicyUsage;
+  replanPolicy?: WorkDagReplanPolicyEntry[];
   routingIssue?: string;
   digest: string;
 }
@@ -169,17 +182,16 @@ export function createWorkDagOrganizationPolicyProviderFromEnv(
 function defaultOrganizationPolicy(): WorkDagOrganizationPolicyContext {
   return DEFAULT_ORGANIZATION_POLICY_PROVIDER.resolve({ principalId: "platform", scope: "default" });
 }
-function legacyWorkspaceMutationConstraint(workflow: WorkflowDefinition): "allowed" | "forbidden" | "unspecified" {
-  if (workflow.change?.mode === "readonly") return "forbidden";
-  if (workflow.change?.mode === "code_change" || workflow.change?.mode === "conditional_code_change") return "allowed";
-  return "unspecified";
-}
 
-function limits(workflow: WorkflowDefinition): WorkDagPolicyLimits {
+function limitsFromPolicy(
+  lifecycle: WorkLifecyclePolicySnapshot = DEFAULT_WORK_LIFECYCLE_POLICY,
+  runtimePolicy: WorkDagRuntimePolicySnapshot = DEFAULT_WORK_DAG_RUNTIME_POLICY,
+): WorkDagPolicyLimits {
   return {
-    maxReplans: workflow.planning?.maxReplans ?? 12,
-    maxReworks: workflow.lifecycle.attempt.maxReworks,
-    maxTurnsPerRun: workflow.lifecycle.continuation.maxTurnsPerRun,
+    maxWorkAttempts: lifecycle.attempt.maxWorkAttempts,
+    maxReplans: runtimePolicy.maxReplans,
+    maxReworks: lifecycle.attempt.maxReworks,
+    maxTurnsPerRun: lifecycle.continuation.maxTurnsPerRun,
   };
 }
 
@@ -268,8 +280,6 @@ export function workDagRelevantPolicyDigest(
   const canonicalResource = canonicalResourceIdentity(resource, primaryResource);
   if (!canonicalResource) return "";
   const shared = {
-    workflowRef: context.workflowRef,
-    workflowDigest: context.workflowDigest,
     executionConstraints: context.executionConstraints ?? null,
     organization: context.organization,
     limits: context.limits,
@@ -320,34 +330,42 @@ export function workDagPolicyContextRef(context: WorkDagPolicyContext): string {
     .map(([key, value]) => key + "=" + value.repository.policyDigest + ":" + value.deployment.digest)
     .join(",");
   return [
-    context.workflowRef,
     context.organization.ref,
     context.repository?.repositoryId ?? "no-repository",
     context.deployment ? context.deployment.deploymentId + "@" + context.deployment.configVersion : "no-deployment",
     resources || "no-resource-policies",
   ].join("|");
 }
-export function workflowOnlyDagPolicyContext(
-  workflowId: string,
-  workflowVersion: number,
-  workflow: WorkflowDefinition,
-  usage: WorkDagPolicyUsage = { replansUsed: 0, reworksUsed: 0, continuationTurns: 0 },
-  organization: WorkDagOrganizationPolicyContext = defaultOrganizationPolicy(),
+export function genericDagPolicyContext(
+  options: {
+    workspaceMutationAuthorization?: "allowed" | "forbidden";
+    verificationSteps?: readonly VerificationPolicyStep[];
+    lifecyclePolicy?: WorkLifecyclePolicySnapshot;
+    dagRuntimePolicy?: WorkDagRuntimePolicySnapshot;
+    usage?: WorkDagPolicyUsage;
+    organization?: WorkDagOrganizationPolicyContext;
+  } = {},
 ): WorkDagPolicyContext {
+  const lifecycle = options.lifecyclePolicy ?? DEFAULT_WORK_LIFECYCLE_POLICY;
+  const runtimePolicy = options.dagRuntimePolicy ?? DEFAULT_WORK_DAG_RUNTIME_POLICY;
+  const workspaceMutation = options.workspaceMutationAuthorization === "allowed" ? "allowed" : "forbidden";
+  const verificationSteps = normalizeVerificationPolicy(options.verificationSteps ?? []);
   return finalize({
-    workflowRef: workflowId + "@" + workflowVersion,
-    workflowDigest: stableDigest(workflow),
     executionConstraints: {
-      workspaceMutation: legacyWorkspaceMutationConstraint(workflow),
+      workspaceMutation,
+      userWorkspaceMutationAuthorization: workspaceMutation,
     },
-    organization: structuredClone(organization),
+    organization: structuredClone(options.organization ?? defaultOrganizationPolicy()),
     repository: null,
     deployment: null,
     executorCapabilities: defaultCapabilities(),
     externalActionPolicies: {},
-    verificationStepContracts: configuredVerificationStepContracts(workflow),
-    limits: limits(workflow),
-    usage,
+    verificationSteps,
+    workspaceCleanupPolicy: lifecycle.workspace.cleanup,
+    verificationStepContracts: staticVerificationStepContracts(verificationSteps),
+    limits: limitsFromPolicy(lifecycle, runtimePolicy),
+    usage: options.usage ?? { replansUsed: 0, reworksUsed: 0, continuationTurns: 0 },
+    replanPolicy: [...runtimePolicy.replanPolicy],
   });
 }
 
@@ -358,46 +376,61 @@ function repositoryRequiredEvidence(resolved: ResolvedDispatch): string[] {
   return [...new Set(steps.map((step) => step.evidenceType))].sort();
 }
 
-function configuredVerificationCapabilities(workflow: WorkflowDefinition, resolved: ResolvedDispatch): string[] {
-  const steps = normalizeVerificationPolicy([
-    ...workflow.validation.required,
-    ...(resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []),
-  ]);
-  return [...new Set(steps.flatMap((step) => [step.id, step.evidenceType]))].sort();
+type VerificationStepContract = NonNullable<WorkDagPolicyContext["verificationStepContracts"]>[number];
+
+function configuredVerificationSteps(base: WorkDagPolicyContext, resolved: ResolvedDispatch): VerificationPolicyStep[] {
+  const steps = new Map((base.verificationSteps ?? []).map((step) => [step.id, structuredClone(step)]));
+  const repositorySteps = normalizeVerificationPolicy(
+    resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [],
+  );
+  for (const step of repositorySteps) {
+    const existing = steps.get(step.id);
+    if (existing && JSON.stringify(existing) !== JSON.stringify(step)) throw new Error("VERIFICATION_POLICY_CONFLICT");
+    steps.set(step.id, structuredClone(step));
+  }
+  return [...steps.values()];
+}
+
+function configuredVerificationCapabilities(base: WorkDagPolicyContext, resolved: ResolvedDispatch): string[] {
+  return [
+    ...new Set(configuredVerificationSteps(base, resolved).flatMap((step) => [step.id, step.evidenceType])),
+  ].sort();
 }
 
 function configuredVerificationMethods(
-  workflow: WorkflowDefinition,
+  base: WorkDagPolicyContext,
   resolved: ResolvedDispatch,
 ): Array<{ stepId: string; evidenceType: string; framework: string }> {
-  return normalizeVerificationPolicy([
-    ...workflow.validation.required,
-    ...(resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []),
-  ])
+  const methods = configuredVerificationSteps(base, resolved)
     .filter((step) => step.method?.framework)
-    .map((step) => ({ stepId: step.id, evidenceType: step.evidenceType, framework: step.method!.framework }))
-    .sort(
-      (left, right) =>
-        left.evidenceType.localeCompare(right.evidenceType) ||
-        left.framework.localeCompare(right.framework) ||
-        left.stepId.localeCompare(right.stepId),
-    );
+    .map((step) => ({ stepId: step.id, evidenceType: step.evidenceType, framework: step.method!.framework }));
+  return [...new Map(methods.map((method) => [method.stepId + "|" + method.evidenceType, method])).values()].sort(
+    (left, right) =>
+      left.evidenceType.localeCompare(right.evidenceType) ||
+      left.framework.localeCompare(right.framework) ||
+      left.stepId.localeCompare(right.stepId),
+  );
 }
 
 function configuredVerificationStepContracts(
-  workflow: WorkflowDefinition,
-  resolved?: ResolvedDispatch,
-): Array<{
-  stepId: string;
-  evidenceType: string;
-  timeoutMs: number;
-  inputDigest: string;
-  method?: { framework: string };
-}> {
-  return normalizeVerificationPolicy([
-    ...workflow.validation.required,
-    ...(resolved?.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []),
-  ])
+  base: WorkDagPolicyContext,
+  resolved: ResolvedDispatch,
+): VerificationStepContract[] {
+  return configuredVerificationSteps(base, resolved)
+    .map((step) => ({
+      stepId: step.id,
+      evidenceType: step.evidenceType,
+      timeoutMs: step.timeoutMs,
+      inputDigest: stableDigest(step),
+      ...(step.method ? { method: { framework: step.method.framework } } : {}),
+    }))
+    .sort(
+      (left, right) => left.evidenceType.localeCompare(right.evidenceType) || left.stepId.localeCompare(right.stepId),
+    );
+}
+
+function staticVerificationStepContracts(steps: readonly VerificationPolicyStep[]): VerificationStepContract[] {
+  return normalizeVerificationPolicy(steps)
     .map((step) => ({
       stepId: step.id,
       evidenceType: step.evidenceType,
@@ -428,12 +461,10 @@ function preferredBackend(work: WorkItemRecord): "claude" | "codex" | undefined 
   return undefined;
 }
 
-function requiredWorkspaceAccess(workflow: WorkflowDefinition): "read-only" | "read-write" | undefined {
-  if (workflow.change?.mode === "code_change" || workflow.change?.mode === "conditional_code_change") {
-    return "read-write";
-  }
-  if (workflow.change?.mode === "readonly") return "read-only";
-  return undefined;
+function requiredWorkspaceAccess(
+  work: Pick<WorkItemRecord, "workspaceMutationAuthorization">,
+): "read-only" | "read-write" {
+  return work.workspaceMutationAuthorization === "allowed" ? "read-write" : "read-only";
 }
 
 function boundedCode(error: unknown): string {
@@ -443,14 +474,14 @@ function boundedCode(error: unknown): string {
 }
 
 function resolvedResourcePolicy(
-  workflow: WorkflowDefinition,
+  base: WorkDagPolicyContext,
   resolved: ResolvedDispatch,
   expertCapabilities: readonly string[],
   externalActionCapabilities: readonly string[],
 ): WorkDagResourcePolicyContext | null {
   const repositorySnapshot = resolved.deploymentSnapshot?.repository ?? null;
   if (!repositorySnapshot) return null;
-  const verificationCapabilities = configuredVerificationCapabilities(workflow, resolved);
+  const verificationCapabilities = configuredVerificationCapabilities(base, resolved);
   const publication = configuredPublicationCapabilities(resolved);
   const repository: WorkDagRepositoryPolicyContext = {
     repositoryId: repositorySnapshot.id,
@@ -459,9 +490,10 @@ function resolvedResourcePolicy(
       verificationPolicy: repositorySnapshot.verificationPolicy ?? null,
       publicationPolicy: repositorySnapshot.publicationPolicy ?? null,
     }),
+    verificationSteps: configuredVerificationSteps(base, resolved),
     verificationCapabilities,
-    verificationMethods: configuredVerificationMethods(workflow, resolved),
-    verificationStepContracts: configuredVerificationStepContracts(workflow, resolved),
+    verificationMethods: configuredVerificationMethods(base, resolved),
+    verificationStepContracts: configuredVerificationStepContracts(base, resolved),
     requiredEvidence: repositoryRequiredEvidence(resolved),
     publicationPermissions: publication.permissions,
   };
@@ -603,10 +635,8 @@ export class WorkDagPolicyContextResolver {
       deploymentConfigVersion: deployment.configVersion ?? 1,
     };
   }
-  resolve(
-    work: WorkItemRecord,
-    workflow: { workflowId: string; version: number; definition: WorkflowDefinition },
-  ): WorkDagPolicyContext {
+  resolve(work: WorkItemRecord, persistedContext: WorkDagPolicyContext | null): WorkDagPolicyContext {
+    if (!persistedContext) throw new Error("DAG_POLICY_CONTEXT_REQUIRED");
     const attempts = this.workStore.listAttempts(work.workItemId);
     const reworksUsed = attempts.filter(
       (attempt) => attempt.reason === "human_rework" || attempt.reason === "review_rework",
@@ -633,13 +663,22 @@ export class WorkDagPolicyContextResolver {
     }
 
     const organization = this.organizationPolicyProvider.resolve(work);
-    const base = workflowOnlyDagPolicyContext(
-      workflow.workflowId,
-      workflow.version,
-      workflow.definition,
-      usage,
-      organization,
-    );
+    const base = structuredClone(persistedContext);
+    base.usage = usage;
+    base.limits.maxReplans = work.dagRuntimePolicy.maxReplans;
+    base.replanPolicy = [...work.dagRuntimePolicy.replanPolicy];
+    base.organization = structuredClone(organization);
+    base.repository = null;
+    base.deployment = null;
+    base.resourcePolicies = {};
+    base.executorCapabilities = defaultCapabilities();
+    delete base.routingIssue;
+    base.executionConstraints = {
+      // For dynamic DAG work, only the user's typed authorization is authoritative;
+      // a legacy named policy must not grant or deny this capability.
+      workspaceMutation: work.workspaceMutationAuthorization,
+      userWorkspaceMutationAuthorization: work.workspaceMutationAuthorization,
+    };
     const requirementSnapshot =
       work.currentRequirementRevision > 0
         ? this.workStore.getRequirementSnapshot(work.workItemId, work.currentRequirementRevision)
@@ -684,9 +723,7 @@ export class WorkDagPolicyContextResolver {
           ? { deploymentId: rerunDeploymentId ?? work.requestedDeploymentId! }
           : {}),
         ...(preferredBackend(work) ? { preferredBackend: preferredBackend(work) } : {}),
-        ...(requiredWorkspaceAccess(workflow.definition)
-          ? { requiredWorkspaceAccess: requiredWorkspaceAccess(workflow.definition) }
-          : {}),
+        requiredWorkspaceAccess: requiredWorkspaceAccess(work),
       });
     let resolved: ResolvedDispatch;
     try {
@@ -699,7 +736,7 @@ export class WorkDagPolicyContextResolver {
 
     const definition = this.experts.getDefinition(resolved.expertId);
     const primaryPolicy = resolvedResourcePolicy(
-      workflow.definition,
+      base,
       resolved,
       definition.capabilities,
       this.externalActionPolicies.map((policy) => policy.capability),
@@ -721,9 +758,10 @@ export class WorkDagPolicyContextResolver {
                 selectionMode: "explicit",
                 repositoryId,
                 deploymentId: resolved.deploymentId,
+                requiredWorkspaceAccess: requiredWorkspaceAccess(work),
               });
         const resourcePolicy = resolvedResourcePolicy(
-          workflow.definition,
+          base,
           repositoryResolved,
           definition.capabilities,
           this.externalActionPolicies.map((policy) => policy.capability),
@@ -746,7 +784,7 @@ export class WorkDagPolicyContextResolver {
       repository: primaryPolicy?.repository ?? null,
       deployment: primaryPolicy?.deployment ?? null,
       executorCapabilities: primaryCapabilities,
-      verificationStepContracts: configuredVerificationStepContracts(workflow.definition, resolved),
+      verificationStepContracts: base.verificationStepContracts,
       externalActionPolicies: Object.fromEntries(
         this.externalActionPolicies
           .map((policy) => structuredClone(policy))

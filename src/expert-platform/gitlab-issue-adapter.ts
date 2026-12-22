@@ -110,11 +110,11 @@ export class GitLabIssueAdapter implements WorkSourceAdapter<
       idempotencyKey: `gitlab-issue:${identity.sourceScope}:${identity.sourceRef}`,
       title: attrs.title.trim(),
       description: sourceDescription || `GitLab Issue #${attrs.iid} has no description provided.`,
-      ...(context.mapping.workflowId ? { workflowId: context.mapping.workflowId } : {}),
       ...(context.mapping.priority === undefined ? {} : { priority: context.mapping.priority }),
       expertId: context.mapping.expertId,
       ...(context.mapping.deploymentId ? { deploymentId: context.mapping.deploymentId } : {}),
       ...(context.mapping.repositoryId ? { repositoryId: context.mapping.repositoryId } : {}),
+      workspaceMutationAuthorization: context.mapping.workspaceMutationAuthorization ?? "forbidden",
       identity,
       observation: {
         state: "active",

@@ -15,8 +15,8 @@ import {
   createExternalActionDagAdapters,
 } from "../src/expert-platform/work-dag-external-adapters.js";
 import {
+  genericDagPolicyContext,
   withExternalActionCapabilities,
-  workflowOnlyDagPolicyContext,
 } from "../src/expert-platform/work-dag-policy-context.js";
 import { validateDagProposal } from "../src/expert-platform/work-dag-policy.js";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
@@ -26,136 +26,95 @@ import {
 } from "../src/expert-platform/capability-provider.js";
 import { stableDigest } from "../src/expert-platform/work-dag.js";
 
-function externalWorkflow(store: WorkOrchestrationStore) {
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("external-only", 1, {
-    ...structuredClone(base),
-    validation: { requiredEvidence: [], required: [] },
-    review: { required: false },
-    completion: { require: ["no_unresolved_blocker"] },
-    publication: { required: false, mode: "work_branch", approvalRequired: false },
-    graph: { mode: "dynamic-dag" },
-  } as typeof base);
-  return store.getWorkflow("external-only");
-}
-
 test("validator rejects an external action capability that is not registered in pinned policy context", () => {
-  const dir = mkdtempSync(join(tmpdir(), "dag-external-policy-"));
-  try {
-    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    const workflow = externalWorkflow(store);
-    const policy = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
-    const result = validateDagProposal(
-      {
-        nodes: [
-          {
-            id: "ticket",
-            kind: "external_action",
-            capability: "ticket.create",
-            subject: null,
-            resource: "external:tickets",
-            mutates: true,
-            requirements: [],
-          },
-        ],
-        edges: [],
-      },
-      workflow.definition,
-      [],
-      { policyContext: policy },
-    );
-    assert.ok(result.codes.includes("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE"));
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const policy = genericDagPolicyContext();
+  const result = validateDagProposal(
+    {
+      nodes: [
+        {
+          id: "ticket",
+          kind: "external_action",
+          capability: "ticket.create",
+          subject: null,
+          resource: "external:tickets",
+          mutates: true,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    },
+    [],
+    { policyContext: policy },
+  );
+  assert.ok(result.codes.includes("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE"));
 });
 
 test("trusted external-action mutation metadata cannot be understated by the planner", () => {
-  const dir = mkdtempSync(join(tmpdir(), "dag-external-mutation-policy-"));
-  try {
-    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    const workflow = externalWorkflow(store);
-    const registry = new ExternalActionRegistry();
-    registry.register({
-      capability: "deploy.start",
-      mutates: true,
-      resourcePrefix: "external:prod",
-      execute: async () => ({ status: "succeeded" }),
-    });
-    const basePolicy = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
-    const policy = withExternalActionCapabilities(basePolicy, registry.listPolicies());
-    const result = validateDagProposal(
-      {
-        nodes: [
-          {
-            id: "deploy-a",
-            kind: "external_action",
-            capability: "deploy.start",
-            subject: null,
-            resource: "external:prod:a",
-            mutates: false,
-            requirements: [],
-          },
-        ],
-        edges: [],
-      },
-      workflow.definition,
-      [],
-      { policyContext: policy },
-    );
-    assert.equal(result.accepted, false);
-    assert.ok(result.codes.includes("PLAN_EXECUTOR_BEHAVIOR_MISMATCH"));
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const registry = new ExternalActionRegistry();
+  registry.register({
+    capability: "deploy.start",
+    mutates: true,
+    resourcePrefix: "external:prod",
+    execute: async () => ({ status: "succeeded" }),
+  });
+  const basePolicy = genericDagPolicyContext();
+  const policy = withExternalActionCapabilities(basePolicy, registry.listPolicies());
+  const result = validateDagProposal(
+    {
+      nodes: [
+        {
+          id: "deploy-a",
+          kind: "external_action",
+          capability: "deploy.start",
+          subject: null,
+          resource: "external:prod:a",
+          mutates: false,
+          requirements: [],
+        },
+      ],
+      edges: [],
+    },
+    [],
+    { policyContext: policy },
+  );
+  assert.equal(result.accepted, false);
+  assert.ok(result.codes.includes("PLAN_EXECUTOR_BEHAVIOR_MISMATCH"));
 });
 
 test("trusted mutating external actions on the same resource cannot run unordered", () => {
-  const dir = mkdtempSync(join(tmpdir(), "dag-external-mutation-conflict-"));
-  try {
-    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    const workflow = externalWorkflow(store);
-    const registry = new ExternalActionRegistry();
-    registry.register({
-      capability: "deploy.start",
-      mutates: true,
-      resourcePrefix: "external:prod",
-      execute: async () => ({ status: "succeeded" }),
-    });
-    const basePolicy = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
-    const policy = withExternalActionCapabilities(basePolicy, registry.listPolicies());
-    const result = validateDagProposal(
-      {
-        nodes: ["a", "b"].map((id) => ({
-          id,
-          kind: "external_action" as const,
-          capability: "deploy.start",
-          subject: null,
-          resource: "external:prod",
-          mutates: true,
-          requirements: [],
-        })),
-        edges: [],
-      },
-      workflow.definition,
-      [],
-      { policyContext: policy },
-    );
-    assert.equal(result.accepted, false);
-    assert.ok(result.codes.includes("PLAN_PARALLEL_WRITE_CONFLICT"));
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const registry = new ExternalActionRegistry();
+  registry.register({
+    capability: "deploy.start",
+    mutates: true,
+    resourcePrefix: "external:prod",
+    execute: async () => ({ status: "succeeded" }),
+  });
+  const basePolicy = genericDagPolicyContext();
+  const policy = withExternalActionCapabilities(basePolicy, registry.listPolicies());
+  const result = validateDagProposal(
+    {
+      nodes: ["a", "b"].map((id) => ({
+        id,
+        kind: "external_action" as const,
+        capability: "deploy.start",
+        subject: null,
+        resource: "external:prod",
+        mutates: true,
+        requirements: [],
+      })),
+      edges: [],
+    },
+    [],
+    { policyContext: policy },
+  );
+  assert.equal(result.accepted, false);
+  assert.ok(result.codes.includes("PLAN_PARALLEL_WRITE_CONFLICT"));
 });
 
 test("registered external action executes through normal DAG claim and reconciliation", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-external-run-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    externalWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -163,7 +122,11 @@ test("registered external action executes through normal DAG claim and reconcili
       sourceType: "mcp",
       title: "Create ticket",
       description: "create external ticket",
-      workflowId: "external-only",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     const registry = new ExternalActionRegistry();
@@ -199,7 +162,7 @@ test("registered external action executes through normal DAG claim and reconcili
     assert.equal(provider.descriptor().sideEffectClass, "external_mutation");
     assert.equal(provider.descriptor().idempotency, "reconcile_before_retry");
 
-    const basePolicy = workflowOnlyDagPolicyContext("external-only", 1, store.getWorkflow("external-only").definition);
+    const basePolicy = genericDagPolicyContext();
     const policy = withExternalActionCapabilities(basePolicy, registry.listPolicies());
     const current = store.getWorkInternal(work.workItemId);
     store.bindRequirementPolicyContext(
@@ -267,7 +230,6 @@ test("correlated external action without handler reconciliation becomes outcome-
   const dir = mkdtempSync(join(tmpdir(), "dag-external-unreconcilable-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    externalWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -275,7 +237,11 @@ test("correlated external action without handler reconciliation becomes outcome-
       sourceType: "mcp",
       title: "Deploy",
       description: "deploy with opaque external result",
-      workflowId: "external-only",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     const registry = new ExternalActionRegistry();
@@ -288,7 +254,7 @@ test("correlated external action without handler reconciliation becomes outcome-
         externalRef: "deploy:" + context.execution.idempotencyKey,
       }),
     });
-    const basePolicy = workflowOnlyDagPolicyContext("external-only", 1, store.getWorkflow("external-only").definition);
+    const basePolicy = genericDagPolicyContext();
     const policy = withExternalActionCapabilities(basePolicy, registry.listPolicies());
     const current = store.getWorkInternal(work.workItemId);
     store.bindRequirementPolicyContext(
@@ -351,7 +317,6 @@ test("unknown non-idempotent external action outcome blocks dependent mutation",
   const dir = mkdtempSync(join(tmpdir(), "dag-external-unknown-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    externalWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -359,7 +324,11 @@ test("unknown non-idempotent external action outcome blocks dependent mutation",
       sourceType: "mcp",
       title: "Deploy",
       description: "deploy then mutate",
-      workflowId: "external-only",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     const registry = new ExternalActionRegistry();
@@ -371,7 +340,7 @@ test("unknown non-idempotent external action outcome blocks dependent mutation",
         throw new DagExternalOutcomeUnknownError("deploy:unknown");
       },
     });
-    const basePolicy = workflowOnlyDagPolicyContext("external-only", 1, store.getWorkflow("external-only").definition);
+    const basePolicy = genericDagPolicyContext();
     const policy = withExternalActionCapabilities(basePolicy, registry.listPolicies());
     const current = store.getWorkInternal(work.workItemId);
     store.bindRequirementPolicyContext(

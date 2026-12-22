@@ -136,12 +136,10 @@ test("bash setup bootstraps shared runtime state with absolute custom homes and 
     assert.match(guidance, /execute the returned `followUp`/i);
     assert.match(guidance, /`followUp\.tool=wait_work`/i);
     assert.match(guidance, /`followUp\.tool=get_work`/i);
-    assert.match(guidance, /omit `workflowId` only for read-only/i);
-    assert.match(guidance, /defaults omission to `investigation`/i);
-    assert.match(guidance, /repository modification.*explicitly set a code-change workflow/i);
-    assert.match(guidance, /primary requested outcome/i);
-    assert.match(guidance, /list_workflows/i);
-    assert.match(guidance, /incidental build\/test failures.*do not change/i);
+    assert.match(guidance, /workspaceMutationAuthorization/i);
+    assert.match(guidance, /let the Planner propose the dynamic DAG/i);
+    assert.doesNotMatch(guidance, /\bworkflowId\b/i);
+    assert.doesNotMatch(guidance, /\blist_workflows\b/i);
     assert.match(guidance, /submit_work.*only when.*explicit/i);
     assert.match(guidance, /OTA.*must not.*submit_work/i);
     assert.match(guidance, /all repositories visible to the current API Token \/ Principal/i);
@@ -172,12 +170,10 @@ test("all Codex and Claude setup variants carry caller-visible repository guidan
     assert.match(source, /execute the returned .*followUp/i, relative);
     assert.match(source, /followUp\.tool=wait_work/i, relative);
     assert.match(source, /followUp\.tool=get_work/i, relative);
-    assert.match(source, /omit .*workflowId.* only for read-only/i, relative);
-    assert.match(source, /defaults omission to .*investigation/i, relative);
-    assert.match(source, /repository modification.*explicitly set a code-change workflow/i, relative);
-    assert.match(source, /primary requested outcome/i, relative);
-    assert.match(source, /list_workflows/i, relative);
-    assert.match(source, /incidental build\/test failures.*do not change/i, relative);
+    assert.match(source, /workspaceMutationAuthorization/i, relative);
+    assert.match(source, /let the Planner propose the dynamic DAG/i, relative);
+    assert.doesNotMatch(source, /\bworkflowId\b/i, relative);
+    assert.doesNotMatch(source, /\blist_workflows\b/i, relative);
     assert.match(source, /submit_work.*only when.*explicit/i, relative);
     assert.match(source, /OTA.*must not.*submit_work/i, relative);
   }

@@ -1,10 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type {
-  WorkEventActor,
-  WorkItemRecord,
-  WorkOrchestrationStore,
-  WorkflowDefinition,
-} from "./work-orchestration-store.js";
+import type { WorkEventActor, WorkItemRecord, WorkOrchestrationStore } from "./work-orchestration-store.js";
 import { subjectForResource, type DagGraph, type DagNode } from "./work-dag.js";
 import { WorkDagPlannerCoordinator, WorkDagScheduler } from "./work-dag-engine.js";
 import type { WorkDagNodeExecutionRecord, WorkDagProposalRecord } from "./work-dag-runtime.js";
@@ -15,13 +10,20 @@ import {
   DEFAULT_WORK_PROGRESS_WINDOW_MS,
   type WorkProgressPolicy,
 } from "./work-progress-diagnostics.js";
-import { DEFAULT_WORK_DAG_PLANNING_POLICY } from "./work-dag-policy.js";
 import {
   deterministicWorkspaceFailureCode,
   executorFailureDisposition,
   executorRetryDelayMs,
   safeExecutorFailureCode,
 } from "./executor-failure.js";
+import {
+  normalizeWorkDagRuntimePolicySnapshot,
+  type WorkDagReplanPolicyEntry,
+  type WorkDagRuntimePolicySnapshot,
+} from "./work-dag-runtime-policy.js";
+
+export { DEFAULT_WORK_DAG_RUNTIME_POLICY } from "./work-dag-runtime-policy.js";
+export type { WorkDagRuntimePolicySnapshot as WorkDagRuntimePolicy } from "./work-dag-runtime-policy.js";
 
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 
@@ -70,9 +72,8 @@ function failureActivatedReadyNodeId(
   );
 }
 
-function triggerAllowed(definition: WorkflowDefinition, trigger: ReplanTrigger): boolean {
+function triggerAllowed(policy: readonly WorkDagReplanPolicyEntry[], trigger: ReplanTrigger): boolean {
   if (trigger === "initial" || trigger === "deadlock") return true;
-  const policy = definition.planning?.replanPolicy ?? DEFAULT_WORK_DAG_PLANNING_POLICY.replanPolicy;
   switch (trigger) {
     case "agent_result":
       return policy.includes("always_after_agent_turn");
@@ -124,13 +125,17 @@ function semanticAgentBlocker(execution: WorkDagNodeExecutionRecord): { code: st
 
 export class WorkDagRuntime {
   private readonly ownerId = "work-dag-runtime:" + randomUUID();
+  private readonly policyOverride: WorkDagRuntimePolicySnapshot | null;
 
   constructor(
     private readonly store: WorkOrchestrationStore,
     private readonly planner: WorkDagPlannerCoordinator,
     private readonly scheduler: WorkDagScheduler,
     private readonly tasks?: ExpertTaskStore,
-  ) {}
+    policyOverride?: WorkDagRuntimePolicySnapshot,
+  ) {
+    this.policyOverride = policyOverride ? normalizeWorkDagRuntimePolicySnapshot(policyOverride) : null;
+  }
 
   /**
    * Read-only progress diagnosis over the current accepted DAG revision.
@@ -224,11 +229,8 @@ export class WorkDagRuntime {
     return { workItemId, observedAt: now, workStatus: work.status, nodes };
   }
 
-  private planningBudget(work: WorkItemRecord): number {
-    return (
-      this.store.getWorkflow(work.workflowId, work.workflowVersion).definition.planning?.maxReplans ??
-      DEFAULT_WORK_DAG_PLANNING_POLICY.maxReplans
-    );
+  private planningBudget(policy: WorkDagRuntimePolicySnapshot): number {
+    return policy.maxReplans;
   }
 
   private planningAttempts(workItemId: string): number {
@@ -322,15 +324,15 @@ export class WorkDagRuntime {
     now: number,
   ): Promise<boolean> {
     const work = this.store.getWork(workItemId, principalId, scope);
-    const workflow = this.store.getWorkflow(work.workflowId, work.workflowVersion);
+    const policy = this.policyOverride ?? work.dagRuntimePolicy;
     if (trigger === "deadlock" && !this.store.evaluateDagCompletion(workItemId).deadlocked) {
       return true;
     }
-    if (!triggerAllowed(workflow.definition, trigger)) {
+    if (!triggerAllowed(policy.replanPolicy, trigger)) {
       return this.block(workItemId, principalId, scope, "DAG_REPLAN_NOT_ALLOWED", JSON.stringify({ trigger }), now);
     }
 
-    const budget = this.planningBudget(work);
+    const budget = this.planningBudget(policy);
     if (this.planningAttempts(workItemId) >= budget) {
       return this.block(
         workItemId,
@@ -503,7 +505,7 @@ export class WorkDagRuntime {
 
   async reconcileWork(workItemId: string, principalId: string, scope: string, now = Date.now()): Promise<boolean> {
     let work = this.store.getWork(workItemId, principalId, scope);
-    const workflow = this.store.getWorkflow(work.workflowId, work.workflowVersion);
+    const policy = this.policyOverride ?? work.dagRuntimePolicy;
     if (work.orchestrationEngine !== "dynamic-dag" || TERMINAL.has(work.status)) return false;
     let manualRequest = this.store.listDagReplanRequests(workItemId).find((request) => request.state === "pending");
     if (work.status === "blocked" && !manualRequest) return false;
@@ -590,7 +592,7 @@ export class WorkDagRuntime {
       .at(-1);
     if (
       blockerResolved &&
-      triggerAllowed(workflow.definition, "blocker_resolution") &&
+      triggerAllowed(policy.replanPolicy, "blocker_resolution") &&
       (!blockerResolutionProposal || blockerResolutionProposal.createdAt < blockerResolved.createdAt)
     ) {
       if (inFlight) return false;

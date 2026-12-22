@@ -385,10 +385,10 @@ GitLab Issue Hook 与现有仓库同步 Webhook 相互独立。启用后，Hub �
 ```dotenv
 GITLAB_ISSUE_WEBHOOK_TOKEN=<与仓库Webhook不同的随机密钥>
 GITLAB_TOKEN=<Hub 使用的 GitLab API 服务账号 Token>
-GITLAB_ISSUE_PROJECT_MAPPINGS=[{"projectId":42,"triggerLabel":"skillhub-run","principalId":"gitlab-issues-bot","scope":"team","expertId":"ota","workflowId":"dynamic-dag","deploymentId":"ota-default","repositoryId":"ota-repo"}]
+GITLAB_ISSUE_PROJECT_MAPPINGS=[{"projectId":42,"triggerLabel":"skillhub-run","principalId":"gitlab-issues-bot","scope":"team","expertId":"ota","deploymentId":"ota-default","repositoryId":"ota-repo","workspaceMutationAuthorization":"forbidden"}]
 ```
 
-映射由 Hub 管理，不接受 Webhook Payload 覆盖 Principal、Expert、Workflow 或 Repository。所有项目共用 Hub 环境变量 `GITLAB_TOKEN`，Token 本身不会通过 Admin API 返回。Issue API 与 MR API 共用该 Token；MR 创建即使在未启用 Issues Adapter 时也可独立工作。Webhook 验证密钥仍独立配置，且不得与 `GITLAB_TOKEN` 相同。
+映射由 Hub 管理，不接受 Webhook Payload 覆盖 Principal、Expert、Repository 或 `workspaceMutationAuthorization`；该字段默认 `forbidden`，只有 Hub 管理员确认该 Issue 项目允许修改代码时才设为 `allowed`。不再为 Issue 选择 Workflow，WorkItem 使用 Dynamic DAG 规划。所有项目共用 Hub 环境变量 `GITLAB_TOKEN`，Token 本身不会通过 Admin API 返回。Issue API 与 MR API 共用该 Token；MR 创建即使在未启用 Issues Adapter 时也可独立工作。Webhook 验证密钥仍独立配置，且不得与 `GITLAB_TOKEN` 相同。
 
 在 GitLab 项目 Webhooks 中配置：
 

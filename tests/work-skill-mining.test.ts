@@ -347,7 +347,6 @@ test("mining is owner-scoped and rejects active or non-Dynamic-DAG WorkItems", (
         sourceType: "mcp",
         title: "Active task",
         description: "not complete",
-        workflowId: "investigation",
       },
       100,
     );

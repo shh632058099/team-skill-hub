@@ -76,8 +76,6 @@ function fixture() {
     sourceClient: "work_dag",
     workItemId: "work-1",
     workAttemptId: "attempt-1",
-    workflowId: "workflow-1",
-    workflowVersion: 1,
     problem: "Run the development node.",
     expertId: "source-expert",
     executionKind: "agent",

@@ -28,7 +28,6 @@ test("admin WorkItem runtime analytics endpoint is authenticated and exposes onl
       sourceType: "mcp",
       title: "Analytics task",
       description: "admin analytics fixture",
-      workflowId: "investigation",
     },
     100,
   );
@@ -48,7 +47,6 @@ test("admin WorkItem runtime analytics endpoint is authenticated and exposes onl
       sourceType: "mcp",
       title: "Human assisted analytics task",
       description: "explicit human review intervention",
-      workflowId: "investigation",
     },
     110,
   );
@@ -83,7 +81,6 @@ test("admin WorkItem runtime analytics endpoint is authenticated and exposes onl
       sourceType: "mcp",
       title: "Rework analytics task",
       description: "review rework analytics fixture",
-      workflowId: "investigation",
     },
     140,
   );

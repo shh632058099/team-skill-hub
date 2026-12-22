@@ -11,7 +11,7 @@ import {
   buildProviderExecutionDiagnostics,
 } from "../src/expert-platform/work-dag-output-contracts.js";
 import {
-  workflowOnlyDagPolicyContext,
+  genericDagPolicyContext,
   withExternalActionCapabilities,
 } from "../src/expert-platform/work-dag-policy-context.js";
 import { workDagRelevantPolicyDigest } from "../src/expert-platform/work-dag-policy-context.js";
@@ -33,16 +33,6 @@ const TEST_EVIDENCE_ENVIRONMENT = {
   environmentImageDigest: TEST_EXECUTION_ENVIRONMENT.imageDigest,
   environmentIdentity: TEST_EXECUTION_ENVIRONMENT.identity,
 };
-
-const workflow = {
-  lifecycle: {
-    attempt: { maxReworks: 3 },
-    continuation: { maxTurnsPerRun: 10 },
-  },
-  planning: { maxReplans: 12 },
-  change: { mode: "readonly" },
-  validation: { requiredEvidence: [], required: [] },
-} as any;
 
 function graph(): DagGraph {
   return {
@@ -134,7 +124,7 @@ function graph(): DagGraph {
 }
 
 function snapshot() {
-  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const policy = withExternalActionCapabilities(base, [
     {
       capability: "ticket.create",
@@ -154,7 +144,7 @@ function snapshot() {
       },
     ],
     requirementIds: ["user:intent:known"],
-    workflowRequiredEvidence: ["expert_result", "ctest"],
+    policyRequiredEvidence: ["expert_result", "ctest"],
   });
 }
 
@@ -230,7 +220,7 @@ test("approval requirement facts are registered as platform outputs", () => {
 });
 
 test("external action policy digest is capability and resource scoped", () => {
-  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const ticketPolicy = {
     capability: "ticket.create",
     mutates: true,
@@ -287,7 +277,7 @@ test("output contract snapshot pins built-in and explicitly registered dynamic p
 });
 
 test("conflicting Fact schemas from two registered producers are rejected", () => {
-  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const policy = withExternalActionCapabilities(base, [
     { capability: "fact.boolean", mutates: false, outputs: { facts: { "shared.result": "boolean" } } },
     { capability: "fact.string", mutates: false, outputs: { facts: { "shared.result": "string" } } },
@@ -456,7 +446,7 @@ test("repository-authorized custom verification evidence is bound to its verific
 });
 
 test("output contract snapshot pins immutable CTest Execution Contract for semantic unit-test Evidence", () => {
-  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const policyContext = {
     ...base,
     repository: {
@@ -568,7 +558,7 @@ test("legacy v1 output contract snapshots remain verifiable without execution co
 });
 
 test("provider execution diagnostics join requirement, capability, pinned contract, step and Evidence", () => {
-  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const policyContext = {
     ...base,
     repository: {
@@ -677,7 +667,7 @@ test("provider execution diagnostics join requirement, capability, pinned contra
 });
 
 test("external plugin provider and its declared outputs are pinned in the accepted DAG Execution Contract", () => {
-  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const registry = new ExternalActionRegistry();
   registry.register({
     capability: "ticket.create",
@@ -741,7 +731,7 @@ test("external plugin execution contracts keep same output key isolated to each 
       execute: async () => ({ status: "succeeded", facts: [{ key: "ticket.created", value: true }] }),
     });
   }
-  const base = workflowOnlyDagPolicyContext("dynamic", 1, workflow);
+  const base = genericDagPolicyContext({ workspaceMutationAuthorization: "forbidden" });
   const policyContext = withExternalActionCapabilities(base, registry.listPolicies());
   const graph: DagGraph = {
     nodes: [

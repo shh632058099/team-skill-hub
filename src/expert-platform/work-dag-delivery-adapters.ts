@@ -5,6 +5,7 @@ import { assertChangeRequestResultMatchesRepository } from "./git-change-request
 import type { DagDeferredExecution, WorkDagExecutionContext, WorkDagExecutorAdapter } from "./work-dag-engine.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
 import { canonicalResourceIdentity } from "./work-dag.js";
+import { approvalRequirementFactKey } from "./work-dag-requirements.js";
 
 export interface WorkDagDeliveryTarget {
   resourceKey: string;
@@ -180,8 +181,16 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
     now: number,
   ): WorkPublicationRecord | DagNodeResult {
     if (publication.state !== "prepared") return publication;
-    const workflow = this.store.getWorkflow(context.work.workflowId, context.work.workflowVersion);
-    if (workflow.definition.publication?.approvalRequired === false) {
+    const publicationApprovalKey = approvalRequirementFactKey("publish_work_branch", "publication_artifact");
+    const publicationApprovalRequired = this.store
+      .getEffectiveDagObligations(context.work.workItemId)
+      .some(
+        (obligation) =>
+          obligation.satisfaction.kind === "fact" &&
+          obligation.satisfaction.key === publicationApprovalKey &&
+          obligation.satisfaction.equals === true,
+      );
+    if (!publicationApprovalRequired) {
       return this.publications.transitionPublication(publication.publicationId, "approved", {}, now);
     }
     if (!publication.commitSha) return publication;

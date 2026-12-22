@@ -183,8 +183,6 @@ test("admin task history exposes WorkItem identity and keeps each WorkItem group
       problem: "first task in work a",
       workItemId: "work-a",
       workAttemptId: "attempt-a",
-      workflowId: "review-fix-verify",
-      workflowVersion: 1,
     });
     const b1 = store.submit({
       principalId: "alice",
@@ -193,8 +191,6 @@ test("admin task history exposes WorkItem identity and keeps each WorkItem group
       problem: "task in work b",
       workItemId: "work-b",
       workAttemptId: "attempt-b",
-      workflowId: "review-fix-verify",
-      workflowVersion: 1,
     });
     const a2 = store.submit({
       principalId: "alice",
@@ -203,8 +199,6 @@ test("admin task history exposes WorkItem identity and keeps each WorkItem group
       problem: "second task in work a",
       workItemId: "work-a",
       workAttemptId: "attempt-a",
-      workflowId: "review-fix-verify",
-      workflowVersion: 1,
     });
     const db = new DatabaseSync(file);
     db.prepare("UPDATE expert_tasks SET created_at=? WHERE task_id=?").run(1_000, a1.taskId);
@@ -982,13 +976,9 @@ test("work-linked task metadata survives and failed tasks can create a new run w
       expertId: "ota",
       workItemId: "work-1",
       workAttemptId: "attempt-1",
-      workflowId: "code-fix-default",
-      workflowVersion: 1,
     });
     assert.equal(task.workItemId, "work-1");
     assert.equal(task.workAttemptId, "attempt-1");
-    assert.equal(task.workflowId, "code-fix-default");
-    assert.equal(task.workflowVersion, 1);
 
     const firstClaim = store.claim("worker-1", 1_000, 30_000, "ota")!;
     store.fail(firstClaim, "EXECUTION_FAILED", 2_000);
@@ -1024,8 +1014,6 @@ test("successful work task can schedule a fenced continuation on the same task",
       problem: "inspect",
       workItemId: "work-1",
       workAttemptId: "attempt-1",
-      workflowId: "work-default",
-      workflowVersion: 1,
     });
     const first = store.claim("worker-a", 100, 10_000)!;
     store.complete(first, "first result", 200);
@@ -1078,8 +1066,6 @@ test("continuation can be pinned to its workspace owner worker", () => {
       problem: "inspect",
       workItemId: "work-owner",
       workAttemptId: "attempt-owner",
-      workflowId: "work-default",
-      workflowVersion: 1,
       workspaceKey: "work-owner-a1",
       environmentRevision: 1,
       environmentImage: "team-skill-hub-env:r1",
@@ -1117,8 +1103,6 @@ test("failed task retry preserves required worker affinity", () => {
       problem: "inspect",
       workItemId: "work-owner-retry",
       workAttemptId: "attempt-owner-retry",
-      workflowId: "work-default",
-      workflowVersion: 1,
       workspaceKey: "work-owner-retry-a1",
       environmentRevision: 1,
       environmentImage: "team-skill-hub-env:retry-r1",
@@ -1166,8 +1150,6 @@ test("runtime session identity survives process-level continuation and is fenced
       problem: "inspect",
       workItemId: "work-session",
       workAttemptId: "attempt-session",
-      workflowId: "work-default",
-      workflowVersion: 1,
       workspaceKey: "work-session-a1",
     });
     const sessionId = "55555555-5555-4555-8555-555555555555";
@@ -1209,8 +1191,6 @@ test("standalone expert tasks keep null work linkage", () => {
     });
     assert.equal(task.workItemId, null);
     assert.equal(task.workAttemptId, null);
-    assert.equal(task.workflowId, null);
-    assert.equal(task.workflowVersion, null);
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -1229,8 +1209,6 @@ test("task completion persists revision-bound verification results and rejects m
       problem: "verify",
       workItemId: "work-1",
       workAttemptId: "attempt-1",
-      workflowId: "verified",
-      workflowVersion: 1,
     });
     const first = store.claim("worker-a", 1_000, 30_000)!;
     const result = {
@@ -1342,8 +1320,6 @@ test("250a69b1: clean workspace verification accepts the base commit subject", (
       problem: "verify clean workspace",
       workItemId: "work-clean",
       workAttemptId: "attempt-clean",
-      workflowId: "review-fix-verify",
-      workflowVersion: 1,
     });
     const baseCommit = "a".repeat(40);
     const summary = {
@@ -1394,8 +1370,6 @@ test("task completion persists workspace change summary and validates verificati
       problem: "modify fixture",
       workItemId: "work-write",
       workAttemptId: "attempt-write",
-      workflowId: "write-flow",
-      workflowVersion: 1,
     });
     const summary = {
       baseCommit: "a".repeat(40),

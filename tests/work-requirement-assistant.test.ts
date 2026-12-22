@@ -28,7 +28,6 @@ function createWork(store: WorkOrchestrationStore) {
     sourceType: "admin",
     title: "Design the feature",
     description: "A simple task",
-    workflowId: "investigation",
   });
   const snapshot = store.ensureRequirementSnapshot(work.workItemId, 10);
   const draft = store.createWorkDesignDraft(

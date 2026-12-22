@@ -78,27 +78,10 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.match(html, /Work Items/);
     assert.match(html, /id="workItems"/);
     assert.match(html, /Source Observations/);
-    assert.match(html, /策略模板/);
-    assert.match(html, /id="workflows"/);
-    assert.match(html, /所有新 Work 统一使用 Dynamic DAG/);
-    assert.match(html, /策略模板只为 Requirement/);
-    assert.match(html, /Deployment\/Worker capability/);
-    assert.match(html, /\/admin\/api\/workflows/);
+    assert.doesNotMatch(html, /id="workflows"|admin\/api\/workflows|策略模板只为/);
     const workflowsResponse = await fetch(base + "/admin/api/workflows");
     assert.equal(workflowsResponse.status, 200);
-    const workflowsBody = (await workflowsResponse.json()) as {
-      workflows: Array<{ workflowId: string; version: number }>;
-    };
-    assert.ok(
-      workflowsBody.workflows.some((workflow) => workflow.workflowId === "code-fix-default" && workflow.version === 1),
-    );
-    const workflowDetailResponse = await fetch(base + "/admin/api/workflows/code-fix-default/1");
-    assert.equal(workflowDetailResponse.status, 200);
-    const workflowDetailBody = (await workflowDetailResponse.json()) as {
-      workflow: { workflowId: string; version: number };
-    };
-    assert.equal(workflowDetailBody.workflow.workflowId, "code-fix-default");
-    assert.equal(workflowDetailBody.workflow.version, 1);
+    assert.match(workflowsResponse.headers.get("content-type") ?? "", /text\/html/);
     assert.match(html, /id="workPage"/);
     assert.match(html, /id="workRerun"/);
     assert.match(html, /id="workRerunDeployment"/);
@@ -143,11 +126,6 @@ test("Admin expert configuration UI manages definitions and execution configurat
     assert.match(html, /id="workDagWaitRows"/);
     assert.match(html, /id="workDagLateResultRows"/);
     assert.match(html, /id="workDagAuditDecisionRows"/);
-    assert.match(html, /预置模板/);
-    assert.match(html, /最大 WorkAttempt/);
-    assert.match(html, /验证步骤/);
-    assert.match(html, /从表单更新 JSON/);
-    assert.match(html, /由 Deployment \/ Worker capability 决定/);
     assert.match(html, /执行权限/);
     assert.match(html, /Workspace 可写/);
     assert.match(html, /实际 Runtime Profile/);
@@ -940,6 +918,9 @@ test("Admin expert configuration UI manages definitions and execution configurat
       deploymentId: "ota-from-url",
       repositoryId: urlDeploymentBody.deployment.repositoryIds[0],
     });
+    // Keep the server's periodic DAG reconciler from racing the admin rerun
+    // assertions on this otherwise-unclaimed sample WorkItem.
+    workStore.transitionWork(rerunWork.workItemId, "team-a", "org", rerunWork.stateRevision, "blocked");
     workStore.close();
 
     const workListResponse = await fetch(base + "/admin/api/work-items?q=" + encodeURIComponent(adminWork.workItemId));
@@ -975,16 +956,25 @@ test("Admin expert configuration UI manages definitions and execution configurat
     const rerunDetailAfterInvalidDeployment = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId);
     assert.equal(rerunDetailAfterInvalidDeployment.status, 200);
     const rerunDetailAfterInvalidDeploymentBody = await rerunDetailAfterInvalidDeployment.json();
-    const rerunResponse = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId + "/rerun", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        expectedRevision: rerunDetailAfterInvalidDeploymentBody.work.stateRevision,
-        reason: "test rerun",
-        deploymentId: "ota-from-url-alt",
-      }),
-    });
-    const rerunResponseText = await rerunResponse.text();
+    let rerunWorkRevision = rerunDetailAfterInvalidDeploymentBody.work.stateRevision;
+    let rerunResponse: Response | null = null;
+    let rerunResponseText = "";
+    for (let retry = 0; retry < 3; retry++) {
+      rerunResponse = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId + "/rerun", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          expectedRevision: rerunWorkRevision,
+          reason: "test rerun",
+          deploymentId: "ota-from-url-alt",
+        }),
+      });
+      rerunResponseText = await rerunResponse.clone().text();
+      if (rerunResponse.status !== 409 || JSON.parse(rerunResponseText).error !== "STALE_WORK_REVISION") break;
+      const latestWorkDetail = await fetch(base + "/admin/api/work-items/" + rerunWork.workItemId);
+      rerunWorkRevision = (await latestWorkDetail.json()).work.stateRevision;
+    }
+    assert.ok(rerunResponse);
     assert.equal(rerunResponse.status, 200, rerunResponseText);
     const rerunResponseBody = JSON.parse(rerunResponseText);
     assert.equal(rerunResponseBody.work.workItemId, rerunWork.workItemId);
@@ -1243,11 +1233,6 @@ test("expert task detail UI displays persisted source session and client", () =>
   assert.match(ADMIN_EXPERTS_HTML, /renderChangeRequest/);
   assert.match(ADMIN_EXPERTS_HTML, /GitHub PR/);
   assert.match(ADMIN_EXPERTS_HTML, /GitLab MR/);
-  assert.match(ADMIN_EXPERTS_HTML, /workflowHistoryRows/);
-  assert.match(ADMIN_EXPERTS_HTML, /版本历史/);
-  assert.match(ADMIN_EXPERTS_HTML, /当前使用/);
-  assert.match(ADMIN_EXPERTS_HTML, /详情 \/ 历史/);
-  assert.match(ADMIN_EXPERTS_HTML, /workflowVersionGroups/);
   assert.match(ADMIN_EXPERTS_HTML, /source_session_id/);
   assert.match(ADMIN_EXPERTS_HTML, /source_client/);
 });

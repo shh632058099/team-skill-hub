@@ -51,8 +51,6 @@ test("rotation is atomic, bounded, and only occurs with measured pressure at aut
       problem: "inspect",
       workItemId: "work",
       workAttemptId: "attempt",
-      workflowId: "workflow",
-      workflowVersion: 1,
     });
     const first = store.claim("worker-a", 100, 1000)!;
     store.recordSessionContextObservation(first, { usedTokens: 950, contextWindowTokens: 1000 }, 150);

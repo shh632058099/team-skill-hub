@@ -9,50 +9,17 @@ import { WorkDagPlannerCoordinator, type WorkDagPlannerContext } from "../src/ex
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 
 function context(overrides: Partial<WorkDagPlannerContext> = {}): WorkDagPlannerContext {
-  const workflow: any = {
-    workflowId: "dynamic",
-    version: 1,
-    definition: {
-      lifecycle: {
-        attempt: { maxWorkAttempts: 3, maxReworks: 2 },
-        continuation: { maxTurnsPerRun: 10 },
-        retry: { failure: { enabled: true, maxRunsPerWorkAttempt: 2, initialBackoffMs: 1, maxBackoffMs: 2 } },
-        blocked: { timeoutPolicy: "manual" },
-      },
-      execution: { workspace: { strategy: "isolated", reuseOnContinuation: true, cleanup: "on_terminal" } },
-      validation: { requiredEvidence: ["expert_result", "unit_test"], required: [] },
-      review: { required: true },
-      change: { mode: "code_change", delivery: "merge_request" },
-      publication: { required: true, mode: "work_branch", approvalRequired: true },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-          "required_approvals_approved",
-          "publication_succeeded",
-          "change_request_created",
-        ],
-        requiredApprovals: [{ scope: "publish_work_branch", subjectType: "publication_artifact" }],
-      },
-      graph: { mode: "dynamic-dag" },
-    },
-    createdAt: 1,
-  };
   return {
     work: {
       workItemId: "w",
       title: "t",
       status: "running",
-      workflowId: "dynamic",
-      workflowVersion: 1,
+      workspaceMutationAuthorization: "forbidden",
       currentSubjectRevision: null,
       repositoryId: "repo",
       activeWorkAttemptId: null,
       sourceEventResource: null,
     },
-    workflow,
     requirementSnapshot: {
       workItemId: "w",
       revision: 1,
@@ -71,8 +38,6 @@ function context(overrides: Partial<WorkDagPlannerContext> = {}): WorkDagPlanner
       createdAt: 1,
     },
     policyContext: {
-      workflowRef: "dynamic@1",
-      workflowDigest: "workflow",
       organization: {
         ref: "organization:default@1",
         digest: "org",
@@ -164,23 +129,18 @@ test("stats-only repository analysis plans one read-only Agent and never invents
       sourceType: "mcp",
       title: "Count repository files and lines",
       description: "Count the source files and total lines in the OTA repository. This is a read-only statistics task.",
-      workflowId: "investigation",
       repositoryId: "repo-ota",
     });
     store.ensureRequirementSnapshot(work.workItemId, 1);
-    const workflow = store.getWorkflow("investigation");
     const requirementSnapshot = store.getRequirementSnapshot(work.workItemId);
-    assert.equal(workflow.definition.change?.mode, "readonly");
+    assert.equal(work.workspaceMutationAuthorization, "forbidden");
     const baseContext = context();
     const input = context({
       work: {
         ...baseContext.work,
         workItemId: work.workItemId,
-        workflowId: workflow.workflowId,
-        workflowVersion: workflow.version,
         repositoryId: "repo-ota",
       },
-      workflow,
       requirementSnapshot,
       obligations: [],
       executions: [],
@@ -204,11 +164,6 @@ test("stats-only repository analysis plans one read-only Agent and never invents
 
 test("127f7e47: unconditional ctest remains planned when the conditional code-change fast path sees no workspace mutation", async () => {
   const base = context();
-  const workflow = structuredClone(base.workflow);
-  workflow.definition.change = { mode: "conditional_code_change" };
-  workflow.definition.review = { required: true };
-  workflow.definition.validation = { requiredEvidence: ["build", "unit_test"], required: [] };
-  workflow.definition.publication = { required: true, mode: "work_branch", approvalRequired: false };
   const ctestRequirement = {
     id: "user:ctest",
     source: "user" as const,
@@ -225,7 +180,6 @@ test("127f7e47: unconditional ctest remains planned when the conditional code-ch
   };
   const input = context({
     work: { ...base.work, currentSubjectRevision: "base-commit" },
-    workflow,
     requirementSnapshot: {
       ...base.requirementSnapshot,
       originalRequest: "Review first, run ctest unconditionally, and publish only if code changes",
@@ -259,6 +213,37 @@ test("127f7e47: unconditional ctest remains planned when the conditional code-ch
   );
 });
 
+test("typed conditional obligations select review-first without mutation authorization", async () => {
+  const base = context();
+  const input = context({
+    work: { ...base.work, workspaceMutationAuthorization: "forbidden" },
+    obligations: [
+      {
+        id: "review-required",
+        condition: { kind: "always" },
+        satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+      },
+      {
+        id: "build-if-changed",
+        condition: { kind: "fact", key: "workspace.changed", equals: true },
+        satisfaction: { kind: "evidence", type: "build" },
+      },
+    ],
+    runtime: { ...base.runtime, facts: {}, evidence: [] },
+  });
+
+  const graph = await new WorkDagSeedPlanner().propose(input, "initial");
+  assert.equal(
+    graph.nodes[0]?.kind,
+    "review",
+    "the typed conditional gate should select review-first even if obsolete Workflow mode disagrees",
+  );
+  assert.equal(
+    graph.nodes.some((node) => node.kind === "agent" && node.mutates),
+    false,
+  );
+});
+
 test("planner resolves an unknown condition even when its satisfaction is already true", async () => {
   const obligations = [
     {
@@ -282,41 +267,64 @@ test("planner resolves an unknown condition even when its satisfaction is alread
   );
 });
 
-test("all built-in semantic Workflow policies use the same generic seed planner and validator", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "dag-semantic-workflows-"));
+test("representative runtime policies use the same generic seed planner and validator", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-semantic-policies-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
     const planner = new WorkDagSeedPlanner();
-
     const coordinator = new WorkDagPlannerCoordinator(store, planner);
-    const workflowIds = [
-      "code-fix-default",
-      "investigation",
-      "code-review",
-      "bug-fix",
-      "build-fix",
-      "feature-change",
-      "refactor",
-      "release-change",
-      "test-improvement",
-      "review-fix-verify",
+    const profiles = [
+      {
+        id: "readonly-analysis",
+        workspaceMutationAuthorization: "forbidden" as const,
+        policy: undefined,
+      },
+      {
+        id: "code-change-with-review",
+        workspaceMutationAuthorization: "allowed" as const,
+        policy: {
+          requiredEvidence: ["expert_result", "build", "unit_test"],
+          reviewRequired: true,
+        },
+      },
+      {
+        id: "conditional-change-with-delivery",
+        workspaceMutationAuthorization: "allowed" as const,
+        policy: {
+          requiredEvidence: ["build", "unit_test"],
+          reviewRequired: true,
+          conditionalOnWorkspaceChange: true,
+          publication: { required: true, approvalRequired: false },
+          changeRequestRequired: true,
+        },
+      },
+      {
+        id: "approval-gated-publication",
+        workspaceMutationAuthorization: "allowed" as const,
+        policy: {
+          requiredEvidence: ["unit_test"],
+          reviewRequired: true,
+          publication: { required: true, approvalRequired: true },
+        },
+      },
     ];
-    for (const workflowId of workflowIds) {
+    for (const profile of profiles) {
       const work = store.createOrReuseWork({
         principalId: "alice",
         scope: "team",
-        idempotencyKey: "semantic:" + workflowId,
+        idempotencyKey: "semantic:" + profile.id,
         sourceType: "test",
-        title: workflowId,
-        description: "Execute " + workflowId + " according to its policy",
-        workflowId,
+        title: profile.id,
+        description: "Execute " + profile.id + " according to its policy",
+        workspaceMutationAuthorization: profile.workspaceMutationAuthorization,
+        ...(profile.policy ? { policy: profile.policy } : {}),
       });
       store.ensureRequirementSnapshot(work.workItemId);
       const proposal = await coordinator.replan(work.workItemId, "alice", "team", "initial");
-      assert.ok(proposal, workflowId + " must produce a planner proposal");
-      assert.equal(proposal!.status, "accepted", workflowId + " must be accepted by the common policy validator");
+      assert.ok(proposal, profile.id + " must produce a planner proposal");
+      assert.equal(proposal!.status, "accepted", profile.id + " must be accepted by the common policy validator");
       const revision = store.getDagRevision(work.workItemId, proposal!.acceptedRevision!);
-      assert.ok(revision.graph.nodes.length > 0, workflowId + " must produce a non-empty initial DAG");
+      assert.ok(revision.graph.nodes.length > 0, profile.id + " must produce a non-empty initial DAG");
     }
   } finally {
     store.close();
@@ -330,13 +338,7 @@ test("code-change seed agent is explicitly scoped as code_change before downstre
   const graph = await planner.propose(
     {
       ...base,
-      workflow: {
-        ...base.workflow,
-        definition: {
-          ...structuredClone(base.workflow.definition),
-          change: { mode: "code_change", delivery: "merge_request" },
-        },
-      } as any,
+      work: { ...base.work, workspaceMutationAuthorization: "allowed" },
     },
     "initial",
   );
@@ -390,7 +392,10 @@ test("conditional delivery does not turn an unconditional code change into revie
       satisfaction: { kind: "fact", key: "change_request.created", equals: true },
     },
   ];
-  const graph = await planner.propose(context({ obligations }), "initial");
+  const graph = await planner.propose(
+    context({ obligations, work: { ...base.work, workspaceMutationAuthorization: "allowed" } }),
+    "initial",
+  );
   assert.deepEqual(
     graph.nodes.map((node) => [node.kind, node.capability, node.mutates]),
     [["agent", "code_change", true]],
@@ -400,13 +405,6 @@ test("conditional delivery does not turn an unconditional code change into revie
 test("seed planner derives conditional mutation from obligations instead of workflow change mode", async () => {
   const planner = new WorkDagSeedPlanner();
   const base = context();
-  const workflow: any = {
-    ...base.workflow,
-    definition: {
-      ...structuredClone(base.workflow.definition),
-      change: { mode: "readonly" },
-    },
-  };
   const obligations: any = [
     {
       id: "review",
@@ -425,7 +423,7 @@ test("seed planner derives conditional mutation from obligations instead of work
     },
   ];
 
-  const initial = await planner.propose(context({ workflow, obligations }), "initial");
+  const initial = await planner.propose(context({ obligations }), "initial");
   assert.deepEqual(
     initial.nodes.map((node) => [node.kind, node.capability, node.mutates]),
     [["review", "review", false]],
@@ -433,9 +431,13 @@ test("seed planner derives conditional mutation from obligations instead of work
 
   const repair = await planner.propose(
     context({
-      workflow,
       obligations,
-      work: { ...base.work, status: "rework", currentSubjectRevision: "workspace:s1" },
+      work: {
+        ...base.work,
+        status: "rework",
+        workspaceMutationAuthorization: "allowed",
+        currentSubjectRevision: "workspace:s1",
+      },
       runtime: {
         subject: "workspace:s1",
         facts: { "review.rework": true, "workspace.changed": false },
@@ -451,18 +453,27 @@ test("seed planner derives conditional mutation from obligations instead of work
     repair.nodes.map((node) => [node.kind, node.capability, node.mutates]),
     [["agent", "repair", true]],
   );
+
+  const unauthorizedRepair = await planner.propose(
+    context({
+      obligations,
+      work: { ...base.work, status: "rework", currentSubjectRevision: "workspace:s1" },
+      runtime: {
+        subject: "workspace:s1",
+        facts: { "review.rework": true, "workspace.changed": false },
+        evidence: [],
+        artifacts: [],
+        blockers: [],
+        cancelled: false,
+      },
+    }),
+    "review_rework",
+  );
+  assert.equal(unauthorizedRepair.nodes[0]?.mutates, false);
 });
 
 test("conditional code-change stays review-first when build and unit are unconditional", async () => {
   const planner = new WorkDagSeedPlanner();
-  const base = context();
-  const workflow: any = {
-    ...base.workflow,
-    definition: {
-      ...structuredClone(base.workflow.definition),
-      change: { mode: "conditional_code_change", delivery: "merge_request" },
-    },
-  };
   const obligations: any = [
     {
       id: "review",
@@ -491,7 +502,7 @@ test("conditional code-change stays review-first when build and unit are uncondi
     },
   ];
 
-  const graph = await planner.propose(context({ workflow, obligations }), "initial");
+  const graph = await planner.propose(context({ obligations }), "initial");
   assert.deepEqual(
     graph.nodes.map((node) => [node.kind, node.capability, node.mutates]),
     [["review", "review", false]],
@@ -501,27 +512,6 @@ test("conditional code-change stays review-first when build and unit are uncondi
 test("conditional code-change seed plan reviews first, repairs only after rework, then verifies changed work", async () => {
   const planner = new WorkDagSeedPlanner();
   const base = context();
-  const workflow: any = {
-    ...base.workflow,
-    definition: {
-      ...structuredClone(base.workflow.definition),
-      change: { mode: "conditional_code_change", delivery: "merge_request" },
-      validation: { requiredEvidence: ["build", "unit_test"], required: [] },
-      review: { required: true, reviewerExpertId: "ota" },
-      publication: { required: true, mode: "work_branch", approvalRequired: false },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-          "publication_succeeded",
-          "change_request_created",
-        ],
-      },
-      planning: { maxReplans: 10, replanPolicy: ["on_failure", "on_review_rework", "always_after_agent_turn"] },
-    },
-  };
   const obligations: any = [
     {
       id: "attempt",
@@ -554,7 +544,7 @@ test("conditional code-change seed plan reviews first, repairs only after rework
       satisfaction: { kind: "fact", key: "change_request.created", equals: true },
     },
   ];
-  const initial = await planner.propose(context({ workflow, obligations }), "initial");
+  const initial = await planner.propose(context({ obligations }), "initial");
   assert.deepEqual(
     initial.nodes.map((node) => [node.kind, node.capability, node.mutates]),
     [["review", "review", false]],
@@ -562,9 +552,13 @@ test("conditional code-change seed plan reviews first, repairs only after rework
 
   const repair = await planner.propose(
     context({
-      workflow,
       obligations,
-      work: { ...base.work, status: "rework", currentSubjectRevision: "a".repeat(40) },
+      work: {
+        ...base.work,
+        status: "rework",
+        workspaceMutationAuthorization: "allowed",
+        currentSubjectRevision: "a".repeat(40),
+      },
       runtime: {
         subject: "a".repeat(40),
         facts: { "review.rework": true, "workspace.changed": false },
@@ -583,7 +577,6 @@ test("conditional code-change seed plan reviews first, repairs only after rework
 
   const changed = await planner.propose(
     context({
-      workflow,
       obligations,
       work: { ...base.work, status: "running", currentSubjectRevision: "workspace:s2", activeWorkAttemptId: "a2" },
       runtime: {
@@ -650,22 +643,8 @@ test("seed planner replans after agent subject discovery before binding downstre
 
 test("seed planner never treats a free-form Work intent as an empty plan, while typed verification-only stays agent-free", async () => {
   const planner = new WorkDagSeedPlanner();
-  const base = context();
-  const minimalWorkflow: any = {
-    ...base.workflow,
-    definition: {
-      ...structuredClone(base.workflow.definition),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      change: { mode: "readonly" },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      planning: { maxReplans: 5, replanPolicy: ["always_after_agent_turn", "on_failure", "on_user_update"] },
-    },
-  };
   const freeForm = await planner.propose(
     context({
-      workflow: minimalWorkflow,
       obligations: [
         { id: "policy:no_unresolved_blocker", condition: { kind: "always" }, satisfaction: { kind: "no_blocker" } },
       ] as any,
@@ -679,10 +658,6 @@ test("seed planner never treats a free-form Work intent as an empty plan, while 
 
   const verificationOnly = await planner.propose(
     context({
-      workflow: {
-        ...minimalWorkflow,
-        definition: { ...minimalWorkflow.definition, validation: { requiredEvidence: ["unit_test"], required: [] } },
-      },
       obligations: [
         { id: "policy:no_unresolved_blocker", condition: { kind: "always" }, satisfaction: { kind: "no_blocker" } },
         { id: "unit", condition: { kind: "always" }, satisfaction: { kind: "evidence", type: "unit_test" } },
@@ -890,7 +865,6 @@ test("coordinator excludes repository guidance when routing policy lacks authori
       sourceType: "test",
       title: "Inspect",
       description: "Inspect only",
-      workflowId: "investigation",
       repositoryId: "raw-repo",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -916,7 +890,6 @@ test("coordinator persists exact guidance on proposal and accepted revision with
       sourceType: "test",
       title: "Inspect",
       description: "Inspect only",
-      workflowId: "investigation",
     });
     store.ensureRequirementSnapshot(work.workItemId);
     const coordinator = new WorkDagPlannerCoordinator(store, new WorkDagSeedPlanner());
@@ -1061,6 +1034,9 @@ test("planner treats RequirementSnapshot as the sole durable user-intent source"
     "manual",
   );
   assert.equal(Object.hasOwn(payload?.work as object, "description"), false);
+  assert.equal(Object.hasOwn(payload ?? {}, "workflow"), false);
+  assert.equal(Object.hasOwn(payload?.work as object, "workflowId"), false);
+  assert.equal(Object.hasOwn(payload?.work as object, "workflowVersion"), false);
   assert.equal((payload?.requirementSnapshot as any).originalRequest, "Durable resolved request");
 });
 
@@ -1071,17 +1047,6 @@ test("seed planner uses durable snapshot intent even if raw Work description is 
     {
       ...base,
       work: { ...base.work, description: "" } as any,
-      workflow: {
-        ...base.workflow,
-        definition: {
-          ...structuredClone(base.workflow.definition),
-          validation: { requiredEvidence: [], required: [] },
-          review: { required: false },
-          change: { mode: "readonly" },
-          publication: { required: false, mode: "work_branch", approvalRequired: false },
-          completion: { require: ["no_unresolved_blocker"] },
-        },
-      } as any,
       requirementSnapshot: {
         ...base.requirementSnapshot,
         originalRequest: "Investigate why startup is slow",

@@ -298,6 +298,24 @@ export async function cleanupSupersededTaskContainers(claim: Pick<Claim, "taskId
   return removed;
 }
 
+export function classifyPermissionDeniedFailure(message: string): { code: string; message: string } | null {
+  const text = message.trim();
+  if (!text) return null;
+  if (/\bWORKSPACE_MUTATION_NOT_AUTHORIZED\b/.test(text)) {
+    return { code: "WORKSPACE_MUTATION_NOT_AUTHORIZED", message: text };
+  }
+  if (/\bWORKSPACE_WRITE_PERMISSION_DENIED\b/.test(text)) {
+    return { code: "WORKSPACE_WRITE_PERMISSION_DENIED", message: text };
+  }
+  if (/\bEROFS\b|read-only file system|cannot write[^.\n]{0,80}read-only|workspace is mounted read-only/i.test(text)) {
+    return { code: "WORKSPACE_WRITE_PERMISSION_DENIED", message: text };
+  }
+  if (/\b(?:AGENT_BLOCKED|AGENT_FAILED):PERMISSION_DENIED\b|\bPERMISSION_DENIED\b/.test(text)) {
+    return { code: "PERMISSION_DENIED", message: text };
+  }
+  return null;
+}
+
 export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
   const runProcess = options.runProcess ?? runAgentProcess;
   return async (
@@ -908,10 +926,22 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           result = rawResult;
         }
       } catch (error) {
-        const code =
-          error instanceof Error ? (safeExecutorFailureCode(error.message) ?? "EXECUTION_FAILED") : "EXECUTION_FAILED";
+        const rawMessage = error instanceof Error ? error.message : String(error ?? "");
+        const permissionDenied = workspaceAccess === "read-only" ? classifyPermissionDeniedFailure(rawMessage) : null;
+        const code = permissionDenied
+          ? permissionDenied.code
+          : error instanceof Error
+            ? (safeExecutorFailureCode(error.message) ?? "EXECUTION_FAILED")
+            : "EXECUTION_FAILED";
         await report(`${backend}.failed`, code);
         await report("container.failed", code);
+        if (permissionDenied) {
+          throw new ExecutorFailureError(permissionDenied.code, {
+            errorCode: permissionDenied.code,
+            backend,
+            message: permissionDenied.message,
+          });
+        }
         throw error;
       }
       if (streaming) {

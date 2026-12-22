@@ -121,22 +121,17 @@ test("provider-neutral source ingestion owns Work creation and observation recon
 test("durable source observation automatically signals a matching source-event DAG wait", async () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("investigation").definition;
-    f.work.putWorkflow("source-event-wait", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      change: { mode: "readonly" },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const sourceWaitAdapter: WorkSourceAdapter<DemoSubmit, DemoSignal, DemoContext> = {
       ...adapter,
       normalizeSubmission(input, context, now) {
         return {
           ...adapter.normalizeSubmission(input, context, now),
-          workflowId: "source-event-wait",
+          workspaceMutationAuthorization: "forbidden",
+          policy: {
+            requiredEvidence: [],
+            reviewRequired: false,
+            publication: { required: false, approvalRequired: false },
+          },
         };
       },
     };

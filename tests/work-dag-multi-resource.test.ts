@@ -15,8 +15,9 @@ import {
 import { WorkDagRuntime } from "../src/expert-platform/work-dag-runtime-service.js";
 import {
   WorkDagPolicyContextResolver,
-  workflowOnlyDagPolicyContext,
+  genericDagPolicyContext,
 } from "../src/expert-platform/work-dag-policy-context.js";
+import type { WorkPolicyInput } from "../src/expert-platform/work-dag-runtime-policy.js";
 import { createExpertTaskDagAdapters } from "../src/expert-platform/work-dag-expert-adapters.js";
 import { validateDagProposal } from "../src/expert-platform/work-dag-policy.js";
 import { workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
@@ -35,8 +36,11 @@ function permissiveResourcePolicyContext(
   options: { repositoryPolicyDigests?: Record<string, string>; organizationDigest?: string } = {},
 ) {
   const work = store.getWorkInternal(workItemId);
-  const workflow = store.getWorkflow(work.workflowId, work.workflowVersion);
-  const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+  const base = genericDagPolicyContext({
+    workspaceMutationAuthorization: work.workspaceMutationAuthorization,
+    lifecyclePolicy: work.lifecyclePolicy,
+    dagRuntimePolicy: work.dagRuntimePolicy,
+  });
   const wildcardCapabilities = {
     agent: ["*"],
     verification: ["*"],
@@ -184,45 +188,22 @@ function evidenceEnvironmentFields(binding: ResourceEnvironmentBinding) {
   };
 }
 
-function writableWorkflow(store: WorkOrchestrationStore) {
-  const base = store.getWorkflow("investigation").definition;
-  const definition = {
-    ...structuredClone(base),
-    change: { mode: "conditional_code_change" as const },
-    validation: { requiredEvidence: ["expert_result", "build", "unit_test"], required: [] },
-    review: { required: true },
-    publication: { required: false, mode: "work_branch" as const, approvalRequired: false },
-    completion: {
-      require: [
-        "latest_work_attempt_succeeded",
-        "required_evidence_passed",
-        "no_unresolved_blocker",
-        "review_accepted",
-      ] as const,
-    },
-    planning: {
-      maxReplans: 12,
-      replanPolicy: ["always_after_agent_turn", "on_failure", "manual"] as const,
-    },
-    graph: { mode: "dynamic-dag" as const },
-  };
-  store.putWorkflow("multi-repo-write", 1, definition as any);
-  return store.getWorkflow("multi-repo-write").definition;
-}
+const WRITABLE_POLICY: WorkPolicyInput = {
+  requiredEvidence: ["expert_result", "build", "unit_test"],
+  reviewRequired: true,
+  conditionalOnWorkspaceChange: true,
+  publication: { required: false, approvalRequired: false },
+  dagRuntimePolicy: {
+    maxReplans: 12,
+    replanPolicy: ["always_after_agent_turn", "on_failure", "manual"],
+  },
+};
 
-function multiResourceVerificationWorkflow(store: WorkOrchestrationStore) {
-  const base = store.getWorkflow("investigation").definition;
-  store.putWorkflow("multi-resource-verify", 1, {
-    ...structuredClone(base),
-    change: { mode: "readonly" },
-    validation: { requiredEvidence: ["build"], required: [] },
-    review: { required: false },
-    publication: { required: false, mode: "work_branch", approvalRequired: false },
-    completion: { require: ["required_evidence_passed", "no_unresolved_blocker"] },
-    graph: { mode: "dynamic-dag" },
-  } as typeof base);
-  return store.getWorkflow("multi-resource-verify").definition;
-}
+const MULTI_RESOURCE_VERIFY_POLICY: WorkPolicyInput = {
+  requiredEvidence: ["build"],
+  reviewRequired: false,
+  publication: { required: false, approvalRequired: false },
+};
 
 test("one WorkAttempt owns independent durable workspaces for multiple repository resources", () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-multi-workspace-"));
@@ -235,7 +216,6 @@ test("one WorkAttempt owns independent durable workspaces for multiple repositor
       sourceType: "mcp",
       title: "multi",
       description: "change two repositories",
-      workflowId: "investigation",
       repositoryId: "repo-a",
     });
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team", work.stateRevision, {
@@ -281,36 +261,29 @@ test("one WorkAttempt owns independent durable workspaces for multiple repositor
 });
 
 test("validator permits unordered writes to distinct repository resources but still rejects same-resource writes", () => {
-  const dir = mkdtempSync(join(tmpdir(), "dag-multi-resource-policy-"));
-  try {
-    const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    const workflow = writableWorkflow(store);
-    const left = {
-      id: "left",
-      kind: "agent" as const,
-      capability: "repair",
-      subject: null,
-      resource: "repo:repo-a",
-      mutates: true,
-      requirements: [],
-    };
-    const right = { ...left, id: "right", resource: "repo:repo-b" };
-    assert.equal(
-      validateDagProposal({ nodes: [left, right], edges: [] }, workflow, []).codes.includes(
-        "PLAN_WORKSPACE_WRITE_NOT_ALLOWED",
-      ),
-      false,
-    );
-    const same = { ...right, resource: "repo:repo-a" };
-    assert.ok(
-      validateDagProposal({ nodes: [left, same], edges: [] }, workflow, []).codes.includes(
-        "PLAN_PARALLEL_WRITE_CONFLICT",
-      ),
-    );
-    store.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+  const policyContext = genericDagPolicyContext({ workspaceMutationAuthorization: "allowed" });
+  const left = {
+    id: "left",
+    kind: "agent" as const,
+    capability: "repair",
+    subject: null,
+    resource: "repo:repo-a",
+    mutates: true,
+    requirements: [],
+  };
+  const right = { ...left, id: "right", resource: "repo:repo-b" };
+  assert.equal(
+    validateDagProposal({ nodes: [left, right], edges: [] }, [], { policyContext }).codes.includes(
+      "PLAN_WORKSPACE_WRITE_NOT_ALLOWED",
+    ),
+    false,
+  );
+  const same = { ...right, resource: "repo:repo-a" };
+  assert.ok(
+    validateDagProposal({ nodes: [left, same], edges: [] }, [], { policyContext }).codes.includes(
+      "PLAN_PARALLEL_WRITE_CONFLICT",
+    ),
+  );
 });
 
 test("integration join waits for both repository branches", async () => {
@@ -381,7 +354,6 @@ test("adding a secondary repository preserves the legacy primary workspace subje
   const dir = mkdtempSync(join(tmpdir(), "dag-primary-subject-backfill-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    multiResourceVerificationWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -389,7 +361,7 @@ test("adding a secondary repository preserves the legacy primary workspace subje
       sourceType: "mcp",
       title: "multi",
       description: "verify two repositories",
-      workflowId: "multi-resource-verify",
+      policy: MULTI_RESOURCE_VERIFY_POLICY,
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -411,7 +383,6 @@ test("resource subjects isolate evidence staleness across repositories", () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-resource-subjects-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    multiResourceVerificationWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -419,7 +390,7 @@ test("resource subjects isolate evidence staleness across repositories", () => {
       sourceType: "mcp",
       title: "multi",
       description: "verify two repositories",
-      workflowId: "multi-resource-verify",
+      policy: MULTI_RESOURCE_VERIFY_POLICY,
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -530,7 +501,6 @@ test("resource policy changes invalidate only matching outputs while shared poli
   const dir = mkdtempSync(join(tmpdir(), "dag-resource-policy-scope-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    multiResourceVerificationWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -538,7 +508,7 @@ test("resource policy changes invalidate only matching outputs while shared poli
       sourceType: "mcp",
       title: "multi",
       description: "verify two repositories",
-      workflowId: "multi-resource-verify",
+      policy: MULTI_RESOURCE_VERIFY_POLICY,
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -665,16 +635,6 @@ test("review Fact projections stay resource-scoped across unrelated and shared p
   const dir = mkdtempSync(join(tmpdir(), "dag-review-fact-policy-scope-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("multi-resource-review", 1, {
-      ...structuredClone(base),
-      change: { ...base.change, mode: "readonly" },
-      validation: { requiredEvidence: [], required: [] },
-      review: { ...base.review, required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -682,7 +642,11 @@ test("review Fact projections stay resource-scoped across unrelated and shared p
       sourceType: "mcp",
       title: "multi review",
       description: "review two repositories",
-      workflowId: "multi-resource-review",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -857,7 +821,6 @@ test("resource-scoped DAG facts become stale only for the repository whose subje
   const dir = mkdtempSync(join(tmpdir(), "dag-resource-facts-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    multiResourceVerificationWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -865,7 +828,7 @@ test("resource-scoped DAG facts become stale only for the repository whose subje
       sourceType: "mcp",
       title: "facts",
       description: "facts per repo",
-      workflowId: "multi-resource-verify",
+      policy: MULTI_RESOURCE_VERIFY_POLICY,
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -964,7 +927,6 @@ test("node result cannot forge evidence or artifacts for another repository reso
   const dir = mkdtempSync(join(tmpdir(), "dag-result-provenance-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    multiResourceVerificationWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -972,7 +934,7 @@ test("node result cannot forge evidence or artifacts for another repository reso
       sourceType: "mcp",
       title: "multi",
       description: "verify two repositories",
-      workflowId: "multi-resource-verify",
+      policy: MULTI_RESOURCE_VERIFY_POLICY,
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -1114,7 +1076,6 @@ test("mutating node facts bind to the authoritative post-mutation resource subje
   const dir = mkdtempSync(join(tmpdir(), "dag-mutating-fact-subject-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    writableWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1122,7 +1083,8 @@ test("mutating node facts bind to the authoritative post-mutation resource subje
       sourceType: "mcp",
       title: "change",
       description: "change repo a",
-      workflowId: "multi-repo-write",
+      workspaceMutationAuthorization: "allowed",
+      policy: WRITABLE_POLICY,
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -1190,7 +1152,6 @@ test("runtime compares repo-scoped pending nodes against the repository subject 
   const dir = mkdtempSync(join(tmpdir(), "dag-resource-stale-runtime-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    multiResourceVerificationWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1198,7 +1159,7 @@ test("runtime compares repo-scoped pending nodes against the repository subject 
       sourceType: "mcp",
       title: "verify",
       description: "verify repo a",
-      workflowId: "multi-resource-verify",
+      policy: MULTI_RESOURCE_VERIFY_POLICY,
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId);
@@ -1278,7 +1239,6 @@ test("workspace alias and primary repository resource conflict for unordered wri
   const dir = mkdtempSync(join(tmpdir(), "dag-primary-resource-alias-"));
   try {
     const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-    const workflow = writableWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1286,7 +1246,8 @@ test("workspace alias and primary repository resource conflict for unordered wri
       sourceType: "mcp",
       title: "change",
       description: "change primary repo",
-      workflowId: "multi-repo-write",
+      workspaceMutationAuthorization: "allowed",
+      policy: WRITABLE_POLICY,
       repositoryId: "repo-a",
     });
     const basePolicy = permissiveResourcePolicyContext(store, work.workItemId, ["repo:repo-a"]);
@@ -1319,7 +1280,7 @@ test("workspace alias and primary repository resource conflict for unordered wri
       ],
       edges: [],
     };
-    const validation = validateDagProposal(graph, workflow, [], { policyContext });
+    const validation = validateDagProposal(graph, [], { policyContext });
     assert.ok(validation.codes.includes("PLAN_PARALLEL_WRITE_CONFLICT"));
     store.close();
   } finally {
@@ -1510,7 +1471,6 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
         },
       },
     });
-    writableWorkflow(store);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1518,7 +1478,8 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
       sourceType: "mcp",
       title: "multi",
       description: "change repo a and repo b",
-      workflowId: "multi-repo-write",
+      workspaceMutationAuthorization: "allowed",
+      policy: WRITABLE_POLICY,
       expertId: "multi",
       deploymentId: "multi-write",
       repositoryId: "repo-a",
@@ -1616,7 +1577,11 @@ test("mutating DAG agent nodes on different repository resources dispatch to dif
       new ExpertDispatchService(experts, tasks),
       experts,
       tasks,
-    ).resolve(store.getWorkInternal(work.workItemId), store.getWorkflow(work.workflowId, work.workflowVersion));
+    ).resolve(
+      store.getWorkInternal(work.workItemId),
+      store.getRequirementSnapshot(work.workItemId, store.getWorkInternal(work.workItemId).currentRequirementRevision)
+        .policyContext ?? null,
+    );
     assert.equal(usageContext.usage.continuationTurns, 2);
     const workspaces = store.listWorkspaces(work.workItemId);
     assert.deepEqual(workspaces.map((item: any) => [item.resourceKey, item.repositoryId]).sort(), [
@@ -1788,16 +1753,6 @@ test("resource environment changes stale only matching verification evidence, no
   const dir = mkdtempSync(join(tmpdir(), "dag-resource-environment-currentness-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
   try {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("multi-resource-env-review", 1, {
-      ...structuredClone(base),
-      change: { mode: "readonly" },
-      validation: { requiredEvidence: ["build"], required: [] },
-      review: { required: true },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["required_evidence_passed", "no_unresolved_blocker", "review_accepted"] },
-      graph: { mode: "dynamic-dag" },
-    } as typeof base);
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1805,7 +1760,11 @@ test("resource environment changes stale only matching verification evidence, no
       sourceType: "mcp",
       title: "resource environment currentness",
       description: "verify resource-local environment invalidation",
-      workflowId: "multi-resource-env-review",
+      policy: {
+        requiredEvidence: ["build"],
+        reviewRequired: true,
+        publication: { required: false, approvalRequired: false },
+      },
       repositoryId: "repo-a",
     });
     bindResourcePolicyContext(store, work.workItemId, ["repo:repo-a", "repo:repo-b"], 10);

@@ -671,23 +671,27 @@ function assertManagedWorkRequestBinding(
 
 function workSourceRequestSlot(
   routingMode: "auto" | "explicit",
-  workflowId: string | undefined,
   expertId: string | undefined,
   repositoryId: string | undefined,
   deploymentId: string | undefined,
   requirementsDigest?: string,
+  workspaceMutationAuthorization?: "allowed" | "forbidden",
 ): string {
-  const workflow = workflowId?.trim() || null;
   return routingMode === "explicit"
     ? JSON.stringify([
         "explicit",
         expertId ?? null,
         repositoryId ?? null,
         deploymentId ?? null,
-        workflow,
         requirementsDigest ?? null,
+        workspaceMutationAuthorization ?? "forbidden",
       ])
-    : JSON.stringify(["auto", expertId ?? null, workflow, requirementsDigest ?? null]);
+    : JSON.stringify([
+        "auto",
+        expertId ?? null,
+        requirementsDigest ?? null,
+        workspaceMutationAuthorization ?? "forbidden",
+      ]);
 }
 export function createSkillHubMcpHandler(appService: SkillHubApplicationService, expertRuntime?: McpExpertRuntime) {
   const {
@@ -860,7 +864,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
       "discover",
       {
         description:
-          "Discover caller-visible Team Skill Hub Skills, Knowledge, Prompts, Agents, and Tools for reference and planning. This is NOT an execution tool. If the user explicitly asks Team Skill Hub to execute engineering work (including review, fix/rework, build/test or verify), do not invoke a discovered Skill locally as a substitute; call list_workflows and then submit_work so the durable Work/DAG runtime owns execution. Repository scope is determined automatically from API Token permissions; do not pre-list, infer, or guess repositories.",
+          "Discover caller-visible Team Skill Hub Skills, Knowledge, Prompts, Agents, and Tools for reference and planning. This is NOT an execution tool. If the user explicitly asks Team Skill Hub to execute engineering work (including review, fix/rework, build/test or verify), do not invoke a discovered Skill locally as a substitute; call submit_work so the durable Work/DAG runtime owns execution. Repository scope is determined automatically from API Token permissions; do not pre-list, infer, or guess repositories.",
         inputSchema: z.object({
           query: z.string().min(1),
           top_k: z.number().int().min(1).max(20).optional(),
@@ -877,7 +881,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 ...discovery,
                 executionGuidance: {
                   durableEngineeringWork:
-                    "If the user asked Team Skill Hub to execute engineering work, including review -> conditional fix/rework -> verification, use list_workflows then submit_work. Skills/Prompts returned by discover are reference assets and MUST NOT replace durable Work execution.",
+                    "If the user asked Team Skill Hub to execute engineering work, including review -> conditional fix/rework -> verification, use submit_work. Skills/Prompts returned by discover are reference assets and MUST NOT replace durable Work execution.",
                 },
               }
             : discovery,
@@ -2071,21 +2075,6 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
 
       if (workOrchestrator) {
         registerTool(
-          "list_workflows",
-          {
-            description:
-              "List the current selectable Team Skill Hub Expert Platform Workflow catalog. When the user explicitly asks Team Skill Hub to execute engineering work, choose the Workflow by the user's primary requested outcome and then call submit_work; do not execute a discovered Skill locally as a substitute. Use this when intent is ambiguous or when a custom Workflow may fit better.",
-            inputSchema: z.object({}),
-          },
-          async () =>
-            toolResult({
-              selectionRule:
-                "Choose the Workflow by the user's primary requested outcome; incidental verification failures and secondary activities do not change the Workflow.",
-              workflows: workOrchestrationStore!.listSelectableWorkflows(),
-            }),
-        );
-
-        registerTool(
           "submit_work",
           {
             description:
@@ -2093,22 +2082,19 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             inputSchema: z.object({
               title: z.string().trim().min(1).max(500),
               description: z.string().trim().min(1).max(10000),
+              workspaceMutationAuthorization: z
+                .enum(["allowed", "forbidden"])
+                .optional()
+                .describe(
+                  "Explicit user authorization for repository/workspace changes. Omit or set forbidden unless the user clearly authorizes modifications; Planner node intent cannot grant this permission.",
+                ),
               idempotencyKey: z.string().trim().min(1).max(200),
               requirements: z
                 .array(workRequirementInputSchema)
                 .max(200)
                 .optional()
                 .describe(
-                  "Typed EXTRA user requirements for dynamic-dag workflows. Usually OMIT this field when the selected Workflow already captures the user's review/fix/rework/verify/no-publication lifecycle. Do NOT restate lifecycle intent as generic evidence/artifacts such as review, review_findings, verification, test_results, or merge_request, nor as policy meta-facts such as publication_required. Use requirements only for explicit additional hard/preferred obligations the user actually stated, for example 'even if no code changes, ctest must run'. Do not encode commands or arbitrary expressions.",
-                ),
-              workflowId: z
-                .string()
-                .trim()
-                .min(1)
-                .max(200)
-                .optional()
-                .describe(
-                  "Omit only for clearly read-only investigation/search/statistics/code-inspection work; omission defaults to investigation. For repository modifications, explicitly choose a code-change Workflow by the user's primary requested outcome. If intent is ambiguous or a custom Workflow may fit better, call list_workflows first. Incidental build/test failures and secondary activities do not change the primary Workflow.",
+                  "Typed user requirements to preserve explicit obligations. Do not encode commands or arbitrary expressions.",
                 ),
               routingMode: z
                 .enum(["auto", "explicit"])
@@ -2148,10 +2134,10 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
           async ({
             title,
             description,
+            workspaceMutationAuthorization,
             idempotencyKey,
             requirements,
             routingMode,
-            workflowId,
             expertId,
             repositoryId,
             deploymentId,
@@ -2164,18 +2150,17 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             const normalizedRepositoryId = normalizeOptionalMcpIdentifier(repositoryId);
             const normalizedDeploymentId = normalizeOptionalMcpIdentifier(deploymentId);
             const explicitRouting = routingMode === "explicit";
-            const effectiveWorkflowId = workflowId ?? "investigation";
             const requestedRequirements = requirements ?? [];
             if (requirements !== undefined) validateMcpWorkRequirements(requestedRequirements);
             const requirementsDigest =
               requirements === undefined ? undefined : mcpRequirementsDigest(requestedRequirements);
             const sourceRequestSlot = workSourceRequestSlot(
               routingMode,
-              effectiveWorkflowId,
               normalizedExpertId,
               explicitRouting ? normalizedRepositoryId : undefined,
               explicitRouting ? normalizedDeploymentId : undefined,
               requirementsDigest,
+              workspaceMutationAuthorization,
             );
             const trustedClientSession = verifyClientSessionProof(
               credential,
@@ -2208,8 +2193,11 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 idempotencyKey,
                 title,
                 description,
-                workflowId: effectiveWorkflowId,
+                ...(workspaceMutationAuthorization === undefined ? {} : { workspaceMutationAuthorization }),
                 ...(requirementsDigest === undefined ? {} : { requirementsDigest }),
+                ...(requirements === undefined
+                  ? {}
+                  : { requirements: canonicalMcpRequirements(requestedRequirements) }),
                 ...(normalizedExpertId === undefined ? {} : { expertId: normalizedExpertId }),
                 ...(explicitRouting && normalizedRepositoryId !== undefined
                   ? { repositoryId: normalizedRepositoryId }
@@ -2229,7 +2217,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 ...(trustedSourceRequest && sourceRequestId ? { sourceRequestId, sourceRequestSlot } : {}),
               },
             );
-            if (requirements !== undefined) {
+            if (requirements !== undefined && !["completed", "failed", "cancelled"].includes(submitted.work.status)) {
               const updated = applyMcpWorkRequirements(
                 workOrchestrationStore!,
                 workOrchestrator!,
@@ -2252,6 +2240,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             const continueWaiting = workWaitShouldContinuePolling(submitted.work.status, submittedHumanActionRequired);
             return toolResult({
               ...submitted,
+              work: submitted.work,
               workItemId: submitted.work.workItemId,
               status: submitted.work.status,
               followUp: continueWaiting
@@ -2312,6 +2301,8 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 expertId: z.string().trim().min(1).max(200),
                 question: z.string().trim().min(1).max(4000),
                 context: z.string().max(8000).optional(),
+                targetNodeId: z.string().trim().min(1).max(200).optional(),
+                targetCardId: z.string().trim().min(1).max(400).optional(),
               }),
             },
             async (input) => dispatchCollaboration(mode, input),
@@ -2387,6 +2378,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             );
             return toolResult({
               ...detail,
+              work: detail.work,
               progressDiagnostics:
                 workDagRuntime?.inspectProgress(workItemId, principal.id, principal.tenantId, {
                   progressWindowMs: DEFAULT_WORK_PROGRESS_WINDOW_MS,
@@ -2668,8 +2660,6 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                     workItemId: detail.work.workItemId,
                     status: detail.work.status,
                     stateRevision: detail.work.stateRevision,
-                    workflowId: detail.work.workflowId,
-                    workflowVersion: detail.work.workflowVersion,
                     activeWorkAttemptId: detail.work.activeWorkAttemptId,
                     currentSubjectRevision: detail.work.currentSubjectRevision,
                     requestedExpertId: detail.work.requestedExpertId,
@@ -3151,6 +3141,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
 export interface SkillHubMcpToolCatalogEntry {
   name: string;
   description?: string;
+  inputSchema?: { properties?: Record<string, unknown> };
 }
 
 export async function listSkillHubMcpTools(
@@ -3182,13 +3173,28 @@ export async function listSkillHubMcpTools(
     const body = await response.text();
     const dataLine = body.split("\n").find((line) => line.startsWith("data: "));
     const payload = JSON.parse(dataLine ? dataLine.slice(6) : body) as {
-      result?: { tools?: Array<{ name?: unknown; description?: unknown }> };
+      result?: {
+        tools?: Array<{
+          name?: unknown;
+          description?: unknown;
+          inputSchema?: { properties?: Record<string, unknown> };
+        }>;
+      };
     };
     return (payload.result?.tools ?? [])
-      .filter((tool): tool is { name: string; description?: string } => typeof tool.name === "string")
+      .filter(
+        (
+          tool,
+        ): tool is {
+          name: string;
+          description?: string;
+          inputSchema?: { properties?: Record<string, unknown> };
+        } => typeof tool.name === "string",
+      )
       .map((tool) => ({
         name: tool.name,
         ...(typeof tool.description === "string" ? { description: tool.description } : {}),
+        ...(tool.inputSchema ? { inputSchema: tool.inputSchema } : {}),
       }))
       .sort((left, right) => left.name.localeCompare(right.name));
   } finally {

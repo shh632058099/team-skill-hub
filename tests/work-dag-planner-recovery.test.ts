@@ -18,7 +18,7 @@ function withStore(run: (store: WorkOrchestrationStore) => Promise<void>) {
   });
 }
 
-function work(store: WorkOrchestrationStore) {
+function work(store: WorkOrchestrationStore, workspaceMutationAuthorization: "allowed" | "forbidden" = "forbidden") {
   const record = store.createOrReuseWork({
     principalId: "alice",
     scope: "team",
@@ -26,7 +26,15 @@ function work(store: WorkOrchestrationStore) {
     sourceType: "test",
     title: "Add a feature",
     description: "Add a small feature and verify it.",
-    workflowId: "feature-change",
+    workspaceMutationAuthorization,
+    ...(workspaceMutationAuthorization === "allowed"
+      ? {
+          policy: {
+            requiredEvidence: ["expert_result", "build", "unit_test"],
+            reviewRequired: true,
+          },
+        }
+      : {}),
   });
   store.ensureRequirementSnapshot(record.workItemId);
   return record;
@@ -47,7 +55,7 @@ const invalidSubjectGraph: DagGraph = {
   edges: [],
 };
 
-test("invalid Planner graph gets one repair attempt then a validator-gated SOP fallback", async () => {
+test("invalid Planner graph gets one repair attempt then a generic authorization-bounded seed fallback", async () => {
   await withStore(async (store) => {
     const created = work(store);
     let repairCalls = 0;
@@ -72,8 +80,10 @@ test("invalid Planner graph gets one repair attempt then a validator-gated SOP f
     assert.ok(proposal);
     assert.equal(repairCalls, 1);
     assert.equal(proposal?.status, "accepted");
-    assert.match(proposal?.plannerIdentity ?? "", /^team-skill-hub-sop-fallback:feature-change$/);
-    assert.ok(proposal?.guidance?.selection.sops.some((reference) => reference.id === "feature-change"));
+    assert.equal(proposal?.plannerIdentity, "team-skill-hub-seed-fallback");
+    assert.equal(proposal?.guidance?.selection.sops.length, 0);
+    const accepted = store.getDagRevision(created.workItemId, proposal!.acceptedRevision!);
+    assert.ok(accepted.graph.nodes.every((node) => !node.mutates));
 
     const rows = store.listDagProposals(created.workItemId);
     assert.equal(rows.filter((row) => row.status === "rejected").length, 2);
@@ -83,14 +93,14 @@ test("invalid Planner graph gets one repair attempt then a validator-gated SOP f
       .listEvents(created.workItemId, 0, 20)
       .events.find((event) => event.eventType === "dag.planner_recovered");
     assert.ok(recovery);
-    assert.equal(recovery?.details?.mode, "sop_fallback");
+    assert.equal(recovery?.details?.mode, "seed_fallback");
     assert.ok(!store.listDagFacts(created.workItemId).some((fact) => fact.key === "planner.failure"));
   });
 });
 
 test("review rework requires an Agent repair node and fallback provides it", async () => {
   await withStore(async (store) => {
-    const created = work(store);
+    const created = work(store, "allowed");
     const reviewOnly: DagGraph = {
       nodes: [
         {

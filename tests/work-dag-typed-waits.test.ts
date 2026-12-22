@@ -23,17 +23,6 @@ import type {
 function setup(graph: DagGraph, now = 100, withSource = false, repositoryId?: string) {
   const dir = mkdtempSync(join(tmpdir(), "typed-waits-"));
   const store = new WorkOrchestrationStore(join(dir, "runtime.db"));
-  if (repositoryId) {
-    const base = store.getWorkflow("investigation").definition;
-    store.putWorkflow("typed-wait-merge", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
-  }
   const input = {
     principalId: "a",
     scope: "s",
@@ -42,8 +31,16 @@ function setup(graph: DagGraph, now = 100, withSource = false, repositoryId?: st
     ...(withSource ? { sourceScope: "group/project", sourceRef: "issue/12" } : {}),
     title: "typed wait",
     description: "wait safely",
-    workflowId: repositoryId ? "typed-wait-merge" : "investigation",
-    ...(repositoryId ? { repositoryId } : {}),
+    ...(repositoryId
+      ? {
+          repositoryId,
+          policy: {
+            requiredEvidence: [],
+            reviewRequired: false,
+            publication: { required: false, approvalRequired: false },
+          },
+        }
+      : {}),
   };
   const work = store.createOrReuseWork(input, now);
   store.ensureRequirementSnapshot(work.workItemId, now);

@@ -100,6 +100,8 @@ export interface DagNodeEvidenceOutput {
 }
 export interface DagNodeResult {
   status: "succeeded" | "failed" | "external_outcome_unknown";
+  outcomeCategory?: "permission_denied";
+  outcomeCode?: string;
   providerId?: string;
   providerVersion?: string;
   executionContractId?: string;

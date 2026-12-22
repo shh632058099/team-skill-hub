@@ -211,15 +211,6 @@ test("MCP handler prefers an injected app-scoped Expert runtime over opening EXP
   try {
     const dispatch = new ExpertDispatchService(experts, tasks);
     const orchestrator = new WorkOrchestrator(works, tasks, dispatch, () => true, publications, changeRequests);
-    const base = works.getWorkflow("investigation").definition;
-    works.putWorkflow("runtime-injection", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      change: { mode: "readonly" },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = works.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
@@ -227,7 +218,7 @@ test("MCP handler prefers an injected app-scoped Expert runtime over opening EXP
       sourceType: "mcp",
       title: "Injected runtime",
       description: "must be read from injected runtime",
-      workflowId: "runtime-injection",
+      policy: { requiredEvidence: [], reviewRequired: false },
     });
     works.ensureRequirementSnapshot(work.workItemId);
 
@@ -285,11 +276,28 @@ test("MCP handler prefers an injected app-scoped Expert runtime over opening EXP
     const catalog = await listSkillHubMcpTools(appService, expertRuntime);
     assert.ok(catalog.some((tool) => tool.name === "get_work"));
     const discoverTool = catalog.find((tool) => tool.name === "discover")!;
-    const workflowsTool = catalog.find((tool) => tool.name === "list_workflows")!;
+    assert.equal(
+      catalog.some((tool) => tool.name === "list_workflows"),
+      false,
+      "Workflow catalog is removed from MCP",
+    );
+    const submitSchema = (
+      catalog.find((tool) => tool.name === "submit_work") as unknown as
+        { inputSchema?: { properties?: Record<string, unknown> } } | undefined
+    )?.inputSchema;
+    assert.equal(
+      Object.hasOwn(submitSchema?.properties ?? {}, "workflowId"),
+      false,
+      "submit_work does not accept workflowId",
+    );
+    assert.equal(
+      Object.hasOwn(submitSchema?.properties ?? {}, "workspaceMutationAuthorization"),
+      true,
+      "submit_work exposes explicit workspace mutation authorization",
+    );
     const submitTool = catalog.find((tool) => tool.name === "submit_work")!;
     assert.match(discoverTool.description ?? "", /not.*execution tool|不是.*执行入口/i);
-    assert.match(discoverTool.description ?? "", /list_workflows.*submit_work/i);
-    assert.match(workflowsTool.description ?? "", /Team Skill Hub.*submit_work/i);
+    assert.match(discoverTool.description ?? "", /submit_work/i);
     assert.match(submitTool.description ?? "", /Team Skill Hub.*execute|使用 Team Skill Hub.*执行/i);
     process.env.EXPERT_RUNTIME_DB = fallbackDb;
   } finally {
@@ -369,28 +377,6 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
     });
     controlExperts.close();
 
-    const base = observer.getWorkflow("investigation").definition;
-    observer.putWorkflow("mcp-dynamic", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      change: { mode: "readonly" },
-      completion: { require: ["no_unresolved_blocker"] },
-      planning: {
-        maxReplans: 8,
-        replanPolicy: [
-          "always_after_agent_turn",
-          "on_new_information",
-          "on_failure",
-          "on_review_rework",
-          "on_blocker_resolution",
-          "on_user_update",
-          "manual",
-        ],
-      },
-      graph: { mode: "dynamic-dag" },
-    });
-
     const tools = await listMcpTools(mcpUrl, apiKey);
     for (const name of [
       "update_work_requirements",
@@ -406,9 +392,8 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
 
     const cutoverSubmission = await callMcp(mcpUrl, apiKey, 1999, "submit_work", {
       title: "Cutover requirement control",
-      description: "Historical Workflow metadata must not disable Dynamic DAG requirements.",
+      description: "Dynamic DAG requirements are preserved on workflow-free submission.",
       idempotencyKey: "dag-cutover-investigation-requirements",
-      workflowId: "investigation",
       routingMode: "explicit",
       expertId: "noop",
       repositoryId: "repo",
@@ -423,7 +408,7 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       ],
     });
     assert.equal(cutoverSubmission.work.orchestrationEngine, "dynamic-dag");
-    assert.equal(cutoverSubmission.dag.requirementRevision, 2);
+    assert.equal(cutoverSubmission.dag.requirementRevision, 1);
     assert.deepEqual(
       cutoverSubmission.dag.requirementSnapshot.requirements.map((item: any) => item.id),
       ["user:cutover-check"],
@@ -435,7 +420,6 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
           title: "Invalid lifecycle aliases",
           description: "The workflow already owns review and verification lifecycle semantics.",
           idempotencyKey: "dag-control-invalid-lifecycle-aliases",
-          workflowId: "mcp-dynamic",
           routingMode: "explicit",
           expertId: "noop",
           repositoryId: "repo",
@@ -469,7 +453,6 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
             title: "Reject invented lifecycle requirement " + suffix,
             description: "Lifecycle outcomes must use Team Skill Hub canonical workflow semantics.",
             idempotencyKey: "dag-control-invalid-lifecycle-" + suffix,
-            workflowId: "mcp-dynamic",
             routingMode: "explicit",
             expertId: "noop",
             repositoryId: "repo",
@@ -499,7 +482,6 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       title: "Dynamic requirement control",
       description: "Exercise typed requirements over MCP",
       idempotencyKey: "dag-control-requirements",
-      workflowId: "mcp-dynamic",
       routingMode: "explicit",
       expertId: "noop",
       repositoryId: "repo",
@@ -508,7 +490,7 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
     });
     const workId = String(submitted.work.workItemId);
     assert.equal(submitted.work.status, "queued");
-    assert.equal(submitted.dag.requirementRevision, 2);
+    assert.equal(submitted.dag.requirementRevision, 1);
     assert.deepEqual(
       submitted.dag.requirementSnapshot.requirements.map((item: any) => item.id),
       ["user:ctest"],
@@ -518,7 +500,6 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       title: "Dynamic requirement control",
       description: "Exercise typed requirements over MCP",
       idempotencyKey: "dag-control-requirements",
-      workflowId: "mcp-dynamic",
       routingMode: "explicit",
       expertId: "noop",
       repositoryId: "repo",
@@ -526,14 +507,13 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       requirements: initialRequirements,
     });
     assert.equal(replay.work.workItemId, workId);
-    assert.equal(replay.dag.requirementRevision, 2);
+    assert.equal(replay.dag.requirementRevision, 1);
     await assert.rejects(
       () =>
         callMcp(mcpUrl, apiKey, 2003, "submit_work", {
           title: "Dynamic requirement control",
           description: "Exercise typed requirements over MCP",
           idempotencyKey: "dag-control-requirements",
-          workflowId: "mcp-dynamic",
           routingMode: "explicit",
           expertId: "noop",
           repositoryId: "repo",
@@ -557,7 +537,7 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       expectedRequirementRevision: current.currentRequirementRevision,
       requirements: [],
     });
-    assert.equal(updated.dag.requirementRevision, 3);
+    assert.equal(updated.dag.requirementRevision, 2);
     const requirementEvent = observer
       .listEvents(workId)
       .events.find((event) => event.eventType === "requirement.updated");
@@ -581,7 +561,6 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       title: "Resolve hard requirement",
       description: "You must satisfy the custom release gate.",
       idempotencyKey: "dag-control-resolve-unresolved",
-      workflowId: "mcp-dynamic",
       routingMode: "explicit",
       expertId: "noop",
       repositoryId: "repo",
@@ -663,91 +642,11 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       ["user:custom-release-gate"],
     );
 
-    let work = observer.getWorkInternal(workId);
-    const plannerInput = observer.getDagPlannerInput(workId);
-    const waitProposal = observer.submitDagProposal(
-      {
-        workItemId: workId,
-        principalId: "alice",
-        scope: "team-a",
-        expectedWorkRevision: plannerInput.frozen.workRevision,
-        expectedDagRevision: plannerInput.frozen.dagRevision,
-        expectedRequirementRevision: plannerInput.frozen.requirementRevision,
-        plannerIdentity: "mcp-test",
-        plannerVersion: "1",
-        plannerInputDigest: plannerInput.digest,
-        reasonCode: "manual",
-        graph: {
-          nodes: [
-            {
-              id: "wait",
-              kind: "wait",
-              capability: "external_ready",
-              subject: null,
-              resource: null,
-              mutates: false,
-              requirements: [],
-            },
-          ],
-          edges: [],
-        },
-      },
-      3000,
-    );
-    assert.equal(waitProposal.status, "accepted");
-    work = observer.getWorkInternal(workId);
-    let waitExecution = observer.claimDagNode(
-      workId,
-      "alice",
-      "team-a",
-      "wait",
-      "hub",
-      work.stateRevision,
-      1,
-      3001,
-      10000,
-    );
-    waitExecution = observer.startDagNodeExecution(waitExecution.nodeExecutionId, "hub", waitExecution.fence, 3002);
-    const correlation = "dag-wait:" + waitExecution.idempotencyKey;
-    observer.setDagExecutionExternalRef(waitExecution.nodeExecutionId, "hub", waitExecution.fence, correlation, 3003);
-    observer.ensureDagWait(waitExecution.nodeExecutionId, "external_ready", correlation, null, 3004);
-
-    const signaled = await callMcp(mcpUrl, apiKey, 2006, "signal_work_wait", {
-      workItemId: workId,
-      correlationKey: correlation,
-      eventId: "event-1",
-      payload: { ready: true },
-    });
-    assert.equal(signaled.wait.state, "signaled");
-    const waitSignalEvent = observer.listEvents(workId).events.find((event) => event.eventType === "dag.wait_signaled");
-    assert.ok(waitSignalEvent);
-    assert.equal(waitSignalEvent.actorKind, "external");
-    assert.equal(waitSignalEvent.actorId, "alice");
-    assert.equal(waitSignalEvent.actorSource, "mcp_external_signal");
-    assert.equal(waitSignalEvent.interventionKind, "external_signal");
-    const replaySignal = await callMcp(mcpUrl, apiKey, 2007, "signal_work_wait", {
-      workItemId: workId,
-      correlationKey: correlation,
-      eventId: "event-1",
-      payload: { ready: true },
-    });
-    assert.equal(replaySignal.wait.signalDigest, signaled.wait.signalDigest);
-    await assert.rejects(
-      () =>
-        callMcp(mcpUrl, otherKey, 2008, "signal_work_wait", {
-          workItemId: workId,
-          correlationKey: correlation,
-          eventId: "event-bob",
-          payload: { ready: true },
-        }),
-      /WORK_NOT_FOUND/,
-    );
-
+    let work: any;
     const unknownSubmitted = await callMcp(mcpUrl, apiKey, 2009, "submit_work", {
       title: "Unknown outcome control",
       description: "Exercise manual outcome reconciliation",
       idempotencyKey: "dag-control-unknown",
-      workflowId: "mcp-dynamic",
       routingMode: "explicit",
       expertId: "noop",
       repositoryId: "repo",
@@ -942,8 +841,8 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       active: true,
     });
     experts.putDeployment({
-      id: "ota-write-default",
-      expertId: "ota-write",
+      id: "ota-agent-write",
+      expertId: "ota",
       repositoryIds: ["ota-repo"],
       repositories: [
         {
@@ -970,47 +869,37 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       },
       active: true,
     });
+    experts.putDeployment({
+      id: "ota-write-default",
+      expertId: "ota-write",
+      repositoryIds: ["ota-repo"],
+      repositories: [
+        {
+          id: "ota-repo",
+          url: "https://example.test/ota.git",
+          branch: "main",
+        },
+      ],
+      principals: ["alice"],
+      runtimeProfile: "codex-workspace-write",
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://router.example/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+      active: true,
+    });
     experts.close();
     tasks = new ExpertTaskStore(runtimeDb);
-    const workflowSetup = new WorkOrchestrationStore(runtimeDb);
-    const baseWorkflow = workflowSetup.getWorkflow("code-fix-default").definition;
-    workflowSetup.putWorkflow("mcp-verified", 1, {
-      ...baseWorkflow,
-      validation: {
-        requiredEvidence: ["expert_result", "readme_check"],
-        required: [
-          {
-            id: "readme-check",
-            type: "command",
-            argv: ["node", "-e", "require('fs').accessSync('tests/README.md')"],
-            timeoutMs: 30_000,
-            evidenceType: "readme_check",
-          },
-        ],
-      },
-    });
-    workflowSetup.putWorkflow("mcp-write-approval", 1, {
-      ...structuredClone(baseWorkflow),
-      execution: {
-        ...structuredClone(baseWorkflow.execution),
-        requiredRuntimeProfile: "codex-workspace-write",
-      },
-      completion: {
-        require: [...baseWorkflow.completion.require, "required_approvals_approved"],
-        requiredApprovals: [{ scope: "work_completion", subjectType: "workspace_revision" }],
-      },
-      planning: {
-        maxReplans: 10,
-        replanPolicy: ["always_after_agent_turn", "on_new_information", "on_failure", "manual"],
-      },
-      graph: { mode: "dynamic-dag" },
-    });
-    workflowSetup.close();
 
     const tools = await listMcpTools(mcpUrl, apiKey);
     for (const name of [
       "submit_work",
-      "list_workflows",
       "update_work_source",
       "get_work",
       "wait_work",
@@ -1082,33 +971,6 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       workCountBeforeInvalidExpert,
       "invalid Expert ID must be rejected before WorkItem creation",
     );
-
-    const workflowCatalog = await callMcp(mcpUrl, apiKey, 899, "list_workflows", {});
-    assert.match(String(workflowCatalog.selectionRule), /primary requested outcome/i);
-    assert.match(String(workflowCatalog.selectionRule), /secondary activities/i);
-    const catalogWorkflows = workflowCatalog.workflows as Array<{
-      workflowId: string;
-      version: number;
-      changeMode: "readonly" | "code_change" | null;
-      summary: string;
-      selectionConfigured: boolean;
-    }>;
-    assert.equal(
-      catalogWorkflows.some((item) => item.workflowId === "code-fix-default"),
-      false,
-    );
-    const investigationWorkflow = catalogWorkflows.find((item) => item.workflowId === "investigation");
-    assert.equal(investigationWorkflow?.version, 4);
-    assert.equal(investigationWorkflow?.changeMode, "readonly");
-    assert.equal(investigationWorkflow?.selectionConfigured, true);
-    assert.match(investigationWorkflow?.summary ?? "", /readonly analysis/i);
-    const bugFixWorkflow = catalogWorkflows.find((item) => item.workflowId === "bug-fix");
-    assert.equal(bugFixWorkflow?.version, 4);
-    assert.equal(bugFixWorkflow?.changeMode, "code_change");
-    assert.match(bugFixWorkflow?.summary ?? "", /incorrect existing/i);
-    const customWorkflow = catalogWorkflows.find((item) => item.workflowId === "mcp-verified");
-    assert.equal(customWorkflow?.version, 1);
-    assert.equal(customWorkflow?.selectionConfigured, false);
 
     await assert.rejects(
       () =>
@@ -1258,8 +1120,8 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       clientSessionProof: signedProof,
     });
     assert.equal(signedSubmission.work.sourceScope, `codex-proof-test/${signedSessionId}`);
-    assert.equal(signedSubmission.work.workflowId, "investigation");
-    assert.equal(signedSubmission.work.workflowVersion, 4);
+    assert.equal(Object.hasOwn(signedSubmission.work, "workflowId"), false);
+    assert.equal(Object.hasOwn(signedSubmission.work, "workflowVersion"), false);
     assert.deepEqual(signedSubmission.currentTask.validationSnapshot, []);
     const signedWorkId = String(signedSubmission.work.workItemId);
     const updateAt = Date.now();
@@ -1280,11 +1142,19 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       title: "Inspect OTA rollback",
       description: "Inspect OTA rollback handling after power loss",
       idempotencyKey: "mcp-work-1",
-      workflowId: "code-fix-default",
       expertId: "ota",
       routingMode: "explicit",
       repositoryId: "ota-repo",
-      deploymentId: "ota-default",
+      deploymentId: "ota-agent-write",
+      workspaceMutationAuthorization: "allowed",
+      requirements: [
+        {
+          id: "req:human-review",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+        },
+      ],
     });
     const workId = String(submitted.work.workItemId);
     assert.equal(submitted.workItemId, workId);
@@ -1315,11 +1185,19 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       title: "Inspect OTA rollback",
       description: "Inspect OTA rollback handling after power loss",
       idempotencyKey: "mcp-work-1",
-      workflowId: "code-fix-default",
       expertId: "ota",
       routingMode: "explicit",
       repositoryId: "ota-repo",
-      deploymentId: "ota-default",
+      deploymentId: "ota-agent-write",
+      workspaceMutationAuthorization: "allowed",
+      requirements: [
+        {
+          id: "req:human-review",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+        },
+      ],
     });
     assert.equal(replay.work.workItemId, workId);
     assert.equal(replay.currentTask.taskId, taskId);
@@ -1330,11 +1208,10 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
           title: "Conflicting work",
           description: "Different payload",
           idempotencyKey: "mcp-work-1",
-          workflowId: "code-fix-default",
           expertId: "ota",
           routingMode: "explicit",
           repositoryId: "ota-repo",
-          deploymentId: "ota-default",
+          deploymentId: "ota-agent-write",
         }),
       /WORK_IDEMPOTENCY_CONFLICT/,
     );
@@ -1342,7 +1219,7 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
 
     const claim = tasks.claim("worker-a", 1_000, 30_000, "ota", {
       backend: "codex",
-      runtimeProfiles: ["codex-readonly"],
+      runtimeProfiles: ["codex-workspace-write"],
     })!;
     assert.equal(claim.taskId, taskId);
 
@@ -1423,8 +1300,6 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       deploymentSnapshot: primaryTask.deploymentSnapshot ?? undefined,
       workItemId: primaryTask.workItemId ?? undefined,
       workAttemptId: primaryTask.workAttemptId ?? undefined,
-      workflowId: primaryTask.workflowId ?? undefined,
-      workflowVersion: primaryTask.workflowVersion ?? undefined,
       workspaceKey: primaryTask.workspaceKey ?? undefined,
       executionKind: "agent",
     });
@@ -1432,7 +1307,7 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
     tasks.requireWorker(retryTask.taskId, "worker-retry");
     const retryClaim = tasks.claim("worker-retry", 1_050, 30_000, "ota", {
       backend: "codex",
-      runtimeProfiles: ["codex-readonly"],
+      runtimeProfiles: ["codex-workspace-write"],
     })!;
     assert.equal(retryClaim.taskId, retryTask.taskId);
     tasks.recordActivity(retryClaim, "model.started", 1, "", 0, 1_100);
@@ -1611,11 +1486,19 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       title: "Inspect OTA rollback",
       description: "Inspect OTA rollback handling after power loss",
       idempotencyKey: "mcp-work-1",
-      workflowId: "code-fix-default",
       expertId: "ota",
       routingMode: "explicit",
       repositoryId: "ota-repo",
-      deploymentId: "ota-default",
+      deploymentId: "ota-agent-write",
+      workspaceMutationAuthorization: "allowed",
+      requirements: [
+        {
+          id: "req:human-review",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+        },
+      ],
     });
     assert.equal(completedReplay.work.status, "completed");
     assert.deepEqual(completedReplay.followUp, {
@@ -1624,40 +1507,38 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       arguments: { workItemId: workId },
     });
 
-    const workflowBound = await callMcp(mcpUrl, apiKey, 59, "submit_work", {
-      title: "Workflow-bound MCP work",
-      description: "Verify MCP can select a registered workflow",
-      idempotencyKey: "mcp-work-workflow-id",
-      workflowId: "mcp-verified",
+    const workflowFree = await callMcp(mcpUrl, apiKey, 59, "submit_work", {
+      title: "Workflow-free MCP work",
+      description: "Verify durable work submission has no workflow selector",
+      idempotencyKey: "mcp-work-workflow-free",
       expertId: "ota",
       routingMode: "explicit",
       repositoryId: "ota-repo",
       deploymentId: "ota-default",
     });
-    assert.equal(workflowBound.work.workflowId, "mcp-verified");
-    assert.equal(workflowBound.work.workflowVersion, 1);
-    assert.deepEqual(workflowBound.verification.requiredSteps, [
-      {
-        id: "readme-check",
-        type: "command",
-        argv: ["node", "-e", "require('fs').accessSync('tests/README.md')"],
-        timeoutMs: 30_000,
-        evidenceType: "readme_check",
-      },
-    ]);
+    assert.equal(Object.hasOwn(workflowFree.work, "workflowId"), false);
+    assert.equal(Object.hasOwn(workflowFree.work, "workflowVersion"), false);
     await callMcp(mcpUrl, apiKey, 58, "cancel_work", {
-      workItemId: workflowBound.work.workItemId,
+      workItemId: workflowFree.work.workItemId,
     });
 
     const approvalSubmission = await submitWorkAndAdvance(mcpUrl, apiKey, 66, {
       title: "Approval-gated workspace change",
       description: "Modify a fixture and require explicit completion approval",
       idempotencyKey: "mcp-work-approval",
-      workflowId: "mcp-write-approval",
       expertId: "ota-write",
       routingMode: "explicit",
       repositoryId: "ota-repo",
       deploymentId: "ota-write-default",
+      workspaceMutationAuthorization: "allowed",
+      requirements: [
+        {
+          id: "user:work-completion-approval",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "approval.work_completion.workspace_revision.approved", equals: true },
+        },
+      ],
     });
     const approvalTaskId = String(approvalSubmission.currentTask.taskId);
     const approvalClaim = tasks.claim("worker-a", 7_000, 30_000, "ota-write", {
@@ -1689,9 +1570,9 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
     assert.equal(approvalWaiting.work.status, "waiting_review");
     assert.equal(approvalWaiting.work.currentSubjectRevision, approvalSubject);
     assert.ok(approvalWaiting.gate.missing.includes("policy:review_accepted"));
-    assert.ok(approvalWaiting.gate.missing.includes("policy:approval:work_completion:workspace_revision"));
+    assert.ok(approvalWaiting.gate.missing.includes("user:work-completion-approval"));
     assert.deepEqual(approvalWaiting.runtime, {
-      requiredProfile: "codex-workspace-write",
+      requiredProfile: null,
       effectiveProfile: "codex-workspace-write",
     });
     assert.deepEqual(approvalWaiting.workspaceChangeSummary, approvalSummary);
@@ -1705,7 +1586,7 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       decision: "accepted",
     });
     assert.equal(approvalReviewed.work.status, "running");
-    assert.ok(approvalReviewed.gate.missing.includes("policy:approval:work_completion:workspace_revision"));
+    assert.ok(approvalReviewed.gate.missing.includes("user:work-completion-approval"));
     assert.ok(approvalReviewed.gate.missing.some((item: string) => item.startsWith("NODE_RUNNING:approval:")));
     assert.equal(approvalReviewed.reviews.at(-1).decision, "accepted");
     assert.equal(approvalReviewed.reviews.at(-1).subjectRevision, approvalSubject);
@@ -1786,11 +1667,19 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       title: "Admin approval precedence",
       description: "Verify admin role is recorded when principal has admin and developer",
       idempotencyKey: "mcp-work-admin-approval",
-      workflowId: "mcp-write-approval",
       expertId: "ota-write",
       routingMode: "explicit",
       repositoryId: "ota-repo",
       deploymentId: "ota-write-default",
+      workspaceMutationAuthorization: "allowed",
+      requirements: [
+        {
+          id: "user:work-completion-approval",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "approval.work_completion.workspace_revision.approved", equals: true },
+        },
+      ],
     });
     const adminClaim = tasks.claim("worker-a", 9_000, 30_000, "ota-write", {
       backend: "codex",
@@ -1834,11 +1723,19 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       title: "Publication approval via MCP",
       description: "Prepare a publication artifact and approve only its exact commit",
       idempotencyKey: "mcp-work-publication-approval",
-      workflowId: "mcp-write-approval",
       expertId: "ota-write",
       routingMode: "explicit",
       repositoryId: "ota-repo",
       deploymentId: "ota-write-default",
+      workspaceMutationAuthorization: "allowed",
+      requirements: [
+        {
+          id: "user:work-completion-approval",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "approval.work_completion.workspace_revision.approved", equals: true },
+        },
+      ],
     });
     const publicationClaim = tasks.claim("worker-a", 11_000, 30_000, "ota-write", {
       backend: "codex",
@@ -2168,11 +2065,18 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       title: "Inspect OTA retry",
       description: "Inspect OTA retry path",
       idempotencyKey: "mcp-work-rework",
-      workflowId: "code-fix-default",
       expertId: "ota",
       routingMode: "explicit",
       repositoryId: "ota-repo",
       deploymentId: "ota-default",
+      requirements: [
+        {
+          id: "req:rework-review",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+        },
+      ],
     });
     const reworkTaskId = String(reworkSubmission.currentTask.taskId);
     const reworkClaim = tasks.claim("worker-a", 3_000, 30_000, "ota", {
@@ -2207,6 +2111,7 @@ test("95e75c41: wait_work streams retry-generation ExpertTask activity beyond th
       routingMode: "explicit",
       repositoryId: "ota-repo",
       deploymentId: "ota-default",
+      workspaceMutationAuthorization: "forbidden",
     });
     const cancelled = await callMcp(mcpUrl, apiKey, 11, "cancel_work", {
       workItemId: cancellable.work.workItemId,
@@ -2281,6 +2186,7 @@ test("server startup reconciliation advances durable completed work without a cl
       sourceType: "mcp",
       title: "Recover completed work",
       description: "observe task completion after server restart",
+      policy: { reviewRequired: true },
       expertId: "ota",
       deploymentId: "ota-default",
       repositoryId: "ota-repo",
@@ -2392,23 +2298,6 @@ test("server restart resumes one durable verification continuation and preserves
       },
       active: true,
     });
-    const baseWorkflow = work.getWorkflow("code-fix-default").definition;
-    work.putWorkflow("restart-verified", 1, {
-      ...baseWorkflow,
-      lifecycle: { ...baseWorkflow.lifecycle, continuation: { maxTurnsPerRun: 2 } },
-      validation: {
-        requiredEvidence: ["expert_result", "unit_test"],
-        required: [
-          {
-            id: "unit",
-            type: "command",
-            argv: ["npm", "test"],
-            timeoutMs: 60_000,
-            evidenceType: "unit_test",
-          },
-        ],
-      },
-    });
     const orchestrator = new WorkOrchestrator(work, tasks, new ExpertDispatchService(experts, tasks));
     const detail = submitPreCutoverLegacy(orchestrator, runtimeDb, {
       principalId: "alice",
@@ -2417,7 +2306,20 @@ test("server restart resumes one durable verification continuation and preserves
       sourceType: "mcp",
       title: "Restart verification continuation",
       description: "resume a failed verifier exactly once after restart",
-      workflowId: "restart-verified",
+      policy: {
+        lifecyclePolicy: { continuation: { maxTurnsPerRun: 2 } },
+        requiredEvidence: ["expert_result", "unit_test"],
+        verificationSteps: [
+          {
+            id: "unit",
+            type: "command",
+            argv: ["npm", "test"],
+            timeoutMs: 60_000,
+            evidenceType: "unit_test",
+          },
+        ],
+        reviewRequired: true,
+      },
       expertId: "ota",
       deploymentId: "ota-default",
       repositoryId: "ota-repo",

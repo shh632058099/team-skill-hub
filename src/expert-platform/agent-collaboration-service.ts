@@ -12,6 +12,9 @@ export interface AgentCollaborationRequest {
   expertId: string;
   question: string;
   context?: string;
+  targetNodeId?: string;
+  targetCardId?: string;
+  requestVersion?: number;
 }
 
 export interface AgentCollaborationResult {
@@ -20,6 +23,8 @@ export interface AgentCollaborationResult {
   childTaskId: string;
   expertId: string;
   sourceNodeExecutionId: string;
+  targetNodeId?: string;
+  messageId?: string;
   advisoryOnly: true;
   followUp: {
     required: true;
@@ -33,7 +38,10 @@ export class AgentCollaborationService {
     private readonly tasks: ExpertTaskStore,
     private readonly experts: ExpertStore,
     private readonly dispatch: ExpertDispatchService,
-    private readonly work: Pick<WorkOrchestrationStore, "getWorkInternal" | "listDagExecutions" | "getDagRevision">,
+    private readonly work: Pick<
+      WorkOrchestrationStore,
+      "getWorkInternal" | "listDagExecutions" | "getDagRevision" | "addDagCardMessage"
+    >,
     private readonly workers: Pick<PersistentWorkerRegistry, "list">,
   ) {}
 
@@ -196,12 +204,40 @@ export class AgentCollaborationService {
       }
       throw error;
     }
+    const resolvedTargetNodeId =
+      input.targetNodeId?.trim() ||
+      (input.targetCardId?.trim() ? input.targetCardId.trim().split("/").slice(2).join("/") : undefined);
+    let messageId: string | undefined;
+    if (resolvedTargetNodeId) {
+      const message = this.work.addDagCardMessage({
+        workItemId,
+        expectedDagRevision: execution.createdDagRevision,
+        sourceNodeId: sourceNode.id,
+        sourceNodeExecutionId: execution.nodeExecutionId,
+        targetNodeId: resolvedTargetNodeId,
+        targetExpertId,
+        mode: input.mode,
+        initiatorKind: "agent",
+        senderId: sourceTask.expertId,
+        question,
+        contextExcerpt: suppliedContext || null,
+        requestVersion: input.requestVersion ?? 1,
+        requestDigest,
+        status: childTask.status === "running" ? "running" : "queued",
+        childTaskId: childTask.taskId,
+        consumableByNodeExecutionId: execution.nodeExecutionId,
+      });
+      messageId = message.messageId;
+    }
+
     return {
       mode: input.mode,
       status: childTask.status,
       childTaskId: childTask.taskId,
       expertId: targetExpertId,
       sourceNodeExecutionId: execution.nodeExecutionId,
+      ...(resolvedTargetNodeId ? { targetNodeId: resolvedTargetNodeId } : {}),
+      ...(messageId ? { messageId } : {}),
       advisoryOnly: true,
       followUp: {
         required: true,

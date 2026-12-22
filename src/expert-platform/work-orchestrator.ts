@@ -226,16 +226,10 @@ function isRetryable(reason: string): boolean {
   );
 }
 
-function requiredWorkspaceAccessForWorkflow(
-  workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>,
-): "read-only" | "read-write" | undefined {
-  if (
-    workflow.definition.change?.mode === "code_change" ||
-    workflow.definition.change?.mode === "conditional_code_change"
-  )
-    return "read-write";
-  if (workflow.definition.change?.mode === "readonly") return "read-only";
-  return undefined;
+function requiredWorkspaceAccessForWork(
+  work: Pick<WorkItemRecord, "workspaceMutationAuthorization">,
+): "read-only" | "read-write" {
+  return work.workspaceMutationAuthorization === "allowed" ? "read-write" : "read-only";
 }
 
 function preferredBackendForWork(work: WorkItemRecord): "claude" | "codex" | undefined {
@@ -245,26 +239,32 @@ function preferredBackendForWork(work: WorkItemRecord): "claude" | "codex" | und
   return undefined;
 }
 
-function effectiveVerificationSteps(
-  workflow: ReturnType<WorkOrchestrationStore["getWorkflow"]>,
-  resolved: ResolvedDispatch,
-): VerificationPolicyStep[] {
+function effectiveVerificationSteps(work: WorkItemRecord, resolved: ResolvedDispatch): VerificationPolicyStep[] {
+  const baseSteps = work.policyContextSeed.verificationSteps ?? [];
   const repositorySteps =
-    workflow.definition.change?.mode === "code_change" || workflow.definition.change?.mode === "conditional_code_change"
+    work.workspaceMutationAuthorization === "allowed"
       ? (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [])
       : [];
   let steps: VerificationPolicyStep[];
   try {
-    steps = normalizeVerificationPolicy([...workflow.definition.validation.required, ...repositorySteps]);
+    steps = normalizeVerificationPolicy([...baseSteps, ...repositorySteps]);
   } catch {
     throw new Error("VERIFICATION_POLICY_INVALID");
   }
-  if (
-    workflow.definition.change?.mode === "code_change" ||
-    workflow.definition.change?.mode === "conditional_code_change"
-  ) {
+  const requiredVerificationTypes = [
+    ...new Set(
+      work.pinnedPolicyObligations
+        .filter(
+          (obligation) =>
+            obligation.satisfaction.kind === "evidence" &&
+            ["build", "unit_test"].includes(obligation.satisfaction.type),
+        )
+        .map((obligation) => (obligation.satisfaction.kind === "evidence" ? obligation.satisfaction.type : "")),
+    ),
+  ];
+  if (requiredVerificationTypes.length > 0) {
     const evidenceTypes = new Set(steps.map((step) => step.evidenceType));
-    const missing = ["build", "unit_test"].filter((type) => !evidenceTypes.has(type));
+    const missing = requiredVerificationTypes.filter((type) => !evidenceTypes.has(type));
     if (missing.length > 0) throw new Error("VERIFICATION_POLICY_MISSING:" + missing.join(","));
   }
   return steps;
@@ -438,11 +438,7 @@ export class WorkOrchestrator {
       this.workStore.markSourceObservationReconciled(observationId, "noop", now);
       return this.detail(work.workItemId, principalId, scope);
     }
-    const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
-    const policy = workflow.definition.source?.terminal ?? {
-      active: "cancel",
-      waitingReview: "retain_review" as const,
-    };
+    const policy = work.lifecyclePolicy.sourceTerminal;
     if (work.status === "waiting_review" && policy.waitingReview === "retain_review") {
       this.workStore.markSourceObservationReconciled(observationId, "retain_review", now);
       return this.detail(work.workItemId, principalId, scope);
@@ -530,12 +526,11 @@ export class WorkOrchestrator {
       );
       return this.detail(workItemId, principalId, scope);
     }
-    const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const consumedTurns = Math.max(
       task.continuationCount + 1,
       this.tasks.listRunTurns(task.taskId, principalId, scope).length,
     );
-    if (consumedTurns >= workflow.definition.lifecycle.continuation.maxTurnsPerRun) {
+    if (consumedTurns >= work.lifecyclePolicy.continuation.maxTurnsPerRun) {
       this.workStore.blockWork(
         work.workItemId,
         work.principalId,
@@ -688,7 +683,6 @@ export class WorkOrchestrator {
     if (work.orchestrationEngine === "dynamic-dag") {
       return this.detail(workItemId, principalId, scope);
     }
-    const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
     this.workStore.assertWorkOrchestrationClaim(workItemId, this.orchestrationOwnerId, orchestrationEpoch, now);
     work = this.reconcilePublicationLifecycle(work, now, fence);
     if (TERMINAL_WORK.has(work.status) || work.status === "blocked") {
@@ -932,11 +926,10 @@ export class WorkOrchestrator {
       return this.detail(work.workItemId, principalId, scope);
     }
 
-    const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const reworkCount = attempts.filter(
       (item) => item.reason === "human_rework" || item.reason === "review_rework",
     ).length;
-    if (reworkCount >= workflow.definition.lifecycle.attempt.maxReworks) {
+    if (reworkCount >= work.lifecyclePolicy.attempt.maxReworks) {
       this.workStore.transitionWork(work.workItemId, principalId, scope, work.stateRevision, "failed", now);
       return this.detail(work.workItemId, principalId, scope);
     }
@@ -1001,8 +994,15 @@ export class WorkOrchestrator {
       if (gate.ready && !TERMINAL_WORK.has(work.status)) {
         work = this.workStore.transitionWork(workItemId, principalId, scope, work.stateRevision, "completed", now);
       }
-      const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
-      if (workflow.definition.publication?.required && !TERMINAL_WORK.has(work.status) && !agentReviewDecision) {
+      const publicationRequired = this.workStore
+        .getEffectiveDagObligations(work.workItemId)
+        .some(
+          (obligation) =>
+            obligation.satisfaction.kind === "fact" &&
+            obligation.satisfaction.key === "publication.succeeded" &&
+            obligation.satisfaction.equals === true,
+        );
+      if (publicationRequired && !TERMINAL_WORK.has(work.status) && !agentReviewDecision) {
         return this.reconcileWork(workItemId, principalId, scope, now);
       }
     } else if (input.decision === "rework" && work.status === "waiting_review") {
@@ -1653,7 +1653,6 @@ export class WorkOrchestrator {
     audit: { reviewContext?: string; whatShouldChange?: string; createdBy?: string } = {},
     fence?: WorkOrchestrationFence,
   ): WorkAttemptRecord {
-    const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const resolved = this.dispatch.resolve({
       principalId: work.principalId,
       scope: work.scope,
@@ -1662,8 +1661,7 @@ export class WorkOrchestrator {
       selectionMode: work.requestedExpertId ? "explicit" : "auto",
       repositoryId: work.repositoryId ?? undefined,
       deploymentId: work.requestedDeploymentId ?? undefined,
-      requiredRuntimeProfile: workflow.definition.execution.requiredRuntimeProfile,
-      requiredWorkspaceAccess: requiredWorkspaceAccessForWorkflow(workflow),
+      requiredWorkspaceAccess: requiredWorkspaceAccessForWork(work),
       preferredBackend: preferredBackendForWork(work),
     });
     const attempt = this.workStore.createWorkAttempt(
@@ -1695,7 +1693,7 @@ export class WorkOrchestrator {
     resolved: ResolvedDispatch,
     now: number,
   ): WorkspaceRecord {
-    const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
+    const work = this.workStore.getWorkInternal(workItemId);
     return this.workStore.ensureWorkspace(
       workItemId,
       attempt.workAttemptId,
@@ -1706,7 +1704,7 @@ export class WorkOrchestrator {
         ...(resolved.deploymentSnapshot?.repository?.branch
           ? { branch: resolved.deploymentSnapshot.repository.branch }
           : {}),
-        cleanupPolicy: workflow.definition.execution.workspace.cleanup,
+        cleanupPolicy: work.lifecyclePolicy.workspace.cleanup,
       },
       now,
     );
@@ -1725,11 +1723,7 @@ export class WorkOrchestrator {
         selectionMode: "explicit",
         repositoryId: work.repositoryId ?? undefined,
         deploymentId: attempt.deploymentId,
-        requiredRuntimeProfile: this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion).definition
-          .execution.requiredRuntimeProfile,
-        requiredWorkspaceAccess: requiredWorkspaceAccessForWorkflow(
-          this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion),
-        ),
+        requiredWorkspaceAccess: requiredWorkspaceAccessForWork(work),
         preferredBackend: preferredBackendForWork(work),
       });
       if (fresh.deploymentConfigVersion !== attempt.deploymentConfigVersion) {
@@ -1743,8 +1737,7 @@ export class WorkOrchestrator {
       );
     }
 
-    const workflow = this.workStore.getWorkflow(attempt.workflowId, attempt.workflowVersion);
-    const validationSnapshot = effectiveVerificationSteps(workflow, resolved);
+    const validationSnapshot = effectiveVerificationSteps(work, resolved);
     const workspace = this.ensureWorkspace(work.workItemId, attempt, resolved, Date.now());
     attempt = this.workStore.getWorkAttempt(attempt.workAttemptId);
 
@@ -1761,8 +1754,6 @@ export class WorkOrchestrator {
         deploymentId: resolved.deploymentId,
         workItemId: work.workItemId,
         workAttemptId: attempt.workAttemptId,
-        workflowId: attempt.workflowId,
-        workflowVersion: attempt.workflowVersion,
         workspaceKey: workspace.workspaceKey,
         ...(workspace.ownerWorkerId
           ? {
@@ -1773,7 +1764,7 @@ export class WorkOrchestrator {
             }
           : {}),
         validationSnapshot,
-        executionWorkspaceAccess: requiredWorkspaceAccessForWorkflow(workflow),
+        executionWorkspaceAccess: requiredWorkspaceAccessForWork(work),
       },
       resolved,
     );
@@ -1783,7 +1774,6 @@ export class WorkOrchestrator {
   private dispatchReviewTask(
     work: WorkItemRecord,
     attempt: WorkAttemptRecord,
-    reviewerExpertId: string | undefined,
     reviewerDeploymentId: string | undefined,
     now: number,
   ): WorkAttemptRecord {
@@ -1829,19 +1819,8 @@ export class WorkOrchestrator {
       problem: work.description,
       repositoryId: work.repositoryId ?? undefined,
     };
-    const resolved = reviewerDeploymentId
-      ? this.dispatch.resolveForDeployment(dispatchInput, reviewerDeploymentId)
-      : reviewerExpertId
-        ? this.dispatch.resolve({
-            ...dispatchInput,
-            expertId: reviewerExpertId,
-            selectionMode: "explicit",
-            requiredWorkspaceAccess: "read-only",
-            preferredBackend: preferredBackendForWork(work),
-          })
-        : (() => {
-            throw new Error("SHARED_REVIEWER_NOT_CONFIGURED");
-          })();
+    if (!reviewerDeploymentId) throw new Error("SHARED_REVIEWER_NOT_CONFIGURED");
+    const resolved = this.dispatch.resolveForDeployment(dispatchInput, reviewerDeploymentId);
     const subjectRevision = work.currentSubjectRevision;
     if (!subjectRevision) throw new Error("WORK_SUBJECT_REQUIRED");
     const requirementSnapshot =
@@ -1898,8 +1877,6 @@ export class WorkOrchestrator {
         deploymentId: resolved.deploymentId,
         workItemId: work.workItemId,
         workAttemptId: attempt.workAttemptId,
-        workflowId: attempt.workflowId,
-        workflowVersion: attempt.workflowVersion,
         workspaceKey: workspace.workspaceKey,
         ...(workspace.environmentRevision > 0 &&
         workspace.environmentImage &&
@@ -2107,8 +2084,26 @@ export class WorkOrchestrator {
     now: number,
     fence?: WorkOrchestrationFence,
   ): WorkItemRecord {
-    const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
-    if (!workflow.definition.publication?.required) return work;
+    const obligations = this.workStore.getEffectiveDagObligations(work.workItemId);
+    const publicationRequired = obligations.some(
+      (obligation) =>
+        obligation.satisfaction.kind === "fact" &&
+        obligation.satisfaction.key === "publication.succeeded" &&
+        obligation.satisfaction.equals === true,
+    );
+    if (!publicationRequired) return work;
+    const publicationApprovalRequired = obligations.some(
+      (obligation) =>
+        obligation.satisfaction.kind === "fact" &&
+        obligation.satisfaction.key === "approval.publish_work_branch.publication_artifact.approved" &&
+        obligation.satisfaction.equals === true,
+    );
+    const changeRequestRequired = obligations.some(
+      (obligation) =>
+        obligation.satisfaction.kind === "fact" &&
+        obligation.satisfaction.key === "change_request.created" &&
+        obligation.satisfaction.equals === true,
+    );
     if (!this.publications) throw new Error("PUBLICATION_STORE_UNAVAILABLE");
     if (!work.currentSubjectRevision || !/^workspace:[a-f0-9]{64}$/i.test(work.currentSubjectRevision)) return work;
 
@@ -2191,7 +2186,7 @@ export class WorkOrchestrator {
     }
 
     publication = this.publications.getPublication(publication.publicationId);
-    if (publication.state === "prepared" && workflow.definition.publication?.approvalRequired === false) {
+    if (publication.state === "prepared" && !publicationApprovalRequired) {
       publication = this.publications.transitionPublication(publication.publicationId, "approved", {}, now);
     }
 
@@ -2231,7 +2226,7 @@ export class WorkOrchestrator {
       );
     }
 
-    if (workflow.definition.completion.require.includes("change_request_created") && this.changeRequests) {
+    if (changeRequestRequired && this.changeRequests) {
       let changeRequest = this.changeRequests.getByPublication(publication.publicationId);
       if (!changeRequest) {
         const attempt = this.workStore
@@ -2501,14 +2496,19 @@ export class WorkOrchestrator {
       return this.detail(current.workItemId, current.principalId, current.scope);
     }
     current = this.workStore.getWork(current.workItemId, current.principalId, current.scope);
-    const workflow = this.workStore.getWorkflow(current.workflowId, current.workflowVersion);
+    const reviewRequired = this.workStore
+      .getEffectiveDagObligations(current.workItemId)
+      .some(
+        (obligation) =>
+          obligation.satisfaction.kind === "fact" &&
+          obligation.satisfaction.key === "review.accepted" &&
+          obligation.satisfaction.equals === true,
+      );
     const sharedReviewer = this.workStore.getSharedReviewerConfig();
-    const reviewerExpertId = workflow.definition.review.reviewerExpertId;
-    const reviewerDeploymentId =
-      !reviewerExpertId && sharedReviewer.enabled ? (sharedReviewer.deploymentId ?? undefined) : undefined;
-    if (workflow.definition.review.required && (reviewerExpertId || reviewerDeploymentId)) {
+    const reviewerDeploymentId = sharedReviewer.enabled ? (sharedReviewer.deploymentId ?? undefined) : undefined;
+    if (reviewRequired && reviewerDeploymentId) {
       try {
-        this.dispatchReviewTask(current, attempt, reviewerExpertId, reviewerDeploymentId, now);
+        this.dispatchReviewTask(current, attempt, reviewerDeploymentId, now);
         return this.detail(current.workItemId, current.principalId, current.scope);
       } catch (error) {
         const blocked = this.handleDispatchFailure(
@@ -2531,12 +2531,12 @@ export class WorkOrchestrator {
         current.scope,
         current.stateRevision,
         "succeeded",
-        workflow.definition.review.required ? "waiting_review" : "running",
+        reviewRequired ? "waiting_review" : "running",
         now,
         fence,
       );
     }
-    if (!workflow.definition.review.required) {
+    if (!reviewRequired) {
       const gate = this.workStore.evaluateCompletionGate(current.workItemId, current.principalId, current.scope);
       if (gate.ready && !TERMINAL_WORK.has(current.status)) {
         current = this.workStore.transitionWork(
@@ -2580,9 +2580,9 @@ export class WorkOrchestrator {
       return this.detail(current.workItemId, current.principalId, current.scope);
     }
 
-    const workflow = this.workStore.getWorkflow(current.workflowId, current.workflowVersion);
+    const failureRetry = current.lifecyclePolicy.retry.failure;
     const runCount = this.tasks.runCount(task.taskId);
-    if (isRetryable(reason) && runCount < workflow.definition.lifecycle.retry.failure.maxRunsPerWorkAttempt) {
+    if (failureRetry.enabled && isRetryable(reason) && runCount < failureRetry.maxRunsPerWorkAttempt) {
       if (current.nextActionType === "failure_retry" && current.nextActionAt !== null) {
         if (current.nextActionAt <= now) {
           this.tasks.requeueForRetry(task.taskId, attempt.workAttemptId, reason, now);
@@ -2592,10 +2592,7 @@ export class WorkOrchestrator {
         return this.detail(current.workItemId, current.principalId, current.scope);
       }
       const retryIndex = Math.max(0, runCount - 1);
-      const backoff = Math.min(
-        workflow.definition.lifecycle.retry.failure.initialBackoffMs * 2 ** retryIndex,
-        workflow.definition.lifecycle.retry.failure.maxBackoffMs,
-      );
+      const backoff = Math.min(failureRetry.initialBackoffMs * 2 ** retryIndex, failureRetry.maxBackoffMs);
       this.workStore.scheduleNextAction(
         current.workItemId,
         current.stateRevision,
@@ -2652,7 +2649,6 @@ export class WorkOrchestrator {
     const reviewTask = latest?.reviewTaskId ? this.tasks.get(latest.reviewTaskId, principalId, scope) : null;
     const turns = currentTask ? this.tasks.listRunTurns(currentTask.taskId, principalId, scope) : [];
     const workspace = latest?.workspaceId ? this.workStore.getWorkspace(latest.workspaceId) : null;
-    const workflow = this.workStore.getWorkflow(work.workflowId, work.workflowVersion);
     const verificationResults = currentTask?.verificationResults ?? [];
     const approvals = this.workStore.listApprovals(workItemId);
     const publicationRecord = this.publications?.listPublications(workItemId).at(-1) ?? null;
@@ -2773,8 +2769,6 @@ export class WorkOrchestrator {
       ? {
           ready: dag.completion.ready,
           missing: [...dag.completion.missing],
-          workflowId: work.workflowId,
-          workflowVersion: work.workflowVersion,
           subjectRevision: work.currentSubjectRevision,
         }
       : this.workStore.evaluateCompletionGate(workItemId, principalId, scope);
@@ -2790,14 +2784,14 @@ export class WorkOrchestrator {
       workspace,
       verification: {
         requiredEvidence: this.workStore.getEffectiveRequiredEvidence(workItemId),
-        requiredSteps: currentTask?.validationSnapshot ?? workflow.definition.validation.required,
+        requiredSteps: currentTask?.validationSnapshot ?? work.policyContextSeed.verificationSteps ?? [],
         results: verificationResults,
         passed: verificationResults.filter((item) => item.status === "passed").length,
         failed: verificationResults.filter((item) => item.status === "failed").length,
       },
       gate,
       runtime: {
-        requiredProfile: workflow.definition.execution.requiredRuntimeProfile ?? null,
+        requiredProfile: null,
         effectiveProfile:
           (latest?.dispatchBinding && typeof latest.dispatchBinding.runtimeProfile === "string"
             ? latest.dispatchBinding.runtimeProfile

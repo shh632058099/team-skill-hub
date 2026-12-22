@@ -178,7 +178,6 @@ test("orchestrator maintains a read-only shadow DAG projection without changing 
       {
         ...submission,
         idempotencyKey: "shadow-stage",
-        workflowId: "investigation",
       },
       100,
     );
@@ -203,21 +202,13 @@ test("orchestrator maintains a read-only shadow DAG projection without changing 
   }
 });
 
-test("dynamic-dag workflow is staged for DAG runtime and legacy reconciler does not dispatch an attempt", () => {
+test("dynamic-dag work is staged for DAG runtime and legacy reconciler does not dispatch an attempt", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("investigation").definition;
-    f.work.putWorkflow("dynamic-investigation", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const detail = f.dynamicOrchestrator.submitWork(
       {
         ...submission,
         idempotencyKey: "dynamic-owned",
-        workflowId: "dynamic-investigation",
       },
       100,
     );
@@ -233,15 +224,13 @@ test("dynamic-dag workflow is staged for DAG runtime and legacy reconciler does 
   }
 });
 
-test("every post-cutover Work is owned by DAG runtime even when Workflow graph mode is legacy single-node", () => {
+test("every post-cutover Work is owned by DAG runtime", () => {
   const f = fixture();
   try {
-    assert.equal(f.work.getWorkflow("investigation").definition.graph.mode, "single-node");
     const detail = f.dynamicOrchestrator.submitWork(
       {
         ...submission,
         idempotencyKey: "cutover-investigation",
-        workflowId: "investigation",
       },
       100,
     );
@@ -260,19 +249,14 @@ test("every post-cutover Work is owned by DAG runtime even when Workflow graph m
 test("dynamic get_work exposes one authoritative completion gate from DAG evidence", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("investigation").definition;
-    f.work.putWorkflow("dynamic-gate", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: ["unit_test"], required: [] },
-      review: { required: false },
-      completion: { require: ["required_evidence_passed", "no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const detail = f.dynamicOrchestrator.submitWork(
       {
         ...submission,
         idempotencyKey: "dynamic-gate",
-        workflowId: "dynamic-gate",
+        policy: {
+          requiredEvidence: ["unit_test"],
+          reviewRequired: false,
+        },
       },
       100,
     );
@@ -397,18 +381,11 @@ test("dynamic get_work exposes one authoritative completion gate from DAG eviden
 test("dynamic-dag cancel fences DAG execution and cancels correlated verification task", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("investigation").definition;
-    f.work.putWorkflow("dynamic-cancel", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const detail = f.dynamicOrchestrator.submitWork(
       {
         ...submission,
         idempotencyKey: "dynamic-cancel",
-        workflowId: "dynamic-cancel",
+        policy: { requiredEvidence: [] },
       },
       100,
     );
@@ -483,18 +460,11 @@ test("dynamic-dag cancel fences DAG execution and cancels correlated verificatio
 test("dynamic-dag cancel preserves an in-flight publication push as external outcome unknown", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("investigation").definition;
-    f.work.putWorkflow("dynamic-push-cancel", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const detail = f.dynamicOrchestrator.submitWork(
       {
         ...submission,
         idempotencyKey: "dynamic-push-cancel",
-        workflowId: "dynamic-push-cancel",
+        policy: { requiredEvidence: [] },
       },
       100,
     );
@@ -647,18 +617,10 @@ test("dynamic-dag cancel preserves an in-flight publication push as external out
 test("dynamic-dag resume only clears blocked state and leaves execution to DAG runtime", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("investigation").definition;
-    f.work.putWorkflow("dynamic-resume", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const detail = f.dynamicOrchestrator.submitWork(
       {
         ...submission,
         idempotencyKey: "dynamic-resume",
-        workflowId: "dynamic-resume",
       },
       100,
     );
@@ -681,60 +643,29 @@ test("dynamic-dag resume only clears blocked state and leaves execution to DAG r
   }
 });
 
-test("WorkAttempt pins workflow validation policy into ExpertTask and Worker claim", () => {
+test("WorkAttempt pins work verification policy into ExpertTask and Worker claim", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("code-fix-default").definition;
     const validationV1 = [
       {
         id: "unit-test",
-        type: "command",
+        type: "command" as const,
         argv: ["npm", "test"],
         timeoutMs: 120_000,
         evidenceType: "unit_test",
       },
     ];
-    f.work.putWorkflow(
-      "verified-readonly",
-      1,
-      {
-        ...base,
-        validation: {
-          requiredEvidence: ["expert_result", "unit_test"],
-          required: validationV1,
-        },
-      },
-      100,
-    );
 
     const detail = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "work-validation-snapshot",
-      workflowId: "verified-readonly",
-    });
-    assert.equal(detail.attempts[0]!.workflowVersion, 1);
-    assert.deepEqual(detail.currentTask!.validationSnapshot, validationV1);
-
-    f.work.putWorkflow(
-      "verified-readonly",
-      2,
-      {
-        ...base,
-        validation: {
-          requiredEvidence: ["expert_result", "lint"],
-          required: [
-            {
-              id: "lint",
-              type: "command",
-              argv: ["npm", "run", "lint"],
-              timeoutMs: 60_000,
-              evidenceType: "lint",
-            },
-          ],
-        },
+      policy: {
+        requiredEvidence: ["expert_result", "unit_test"],
+        verificationSteps: validationV1,
+        reviewRequired: true,
       },
-      200,
-    );
+    });
+    assert.deepEqual(detail.currentTask!.validationSnapshot, validationV1);
     assert.deepEqual(f.tasks.get(detail.currentTask!.taskId, "alice", "team-a").validationSnapshot, validationV1);
 
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
@@ -861,7 +792,13 @@ test("code-change work auto-routes Claude submission to the Claude write deploym
       sourceRef: "claude-auto-code-change",
       title: "Fix OTA bug",
       description: "fix one low-risk OTA boundary bug",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: false },
+        changeRequestRequired: true,
+      },
       expertId: "ota",
     });
 
@@ -940,7 +877,13 @@ test("code-change blocks before ExpertTask dispatch when concrete build and unit
       sourceRef: "verification-policy-missing",
       title: "Fix OTA bug",
       description: "fix an OTA bug",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: false },
+        changeRequestRequired: true,
+      },
       expertId: "ota",
     });
 
@@ -1058,7 +1001,13 @@ test("repository verification policy is pinned into code-change task and makes i
       sourceRef: "repository-verification-policy",
       title: "Fix OTA bug",
       description: "fix an OTA bug",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: false },
+        changeRequestRequired: true,
+      },
       expertId: "ota",
     });
 
@@ -1079,24 +1028,11 @@ test("repository verification policy is pinned into code-change task and makes i
 
     const readonlyStep = {
       id: "metadata-check",
-      type: "command",
+      type: "command" as const,
       argv: ["sh", "-lc", "test -f CMakeLists.txt"],
       timeoutMs: 30_000,
       evidenceType: "metadata_check",
     };
-    const investigation = work.getWorkflow("investigation").definition;
-    work.putWorkflow(
-      "readonly-with-local-check",
-      1,
-      {
-        ...investigation,
-        validation: {
-          requiredEvidence: ["expert_result", "metadata_check"],
-          required: [readonlyStep],
-        },
-      },
-      500,
-    );
     const readonly = submitPreCutoverLegacy(orchestrator, db, {
       principalId: "alice",
       scope: "team-a",
@@ -1106,7 +1042,10 @@ test("repository verification policy is pinned into code-change task and makes i
       sourceRef: "readonly-repository-verification-policy",
       title: "Count source lines",
       description: "count source lines without modifying files",
-      workflowId: "readonly-with-local-check",
+      policy: {
+        requiredEvidence: ["expert_result", "metadata_check"],
+        verificationSteps: [readonlyStep],
+      },
       expertId: "ota",
     });
     assert.equal(readonly.currentTask?.deploymentId, "ota-read");
@@ -1123,27 +1062,20 @@ test("repository verification policy is pinned into code-change task and makes i
 test("verification command-not-found blocks as environment failure instead of continuing the agent", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("investigation").definition;
     const buildStep = {
       id: "build",
-      type: "command",
+      type: "command" as const,
       argv: ["sh", "-lc", "missing-build-command"],
       timeoutMs: 30_000,
       evidenceType: "build",
     };
-    f.work.putWorkflow(
-      "readonly-verified",
-      1,
-      {
-        ...base,
-        validation: { requiredEvidence: ["expert_result", "build"], required: [buildStep] },
-      },
-      100,
-    );
     const detail = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "verification-exit-127",
-      workflowId: "readonly-verified",
+      policy: {
+        requiredEvidence: ["expert_result", "build"],
+        verificationSteps: [buildStep],
+      },
     });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     const subjectRevision = "f".repeat(40);
@@ -1176,27 +1108,20 @@ test("verification command-not-found blocks as environment failure instead of co
 test("verification process failure blocks as environment failure instead of continuing the agent", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("investigation").definition;
     const buildStep = {
       id: "build",
-      type: "command",
+      type: "command" as const,
       argv: ["sh", "-lc", "cmake --build /tmp/build"],
       timeoutMs: 30_000,
       evidenceType: "build",
     };
-    f.work.putWorkflow(
-      "readonly-process-verified",
-      1,
-      {
-        ...base,
-        validation: { requiredEvidence: ["expert_result", "build"], required: [buildStep] },
-      },
-      100,
-    );
     const detail = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "verification-process-failed",
-      workflowId: "readonly-process-verified",
+      policy: {
+        requiredEvidence: ["expert_result", "build"],
+        verificationSteps: [buildStep],
+      },
     });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     const subjectRevision = "e".repeat(40);
@@ -1315,6 +1240,7 @@ test("reconciliation candidates skip manual waiting_review without automatic pro
     const detail = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "manual-review-not-polled",
+      policy: { reviewRequired: true },
     });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     f.tasks.complete(claim, "done", 2_000, { commitSha: "a".repeat(40) });
@@ -1340,7 +1266,6 @@ test("reconciliation candidates can be filtered by orchestration engine", () => 
       sourceType: "mcp",
       title: "legacy",
       description: "legacy",
-      workflowId: "investigation",
     });
     markPreCutoverLegacy(f.db, legacy.workItemId);
     const dynamic = f.work.createOrReuseWork({
@@ -1350,7 +1275,6 @@ test("reconciliation candidates can be filtered by orchestration engine", () => 
       sourceType: "mcp",
       title: "dynamic",
       description: "dynamic",
-      workflowId: "investigation",
     });
 
     const legacyCandidates = (f.work.listReconciliationWorkIds as any)(100, 100, "legacy-single-node") as string[];
@@ -1375,7 +1299,6 @@ test("legacy active reconciliation does not visit dynamic-dag WorkItems", () => 
       sourceType: "mcp",
       title: "legacy",
       description: "legacy",
-      workflowId: "investigation",
     });
     markPreCutoverLegacy(f.db, legacy.workItemId);
     const dynamic = f.work.createOrReuseWork({
@@ -1385,7 +1308,6 @@ test("legacy active reconciliation does not visit dynamic-dag WorkItems", () => 
       sourceType: "mcp",
       title: "dynamic",
       description: "dynamic",
-      workflowId: "investigation",
     });
     const visited: string[] = [];
     (f.dynamicOrchestrator as any).reconcileWork = (workItemId: string) => {
@@ -1412,7 +1334,6 @@ test("active reconciliation isolates one failing legacy WorkItem and continues w
       sourceType: "mcp",
       title: "a",
       description: "a",
-      workflowId: "investigation",
     });
     const second = f.work.createOrReuseWork({
       principalId: "alice",
@@ -1421,7 +1342,6 @@ test("active reconciliation isolates one failing legacy WorkItem and continues w
       sourceType: "mcp",
       title: "b",
       description: "b",
-      workflowId: "investigation",
     });
     markPreCutoverLegacy(f.db, first.workItemId);
     markPreCutoverLegacy(f.db, second.workItemId);
@@ -1450,7 +1370,11 @@ test("active reconciliation isolates one failing legacy WorkItem and continues w
 test("active reconciliation advances completed tasks without a client read", () => {
   const f = fixture();
   try {
-    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "work-active-reconcile" });
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "work-active-reconcile",
+      policy: { reviewRequired: true },
+    });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     f.tasks.complete(claim, "background result", 2_000, { commitSha: "c".repeat(40) });
 
@@ -1491,6 +1415,7 @@ test("startup reconciliation recovers durable work after stores reopen", () => {
     const detail = submitPreCutoverLegacy(orchestrator, db, {
       ...submission,
       idempotencyKey: "work-restart-reconcile",
+      policy: { reviewRequired: true },
     });
     const claim = tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     tasks.complete(claim, "completed while hub is restarting", 2_000, { commitSha: "d".repeat(40) });
@@ -1540,7 +1465,11 @@ test("startup reconciliation recovers a durable rework request created before it
       active: true,
     });
     let orchestrator = new WorkOrchestrator(work, tasks, new ExpertDispatchService(experts, tasks));
-    const detail = submitPreCutoverLegacy(orchestrator, db, { ...submission, idempotencyKey: "work-rework-restart" });
+    const detail = submitPreCutoverLegacy(orchestrator, db, {
+      ...submission,
+      idempotencyKey: "work-rework-restart",
+      policy: { reviewRequired: true },
+    });
     const taskClaim = tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     tasks.complete(taskClaim, "initial result", 2_000, { commitSha: "e".repeat(40) });
     const waiting = orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
@@ -1592,7 +1521,11 @@ test("startup reconciliation recovers a durable rework request created before it
 test("blocked rework preserves its durable action and resumes as rework instead of initial", () => {
   const f = fixture();
   try {
-    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "work-rework-block-resume" });
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "work-rework-block-resume",
+      policy: { reviewRequired: true },
+    });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     f.tasks.complete(claim, "initial result", 2_000, { commitSha: "9".repeat(40) });
     const waiting = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
@@ -1657,7 +1590,10 @@ test("blocked rework preserves its durable action and resumes as rework instead 
 test("successful task becomes revision-bound evidence then accepted review completes work", () => {
   const f = fixture();
   try {
-    const detail = f.orchestrator.submitWork(submission);
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      policy: { reviewRequired: true },
+    });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     f.tasks.complete(claim, "read-only OTA result", 2_000, {
       repositoryUrl: "https://example.test/ota.git",
@@ -1702,18 +1638,53 @@ test("successful task becomes revision-bound evidence then accepted review compl
   }
 });
 
+test("generic review obligation drives human review without policy reviewRequired", () => {
+  const f = fixture();
+  try {
+    const reviewRequirement = {
+      id: "user:explicit-review-gate",
+      source: "user" as const,
+      strength: "required" as const,
+      condition: { kind: "always" as const },
+      satisfaction: { kind: "fact" as const, key: "review.accepted", equals: true },
+    };
+    const detail = submitPreCutoverLegacy(
+      f.orchestrator,
+      f.db,
+      {
+        ...submission,
+        idempotencyKey: "generic-review-gate",
+        description: "Run the requested investigation and preserve the explicit review obligation.",
+        requirements: [reviewRequirement],
+      },
+      100,
+    );
+    const task = detail.currentTask!;
+    const claim = f.tasks.claim("worker-a", 200, 30_000, "ota")!;
+    assert.equal(claim.taskId, task.taskId);
+    f.tasks.complete(claim, "analysis complete", 300, { commitSha: "a".repeat(40) });
+
+    const waiting = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 400);
+    assert.equal(waiting.work.status, "waiting_review");
+    assert.equal(
+      waiting.reviewTask,
+      null,
+      "without Shared Reviewer configuration the generic review gate waits for a human",
+    );
+    assert.equal(waiting.gate.ready, false);
+  } finally {
+    f.close();
+  }
+});
+
 test("configured reviewer expert runs an independent owner-affine review task and records accepted review", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow("agent-reviewed", 1, {
-      ...structuredClone(base),
-      review: { required: true, reviewerExpertId: "ota" },
-    });
+    f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "ota-default", maxReworkAttempts: 2 });
     const detail = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "agent-reviewed-work",
-      workflowId: "agent-reviewed",
+      policy: { reviewRequired: true },
     });
     const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
     f.work.assignWorkspaceOwner(
@@ -1735,9 +1706,17 @@ test("configured reviewer expert runs an independent owner-affine review task an
 
     const reviewClaim = f.tasks.claim("worker-a", 3_100, 30_000, "ota")!;
     assert.equal(reviewClaim.taskId, reviewing.reviewTask!.taskId);
-    f.tasks.complete(reviewClaim, JSON.stringify({ decision: "accepted", reason: "looks good" }), 3_200, {
-      commitSha: "a".repeat(40),
-    });
+    f.tasks.complete(
+      reviewClaim,
+      JSON.stringify({
+        decision: "accepted",
+        reason: "looks good",
+        summary: "The current subject is correct.",
+        requirementCoverage: [{ requirement: "Current requirements", status: "passed" }],
+      }),
+      3_200,
+      { commitSha: "a".repeat(40) },
+    );
 
     const completed = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 4_000);
     assert.equal(completed.work.status, "completed");
@@ -1761,16 +1740,26 @@ test("configured reviewer expert runs an independent owner-affine review task an
 test("required build and unit evidence block before review is dispatched", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow("quality-before-review", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: ["expert_result", "build", "unit_test"], required: [] },
-      review: { required: true, reviewerExpertId: "ota" },
-    });
     const detail = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "quality-before-review",
-      workflowId: "quality-before-review",
+      policy: { reviewRequired: true },
+      requirements: [
+        {
+          id: "user:required-build",
+          source: "user",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "evidence", type: "build" },
+        },
+        {
+          id: "user:required-unit-test",
+          source: "user",
+          strength: "required",
+          condition: { kind: "always" },
+          satisfaction: { kind: "evidence", type: "unit_test" },
+        },
+      ],
     });
     const implementation = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     f.tasks.complete(implementation, "implementation result", 2_000, { commitSha: "a".repeat(40) });
@@ -1789,31 +1778,22 @@ test("required build and unit evidence block before review is dispatched", () =>
 test("worker verification results become revision-bound evidence before review", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow(
-      "verified",
-      1,
-      {
-        ...base,
-        validation: {
-          requiredEvidence: ["expert_result", "unit_test"],
-          required: [
-            {
-              id: "unit",
-              type: "command",
-              argv: ["npm", "test"],
-              timeoutMs: 60_000,
-              evidenceType: "unit_test",
-            },
-          ],
-        },
-      },
-      100,
-    );
     const detail = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "work-verified-evidence",
-      workflowId: "verified",
+      policy: {
+        requiredEvidence: ["expert_result", "unit_test"],
+        verificationSteps: [
+          {
+            id: "unit",
+            type: "command",
+            argv: ["npm", "test"],
+            timeoutMs: 60_000,
+            evidenceType: "unit_test",
+          },
+        ],
+        reviewRequired: true,
+      },
     });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     const revision = "e".repeat(40);
@@ -1852,35 +1832,25 @@ test("worker verification results become revision-bound evidence before review",
 test("failed required verification schedules continuation on the same WorkAttempt", () => {
   const f = fixture();
   try {
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow(
-      "verified-continuation",
-      1,
-      {
-        ...base,
-        lifecycle: {
-          ...base.lifecycle,
-          continuation: { maxTurnsPerRun: 2 },
-        },
-        validation: {
-          requiredEvidence: ["expert_result", "unit_test"],
-          required: [
-            {
-              id: "unit",
-              type: "command",
-              argv: ["npm", "test"],
-              timeoutMs: 60_000,
-              evidenceType: "unit_test",
-            },
-          ],
-        },
-      },
-      100,
-    );
     const detail = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "work-verification-continuation",
-      workflowId: "verified-continuation",
+      policy: {
+        lifecyclePolicy: {
+          continuation: { maxTurnsPerRun: 2 },
+        },
+        requiredEvidence: ["expert_result", "unit_test"],
+        verificationSteps: [
+          {
+            id: "unit",
+            type: "command",
+            argv: ["npm", "test"],
+            timeoutMs: 60_000,
+            evidenceType: "unit_test",
+          },
+        ],
+        reviewRequired: true,
+      },
     });
     const attempt = detail.attempts[0]!;
     const workspace = f.work.getWorkspace(attempt.workspaceId!);
@@ -1927,7 +1897,10 @@ test("failed required verification schedules continuation on the same WorkAttemp
 test("rework feedback replay creates exactly one new WorkAttempt", () => {
   const f = fixture();
   try {
-    const detail = f.orchestrator.submitWork(submission);
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      policy: { reviewRequired: true },
+    });
     const taskId = detail.currentTask!.taskId;
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     f.tasks.complete(claim, "result", 2_000, { commitSha: "b".repeat(40) });
@@ -1967,7 +1940,11 @@ test("rework feedback replay creates exactly one new WorkAttempt", () => {
 test("review rework persists the review audit context on the new WorkAttempt", () => {
   const f = fixture();
   try {
-    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "review-rework-audit" });
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "review-rework-audit",
+      policy: { reviewRequired: true },
+    });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     f.tasks.complete(claim, "result", 2_000, { commitSha: "c".repeat(40) });
     const waiting = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
@@ -2154,7 +2131,7 @@ test("durable continuation reuses the same WorkAttempt and ExpertTask but create
   }
 });
 
-test("continuation respects the workflow agent-turn budget", () => {
+test("continuation respects the work agent-turn budget", () => {
   const f = fixture();
   try {
     const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "work-continuation-limit" });
@@ -2292,16 +2269,14 @@ test("write task uses workspace content revision and invalidates prior revision 
       runtimeProfile: "codex-workspace-write",
       active: true,
     });
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow("write-verified", 1, {
-      ...structuredClone(base),
-      execution: {
-        ...structuredClone(base.execution),
-        requiredRuntimeProfile: "codex-workspace-write",
-      },
-      validation: {
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "work-write-subject",
+      workspaceMutationAuthorization: "allowed",
+      deploymentId: "ota-write",
+      policy: {
         requiredEvidence: ["expert_result", "unit_test"],
-        required: [
+        verificationSteps: [
           {
             id: "unit",
             type: "command",
@@ -2310,13 +2285,8 @@ test("write task uses workspace content revision and invalidates prior revision 
             evidenceType: "unit_test",
           },
         ],
+        reviewRequired: true,
       },
-    });
-    const detail = f.orchestrator.submitWork({
-      ...submission,
-      idempotencyKey: "work-write-subject",
-      workflowId: "write-verified",
-      deploymentId: "ota-write",
     });
     const claim = f.tasks.claim("worker-a", 1_000, 30_000, "ota")!;
     const summary = {
@@ -2628,24 +2598,15 @@ test("ensurePublication creates an owner-affine prepared-work command only after
       active: true,
       executor: { backend: "codex", modelConfig },
     });
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow("publish-ready", 1, {
-      ...structuredClone(base),
-      execution: {
-        ...structuredClone(base.execution),
-        requiredRuntimeProfile: "codex-workspace-write",
-      },
-      completion: {
-        require: [...base.completion.require, "required_approvals_approved"],
-        requiredApprovals: [{ scope: "work_completion", subjectType: "workspace_revision" }],
-      },
-    });
-
     const submitted = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "ensure-publication",
-      workflowId: "publish-ready",
+      workspaceMutationAuthorization: "allowed",
       deploymentId: "ota-publish",
+      policy: {
+        reviewRequired: true,
+        requiredApprovals: [{ scope: "work_completion", subjectType: "workspace_revision" }],
+      },
     });
     const attempt = submitted.attempts[0]!;
     const workspace = f.work.getWorkspace(attempt.workspaceId!);
@@ -2718,7 +2679,7 @@ test("ensurePublication creates an owner-affine prepared-work command only after
   }
 });
 
-test("publication-required workflow automatically prepares, pushes evidence, and completes only after exact approval", () => {
+test("publication-required work automatically prepares, pushes evidence, and completes only after exact approval", () => {
   const f = fixture(() => true);
   try {
     const modelConfig = {
@@ -2754,29 +2715,17 @@ test("publication-required workflow automatically prepares, pushes evidence, and
       active: true,
       executor: { backend: "codex", modelConfig },
     });
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow("auto-publication", 1, {
-      ...structuredClone(base),
-      execution: {
-        ...structuredClone(base.execution),
-        requiredRuntimeProfile: "codex-workspace-write",
-      },
-      publication: { required: true, mode: "work_branch" },
-      completion: {
-        require: [
-          ...base.completion.require.filter((item) => item !== "change_request_created"),
-          "required_approvals_approved",
-          "publication_succeeded",
-        ],
-        requiredApprovals: [{ scope: "publish_work_branch", subjectType: "publication_artifact" }],
-      },
-    });
 
     const submitted = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "auto-publication",
-      workflowId: "auto-publication",
+      workspaceMutationAuthorization: "allowed",
       deploymentId: "ota-auto-publish",
+      policy: {
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: true },
+        requiredApprovals: [{ scope: "publish_work_branch", subjectType: "publication_artifact" }],
+      },
     });
     const attempt = submitted.attempts[0]!;
     const workspace = f.work.getWorkspace(attempt.workspaceId!);
@@ -2941,35 +2890,17 @@ test("pushed publication recovers into a durable change request and completes af
       executor: { backend: "codex", modelConfig },
     });
 
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow("change-request-publication", 1, {
-      ...structuredClone(base),
-      execution: {
-        ...structuredClone(base.execution),
-        requiredRuntimeProfile: "codex-workspace-write",
-      },
-      change: { mode: "code_change", delivery: "merge_request" },
-      validation: {
-        requiredEvidence: ["expert_result", "build", "unit_test"],
-        required: [],
-      },
-      publication: { required: true, mode: "work_branch", approvalRequired: false },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-          "publication_succeeded",
-          "change_request_created",
-        ],
-      },
-    });
     const submitted = f.orchestrator.submitWork({
       ...submission,
       idempotencyKey: "change-request-publication",
-      workflowId: "change-request-publication",
+      workspaceMutationAuthorization: "allowed",
       deploymentId: "ota-change-request",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: false },
+        changeRequestRequired: true,
+      },
     });
     const attempt = submitted.attempts[0]!;
     const workspace = f.work.getWorkspace(attempt.workspaceId!);
@@ -3178,41 +3109,22 @@ test("single-uid-v2 survives review rework and repeated verification into public
       executor: { backend: "codex", modelConfig },
     });
 
-    const baseWorkflow = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow("dynamic-v2-acceptance", 1, {
-      ...structuredClone(baseWorkflow),
-      execution: {
-        ...structuredClone(baseWorkflow.execution),
-        requiredRuntimeProfile: "codex-workspace-write",
-      },
-      validation: {
-        requiredEvidence: ["build", "unit_test"],
-        required: [],
-      },
-      review: { required: true, reviewerExpertId: "reviewer" },
-      change: { mode: "code_change", delivery: "merge_request" },
-      publication: { required: true, mode: "work_branch", approvalRequired: false },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-          "publication_succeeded",
-          "change_request_created",
-        ],
-      },
-      graph: { mode: "dynamic-dag" },
-    });
+    f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "reviewer-ro", maxReworkAttempts: 2 });
 
     const submitted = f.dynamicOrchestrator.submitWork(
       {
         ...submission,
         idempotencyKey: "single-uid-v2-dag-acceptance",
-        workflowId: "dynamic-v2-acceptance",
+        workspaceMutationAuthorization: "allowed",
         deploymentId: "ota-v2",
         repositoryId: "ota-repo",
         description: "repair, verify, review, rework if needed, then publish",
+        policy: {
+          requiredEvidence: ["build", "unit_test"],
+          reviewRequired: true,
+          publication: { required: true, approvalRequired: false },
+          changeRequestRequired: true,
+        },
       },
       100,
     );
@@ -3227,7 +3139,7 @@ test("single-uid-v2 survives review rework and repeated verification into public
     const bindingWork = f.work.getWorkInternal(workId);
     const policyContext = policyResolver.resolve(
       bindingWork,
-      f.work.getWorkflow(bindingWork.workflowId, bindingWork.workflowVersion),
+      f.work.getRequirementSnapshot(workId, bindingWork.currentRequirementRevision).policyContext ?? null,
     );
     f.work.bindRequirementPolicyContext(
       workId,
@@ -3467,6 +3379,8 @@ test("single-uid-v2 survives review rework and repeated verification into public
         JSON.stringify({
           decision,
           reason: decision === "rework" ? "fix the remaining review issue" : "accepted after second repair",
+          summary: "Review covered the current subject and requirements.",
+          requirementCoverage: [{ requirement: "Current requirements", status: "passed" }],
         }),
         now + 2,
       );
@@ -3572,7 +3486,7 @@ test("single-uid-v2 survives review rework and repeated verification into public
   }
 });
 
-test("shared Reviewer Deployment is used for final review when Workflow has no explicit reviewer", () => {
+test("shared Reviewer Deployment is used for final review", () => {
   const f = fixture();
   try {
     f.experts.putDefinition({
@@ -3592,7 +3506,11 @@ test("shared Reviewer Deployment is used for final review when Workflow has no e
       active: true,
     });
     f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-codex", maxReworkAttempts: 2 });
-    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "shared-reviewer-work" });
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "shared-reviewer-work",
+      policy: { reviewRequired: true },
+    });
     const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
     f.work.assignWorkspaceOwner(
       workspace.workspaceId,
@@ -3659,7 +3577,11 @@ test("shared Reviewer rework creates a fresh WorkAttempt and carries structured 
       active: true,
     });
     f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-codex", maxReworkAttempts: 1 });
-    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "shared-reviewer-rework" });
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "shared-reviewer-rework",
+      policy: { reviewRequired: true },
+    });
     const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
     f.work.assignWorkspaceOwner(
       workspace.workspaceId,
@@ -3758,7 +3680,11 @@ test("invalid shared Reviewer output blocks for human review after closing the a
       active: true,
     });
     f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-codex", maxReworkAttempts: 2 });
-    const detail = f.orchestrator.submitWork({ ...submission, idempotencyKey: "shared-reviewer-invalid" });
+    const detail = f.orchestrator.submitWork({
+      ...submission,
+      idempotencyKey: "shared-reviewer-invalid",
+      policy: { reviewRequired: true },
+    });
     const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
     f.work.assignWorkspaceOwner(
       workspace.workspaceId,
@@ -3778,71 +3704,6 @@ test("invalid shared Reviewer output blocks for human review after closing the a
     assert.equal(blocked.work.activeWorkAttemptId, null);
     assert.equal(blocked.attempts.at(-1)?.status, "succeeded");
     assert.equal(blocked.reviewTask?.taskId, reviewing.reviewTask?.taskId);
-  } finally {
-    f.close();
-  }
-});
-
-test("Workflow-level Reviewer override takes precedence over the shared Reviewer Deployment", () => {
-  const f = fixture();
-  try {
-    f.experts.putDefinition({
-      id: "shared-reviewer",
-      displayName: "Shared Reviewer",
-      capabilities: ["review"],
-      keywords: [],
-      active: true,
-    });
-    f.experts.putDefinition({
-      id: "workflow-reviewer",
-      displayName: "Workflow Reviewer",
-      capabilities: ["review"],
-      keywords: [],
-      active: true,
-    });
-    f.experts.putDeployment({
-      id: "shared-reviewer-ro",
-      expertId: "shared-reviewer",
-      repositoryIds: ["ota-repo"],
-      repositories: [],
-      principals: ["alice"],
-      runtimeProfile: "codex-readonly",
-      active: true,
-    });
-    f.experts.putDeployment({
-      id: "workflow-reviewer-ro",
-      expertId: "workflow-reviewer",
-      repositoryIds: ["ota-repo"],
-      repositories: [],
-      principals: ["alice"],
-      runtimeProfile: "codex-readonly",
-      active: true,
-    });
-    f.work.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-ro", maxReworkAttempts: 2 });
-    const base = f.work.getWorkflow("code-fix-default").definition;
-    f.work.putWorkflow("workflow-reviewer-override", 1, {
-      ...structuredClone(base),
-      review: { required: true, reviewerExpertId: "workflow-reviewer" },
-    });
-    const detail = f.orchestrator.submitWork({
-      ...submission,
-      idempotencyKey: "workflow-reviewer-override",
-      workflowId: "workflow-reviewer-override",
-    });
-    const workspace = f.work.getWorkspace(detail.attempts[0]!.workspaceId!);
-    f.work.assignWorkspaceOwner(
-      workspace.workspaceId,
-      "worker-a",
-      "/srv/workspaces/" + workspace.workspaceKey,
-      1_100,
-      "a".repeat(40),
-    );
-    const implementation = f.tasks.claim("worker-a", 1_200, 30_000, "ota")!;
-    f.tasks.complete(implementation, "implementation result", 2_000, { commitSha: "a".repeat(40) });
-    const reviewing = f.orchestrator.reconcileWork(detail.work.workItemId, "alice", "team-a", 3_000);
-    assert.equal(reviewing.reviewTask?.expertId, "workflow-reviewer");
-    assert.equal(reviewing.reviewTask?.deploymentId, "workflow-reviewer-ro");
-    assert.equal(reviewing.reviewTask?.sourceClient, "work_orchestrator_review");
   } finally {
     f.close();
   }

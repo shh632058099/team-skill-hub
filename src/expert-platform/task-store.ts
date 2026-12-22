@@ -112,8 +112,6 @@ export type Submission = {
   deploymentSnapshot?: DeploymentTaskSnapshot;
   workItemId?: string;
   workAttemptId?: string;
-  workflowId?: string;
-  workflowVersion?: number;
   workspaceKey?: string;
   workspacePermissionModel?: TaskWorkspacePermissionModel;
   workspaceOwnerUid?: number;
@@ -151,8 +149,6 @@ export type TaskRecord = {
   cancellationRequested?: boolean;
   workItemId: string | null;
   workAttemptId: string | null;
-  workflowId: string | null;
-  workflowVersion: number | null;
   workspaceKey: string | null;
   workspacePermissionModel: TaskWorkspacePermissionModel | null;
   workspaceOwnerUid: number | null;
@@ -377,8 +373,8 @@ export class ExpertTaskStore {
     this.ensureTaskColumn("created_at", "INTEGER");
     this.ensureTaskColumn("work_item_id", "TEXT");
     this.ensureTaskColumn("work_attempt_id", "TEXT");
-    this.ensureTaskColumn("workflow_id", "TEXT");
-    this.ensureTaskColumn("workflow_version", "INTEGER");
+    this.dropTaskColumnIfExists("workflow_id");
+    this.dropTaskColumnIfExists("workflow_version");
     this.ensureTaskColumn("workspace_key", "TEXT");
     const taskColumnsBeforeWorkspacePermission = new Set(
       (this.db.prepare("PRAGMA table_info(expert_tasks)").all() as Array<{ name: string }>).map(
@@ -582,7 +578,7 @@ export class ExpertTaskStore {
     ) {
       throw new Error("INVALID_REQUEST");
     }
-    const workLinkValues = [input.workItemId, input.workAttemptId, input.workflowId, input.workflowVersion];
+    const workLinkValues = [input.workItemId, input.workAttemptId];
     if (input.workspaceKey !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(input.workspaceKey)) {
       throw new Error("INVALID_WORKSPACE_KEY");
     }
@@ -630,11 +626,7 @@ export class ExpertTaskStore {
     const validationSnapshot = normalizeVerificationPolicy(input.validationSnapshot);
     if (
       workLinkValues.some((value) => value !== undefined) &&
-      (!input.workItemId?.trim() ||
-        !input.workAttemptId?.trim() ||
-        !input.workflowId?.trim() ||
-        !Number.isSafeInteger(input.workflowVersion) ||
-        Number(input.workflowVersion) < 1)
+      (!input.workItemId?.trim() || !input.workAttemptId?.trim())
     ) {
       throw new Error("INVALID_WORK_LINK");
     }
@@ -650,8 +642,6 @@ export class ExpertTaskStore {
           executionWorkspaceAccess,
           workItemId: input.workItemId?.trim() || null,
           workAttemptId: input.workAttemptId?.trim() || null,
-          workflowId: input.workflowId?.trim() || null,
-          workflowVersion: input.workflowVersion ?? null,
           workspaceKey: input.workspaceKey?.trim() || null,
           excludedWorkerId: input.excludedWorkerId?.trim() || null,
           workspacePermissionModel,
@@ -756,7 +746,7 @@ export class ExpertTaskStore {
       }
       this.db
         .prepare(
-          "INSERT INTO expert_tasks(task_id,principal_id,scope,idempotency_key,request_digest,problem,execution_kind,execution_workspace_access,expert_id,repository_id,selection_mode,schema_version,source_session_id,source_client,source_request_id,source_request_slot,deployment_id,deployment_config_version,deployment_snapshot_json,work_item_id,work_attempt_id,workflow_id,workflow_version,workspace_key,workspace_permission_model,workspace_owner_uid,workspace_owner_gid,validation_snapshot_json,created_at,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued')",
+          "INSERT INTO expert_tasks(task_id,principal_id,scope,idempotency_key,request_digest,problem,execution_kind,execution_workspace_access,expert_id,repository_id,selection_mode,schema_version,source_session_id,source_client,source_request_id,source_request_slot,deployment_id,deployment_config_version,deployment_snapshot_json,work_item_id,work_attempt_id,workspace_key,workspace_permission_model,workspace_owner_uid,workspace_owner_gid,validation_snapshot_json,created_at,status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'queued')",
         )
         .run(
           taskId,
@@ -780,8 +770,6 @@ export class ExpertTaskStore {
           snapshot ? JSON.stringify(snapshot) : null,
           input.workItemId?.trim() || null,
           input.workAttemptId?.trim() || null,
-          input.workflowId?.trim() || null,
-          input.workflowVersion ?? null,
           input.workspaceKey?.trim() || null,
           workspacePermissionModel,
           workspaceOwnerUid,
@@ -829,8 +817,6 @@ export class ExpertTaskStore {
         sourceRequestId,
         workItemId: input.workItemId?.trim() || null,
         workAttemptId: input.workAttemptId?.trim() || null,
-        workflowId: input.workflowId?.trim() || null,
-        workflowVersion: input.workflowVersion ?? null,
         workspaceKey: input.workspaceKey?.trim() || null,
         excludedWorkerId: input.excludedWorkerId?.trim() || null,
         workspacePermissionModel,
@@ -1402,6 +1388,7 @@ export class ExpertTaskStore {
     problem?: string,
     executionRef?: string,
     environment?: TaskExecutionEnvironmentOverride,
+    executionWorkspaceAccess?: TaskWorkspaceAccess,
   ): TaskRecord {
     const runId = expectedRunId.trim();
     if (!runId || !reason.trim()) throw new Error("INVALID_REQUEST");
@@ -1427,7 +1414,7 @@ export class ExpertTaskStore {
       }
       const changed = this.db
         .prepare(
-          "UPDATE expert_tasks SET status='queued',result=NULL,worker_id=NULL,lease_until=NULL,cancellation_requested=0,continuation_count=continuation_count+1,continuation_reason=?,required_worker_id=?,execution_problem=COALESCE(?,execution_problem),execution_ref=COALESCE(?,execution_ref),execution_reservation_ref=COALESCE(?,execution_reservation_ref),environment_revision=COALESCE(?,environment_revision),environment_image=COALESCE(?,environment_image),environment_image_digest=COALESCE(?,environment_image_digest),environment_identity=COALESCE(?,environment_identity) WHERE task_id=? AND status='succeeded' AND run_id=?",
+          "UPDATE expert_tasks SET status='queued',result=NULL,worker_id=NULL,lease_until=NULL,cancellation_requested=0,continuation_count=continuation_count+1,continuation_reason=?,required_worker_id=?,execution_problem=COALESCE(?,execution_problem),execution_ref=COALESCE(?,execution_ref),execution_reservation_ref=COALESCE(?,execution_reservation_ref),execution_workspace_access=COALESCE(?,execution_workspace_access),environment_revision=COALESCE(?,environment_revision),environment_image=COALESCE(?,environment_image),environment_image_digest=COALESCE(?,environment_image_digest),environment_identity=COALESCE(?,environment_identity) WHERE task_id=? AND status='succeeded' AND run_id=?",
         )
         .run(
           reason.trim().slice(0, 200),
@@ -1435,6 +1422,7 @@ export class ExpertTaskStore {
           normalizedProblem,
           normalizedExecutionRef,
           normalizedExecutionRef,
+          executionWorkspaceAccess ?? null,
           normalizedEnvironment?.revision ?? null,
           normalizedEnvironment?.image ?? null,
           normalizedEnvironment?.imageDigest ?? null,
@@ -2564,6 +2552,12 @@ export class ExpertTaskStore {
     this.db.exec(`ALTER TABLE expert_tasks ADD COLUMN ${name} ${definition}`);
   }
 
+  private dropTaskColumnIfExists(name: string): void {
+    const columns = this.db.prepare("PRAGMA table_info(expert_tasks)").all() as Array<{ name: string }>;
+    if (!columns.some((column) => column.name === name)) return;
+    this.db.exec(`ALTER TABLE expert_tasks DROP COLUMN ${name}`);
+  }
+
   private ensureRunColumn(name: string, definition: string): void {
     const columns = this.db.prepare("PRAGMA table_info(expert_runs)").all() as Array<{ name: string }>;
     if (columns.some((column) => column.name === name)) return;
@@ -2656,8 +2650,6 @@ export class ExpertTaskStore {
       cancellationRequested: Number(row.cancellation_requested ?? 0) === 1,
       workItemId: row.work_item_id == null ? null : String(row.work_item_id),
       workAttemptId: row.work_attempt_id == null ? null : String(row.work_attempt_id),
-      workflowId: row.workflow_id == null ? null : String(row.workflow_id),
-      workflowVersion: row.workflow_version == null ? null : Number(row.workflow_version),
       workspaceKey: row.workspace_key == null ? null : String(row.workspace_key),
       workspacePermissionModel:
         row.workspace_permission_model == null

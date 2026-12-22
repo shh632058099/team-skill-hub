@@ -43,7 +43,7 @@ const FUNCTIONAL_BEHAVIOR_MARKER =
   /\b(?:accept|support|handle|allow|preserve|return|calculate|compute|process|parse|serialize|store|load|expose|maintain|match|contain|include|exclude|reject|emit)\b|支持|接收|处理|返回|允许|保留|解析|序列化|存储|加载|计算/i;
 const FUNCTIONAL_INTERFACE_MARKER =
   /\b(?:api|updates?|functions?|methods?|interfaces?|parameters?|arguments?|inputs?|outputs?|buffers?|chunks?|calls?|requests?|responses?|protocols?|algorithms?)\b|接口|函数|方法|参数|输入|输出|缓冲区|分块|调用|请求|响应|协议|算法/i;
-const WORKFLOW_GATE_MARKER =
+const DELIVERY_GATE_MARKER =
   /\b(?:approval|approve|review|publish|publication|release|merge[ -]request|pull[ -]request|branch|commit|push|deploy(?:ment)?|build|compile|test(?:ing)?|verification|validate|validation|evidence|gate|sign[ -]?off|human|manual)\b|审批|批准|审核|发布|合并|分支|提交|推送|部署|构建|编译|测试|验证|证据|门禁|人工/i;
 const ORCHESTRATION_OWNERSHIP_DIRECTIVE =
   /(?:Team\s*Skill\s*Hub|TeamSkillHub).{0,40}\bDAG\b.{0,40}(?:execute|run|own|handle|执行|处理|完成)|(?:由|通过|via|through|owned\s+by).{0,30}(?:Team\s*Skill\s*Hub|TeamSkillHub).{0,30}\bDAG\b/i;
@@ -225,7 +225,7 @@ export function resolveWorkIntentDeterministically(originalRequest: string): Res
     const isFunctionalAcceptanceCriterion =
       FUNCTIONAL_BEHAVIOR_MARKER.test(clause) &&
       FUNCTIONAL_INTERFACE_MARKER.test(clause) &&
-      !WORKFLOW_GATE_MARKER.test(clause);
+      !DELIVERY_GATE_MARKER.test(clause);
     if (!requiresMutation && !isFunctionalAcceptanceCriterion) {
       addUnresolved(clause, "UNSUPPORTED_TYPED_REQUIREMENT");
     }

@@ -31,128 +31,6 @@ function markWorkAsLegacy(file: string, workItemId: string) {
   }
 }
 
-test("workflow list exposes all versioned definitions in stable order", () => {
-  withStore((store) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    store.putWorkflow("z-workflow", 1, structuredClone(base));
-    store.putWorkflow("z-workflow", 2, structuredClone(base));
-    const rows = store.listWorkflows().filter((item) => item.workflowId === "z-workflow");
-    assert.deepEqual(
-      rows.map((item) => item.version),
-      [2, 1],
-    );
-  });
-});
-
-test("platform presets preserve history and publish stricter development and readonly workflows", () => {
-  withStore((store) => {
-    for (const id of [
-      "investigation",
-      "code-review",
-      "bug-fix",
-      "feature-change",
-      "refactor",
-      "test-improvement",
-      "build-fix",
-      "release-change",
-    ]) {
-      assert.equal(store.getWorkflow(id, 1).version, 1);
-    }
-
-    for (const id of ["bug-fix", "feature-change", "refactor", "test-improvement", "build-fix", "release-change"]) {
-      assert.equal(store.getWorkflow(id, 2).version, 2);
-      assert.equal(store.getWorkflow(id, 3).version, 3);
-      assert.equal(store.getWorkflow(id).version, 4);
-      const workflow = store.getWorkflow(id).definition;
-      assert.equal(workflow.graph.mode, "dynamic-dag");
-      assert.ok(workflow.planning?.replanPolicy.includes("always_after_agent_turn"));
-      assert.deepEqual(workflow.change, { mode: "code_change", delivery: "merge_request" });
-      assert.ok(workflow.validation.requiredEvidence.includes("build"));
-      assert.ok(workflow.validation.requiredEvidence.includes("unit_test"));
-      assert.equal(workflow.review.required, true);
-      assert.equal(workflow.publication?.required, true);
-      assert.equal(workflow.publication?.approvalRequired, false);
-      assert.ok(workflow.completion.require.includes("publication_succeeded"));
-      assert.ok(workflow.completion.require.includes("change_request_created"));
-      assert.equal(workflow.completion.require.includes("required_approvals_approved"), false);
-    }
-
-    for (const id of ["investigation", "code-review"]) {
-      assert.equal(store.getWorkflow(id, 2).version, 2);
-      assert.equal(store.getWorkflow(id, 3).version, 3);
-      assert.equal(store.getWorkflow(id).version, 4);
-      const workflow = store.getWorkflow(id).definition;
-      assert.deepEqual(workflow.change, { mode: "readonly" });
-      assert.equal(workflow.review.required, false);
-      assert.equal(workflow.completion.require.includes("review_accepted"), false);
-    }
-
-    const reviewFixVerify = store.getWorkflow("review-fix-verify");
-    assert.equal(reviewFixVerify.version, 1);
-    assert.equal(reviewFixVerify.definition.graph.mode, "dynamic-dag");
-    assert.deepEqual(reviewFixVerify.definition.change, { mode: "conditional_code_change" });
-    assert.equal(reviewFixVerify.definition.review.required, true);
-    assert.equal(reviewFixVerify.definition.review.reviewerExpertId, undefined);
-    assert.deepEqual(reviewFixVerify.definition.validation.requiredEvidence, ["build", "unit_test"]);
-    assert.equal(reviewFixVerify.definition.publication?.required, false);
-    assert.match(reviewFixVerify.definition.selection?.summary ?? "", /review.*fix.*verify/i);
-  });
-});
-
-test("selectable workflow catalog exposes latest semantic metadata and preserves legacy custom workflows", () => {
-  withStore((store) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    store.putWorkflow("custom-legacy", 1, structuredClone(base));
-    store.putWorkflow("custom-semantic", 1, {
-      ...structuredClone(base),
-      selection: {
-        summary: "First custom meaning",
-        useWhen: ["first version"],
-        notWhen: ["second version"],
-      },
-    } as typeof base);
-    store.putWorkflow("custom-semantic", 2, {
-      ...structuredClone(base),
-      selection: {
-        summary: "Optimize latency without changing external behavior",
-        useWhen: ["performance optimization is the primary requested outcome"],
-        notWhen: ["the user is asking to add a new feature"],
-      },
-    } as typeof base);
-
-    const catalog = store.listSelectableWorkflows();
-
-    assert.equal(
-      catalog.some((item) => item.workflowId === "code-fix-default"),
-      false,
-    );
-    assert.equal(catalog.filter((item) => item.workflowId === "custom-semantic").length, 1);
-
-    const investigation = catalog.find((item) => item.workflowId === "investigation");
-    assert.equal(investigation?.version, 4);
-    assert.equal(investigation?.changeMode, "readonly");
-    assert.equal(investigation?.selectionConfigured, true);
-    assert.match(investigation?.summary ?? "", /readonly analysis/i);
-
-    const bugFix = catalog.find((item) => item.workflowId === "bug-fix");
-    assert.equal(bugFix?.version, 4);
-    assert.equal(bugFix?.changeMode, "code_change");
-    assert.equal(bugFix?.selectionConfigured, true);
-    assert.match(bugFix?.summary ?? "", /incorrect existing/i);
-
-    const custom = catalog.find((item) => item.workflowId === "custom-semantic");
-    assert.equal(custom?.version, 2);
-    assert.equal(custom?.summary, "Optimize latency without changing external behavior");
-    assert.deepEqual(custom?.useWhen, ["performance optimization is the primary requested outcome"]);
-
-    const legacy = catalog.find((item) => item.workflowId === "custom-legacy");
-    assert.equal(legacy?.selectionConfigured, false);
-    assert.equal(legacy?.changeMode, base.change?.mode ?? null);
-    assert.deepEqual(legacy?.useWhen, []);
-    assert.deepEqual(legacy?.notWhen, []);
-  });
-});
-
 test("admin Work Items are ordered by submission time instead of later status updates", () => {
   withStore((store, file) => {
     const older = store.createOrReuseWork({
@@ -196,10 +74,8 @@ test("admin Work Items are ordered by submission time instead of later status up
   });
 });
 
-test("every newly created Work binds to dynamic DAG even when the selected Workflow is legacy single-node", () => {
+test("every newly created Work binds to dynamic DAG", () => {
   withStore((store) => {
-    const workflow = store.getWorkflow("investigation");
-    assert.equal(workflow.definition.graph.mode, "single-node");
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
@@ -207,13 +83,12 @@ test("every newly created Work binds to dynamic DAG even when the selected Workf
       sourceType: "mcp",
       title: "Investigate",
       description: "inspect the current state",
-      workflowId: "investigation",
     });
     assert.equal(work.orchestrationEngine, "dynamic-dag");
   });
 });
 
-test("manual DAG replan is available to every post-cutover Work regardless of Workflow graph mode", () => {
+test("manual DAG replan is available to every post-cutover Work", () => {
   withStore((store) => {
     const work = store.createOrReuseWork({
       principalId: "alice",
@@ -222,7 +97,6 @@ test("manual DAG replan is available to every post-cutover Work regardless of Wo
       sourceType: "mcp",
       title: "Investigate",
       description: "inspect then reconsider the plan",
-      workflowId: "investigation",
     });
     store.ensureRequirementSnapshot(work.workItemId);
     const current = store.getWorkInternal(work.workItemId);
@@ -238,7 +112,7 @@ test("manual DAG replan is available to every post-cutover Work regardless of Wo
   });
 });
 
-test("reopen backfills pre-cutover Work as legacy while all post-cutover Work is dynamic", () => {
+test("reopen backfills missing orchestration_engine as dynamic-dag", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "work-engine-cutover-"));
   const file = path.join(dir, "runtime.db");
   try {
@@ -250,7 +124,6 @@ test("reopen backfills pre-cutover Work as legacy while all post-cutover Work is
       sourceType: "mcp",
       title: "Old work",
       description: "persisted before engine cutover",
-      workflowId: "investigation",
     });
     initial.close();
 
@@ -264,7 +137,7 @@ test("reopen backfills pre-cutover Work as legacy while all post-cutover Work is
     legacyDb.close();
 
     const reopened = new WorkOrchestrationStore(file);
-    assert.equal(reopened.getWorkInternal(oldWork.workItemId).orchestrationEngine, "legacy-single-node");
+    assert.equal(reopened.getWorkInternal(oldWork.workItemId).orchestrationEngine, "dynamic-dag");
     const newWork = reopened.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
@@ -272,7 +145,6 @@ test("reopen backfills pre-cutover Work as legacy while all post-cutover Work is
       sourceType: "mcp",
       title: "New work",
       description: "created after engine cutover",
-      workflowId: "investigation",
     });
     assert.equal(newWork.orchestrationEngine, "dynamic-dag");
     reopened.close();
@@ -293,7 +165,6 @@ test("schema upgrade preserves in-flight Dynamic DAG execution while legacy unbo
       sourceType: "mcp",
       title: "Legacy outputs",
       description: "migrate historical output rows without trusting them",
-      workflowId: "investigation",
       repositoryId: "repo-a",
     });
     store.ensureRequirementSnapshot(work.workItemId, 1);
@@ -524,153 +395,6 @@ test("schema upgrade preserves in-flight Dynamic DAG execution while legacy unbo
   }
 });
 
-test("existing runtime database backfills new built-in workflow versions on reopen", () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), "work-orchestration-upgrade-"));
-  const file = path.join(dir, "runtime.db");
-  try {
-    const initial = new WorkOrchestrationStore(file);
-    assert.equal(initial.getWorkflow("investigation").version, 4);
-    assert.equal(initial.getWorkflow("bug-fix").version, 4);
-    initial.close();
-
-    const legacyDb = new DatabaseSync(file);
-    legacyDb.exec(
-      [
-        "DELETE FROM work_workflows WHERE workflow_id IN ('investigation','code-review') AND version=4;",
-        "DELETE FROM work_workflows WHERE workflow_id IN ('bug-fix','feature-change','refactor','test-improvement','build-fix','release-change') AND version=4;",
-      ].join("\n"),
-    );
-    legacyDb.close();
-
-    const reopened = new WorkOrchestrationStore(file);
-    assert.equal(reopened.getWorkflow("investigation", 3).version, 3);
-    assert.equal(reopened.getWorkflow("investigation").version, 4);
-    assert.equal(reopened.getWorkflow("bug-fix", 2).version, 2);
-    assert.equal(reopened.getWorkflow("bug-fix", 3).version, 3);
-    assert.equal(reopened.getWorkflow("bug-fix").version, 4);
-    const catalog = reopened.listSelectableWorkflows();
-    assert.equal(catalog.find((item) => item.workflowId === "investigation")?.version, 4);
-    assert.equal(catalog.find((item) => item.workflowId === "bug-fix")?.version, 4);
-    reopened.close();
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test("workflow selection metadata rejects malformed semantic guidance", () => {
-  withStore((store) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-selection", 1, {
-          ...structuredClone(base),
-          selection: {
-            summary: " ",
-            useWhen: ["valid"],
-            notWhen: [],
-          },
-        } as typeof base),
-      /INVALID_WORKFLOW/,
-    );
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-selection-array", 1, {
-          ...structuredClone(base),
-          selection: {
-            summary: "Valid summary",
-            useWhen: [""],
-            notWhen: [],
-          },
-        } as typeof base),
-      /INVALID_WORKFLOW/,
-    );
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-selection-summary-length", 1, {
-          ...structuredClone(base),
-          selection: {
-            summary: "x".repeat(501),
-            useWhen: [],
-            notWhen: [],
-          },
-        } as typeof base),
-      /INVALID_WORKFLOW/,
-    );
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-selection-count", 1, {
-          ...structuredClone(base),
-          selection: {
-            summary: "Valid summary",
-            useWhen: Array.from({ length: 21 }, (_, index) => `condition-${index}`),
-            notWhen: [],
-          },
-        } as typeof base),
-      /INVALID_WORKFLOW/,
-    );
-
-    const withUnknownField = {
-      ...structuredClone(base),
-      selection: {
-        summary: "Normalized summary",
-        useWhen: ["primary outcome matches"],
-        notWhen: ["primary outcome does not match"],
-        internalNote: "must not leak through the catalog",
-      },
-    } as unknown as typeof base;
-    store.putWorkflow("normalized-selection", 1, withUnknownField);
-    const normalizedSelection = store.getWorkflow("normalized-selection").definition.selection;
-    assert.ok(normalizedSelection);
-    assert.equal("internalNote" in (normalizedSelection as object), false);
-  });
-});
-test("workflow selection prefers explicit then repository default then platform default", () => {
-  withStore((store) => {
-    store.putRepositoryWorkflowDefault("repo-a", "investigation", 100);
-    assert.equal(store.getRepositoryWorkflowDefault("repo-a"), "investigation");
-    assert.deepEqual(store.listRepositoryWorkflowDefaults(), [
-      { repositoryId: "repo-a", workflowId: "investigation", updatedAt: 100 },
-    ]);
-
-    const repositoryDefault = store.createOrReuseWork({
-      principalId: "alice",
-      scope: "team-a",
-      idempotencyKey: "repo-default-workflow",
-      sourceType: "mcp",
-      title: "Investigate",
-      description: "use repository default",
-      repositoryId: "repo-a",
-    });
-    assert.equal(repositoryDefault.workflowId, "investigation");
-
-    const explicit = store.createOrReuseWork({
-      principalId: "alice",
-      scope: "team-a",
-      idempotencyKey: "explicit-workflow",
-      sourceType: "mcp",
-      title: "Review",
-      description: "explicit overrides repository default",
-      repositoryId: "repo-a",
-      workflowId: "code-review",
-    });
-    assert.equal(explicit.workflowId, "code-review");
-
-    const fallback = store.createOrReuseWork({
-      principalId: "alice",
-      scope: "team-a",
-      idempotencyKey: "platform-default-workflow",
-      sourceType: "mcp",
-      title: "Fallback",
-      description: "use platform default",
-      repositoryId: "repo-b",
-    });
-    assert.equal(fallback.workflowId, "code-fix-default");
-
-    store.deleteRepositoryWorkflowDefault("repo-a");
-    assert.equal(store.getRepositoryWorkflowDefault("repo-a"), null);
-  });
-});
-
 test("work submission is idempotent and conflicting reuse fails closed", () => {
   withStore((store) => {
     const first = store.createOrReuseWork({
@@ -694,6 +418,30 @@ test("work submission is idempotent and conflicting reuse fails closed", () => {
     assert.equal(first.reusedExistingWork, false);
     assert.equal(again.reusedExistingWork, true);
     assert.equal(again.deduplicationReason, "idempotency_key");
+    assert.equal(first.workspaceMutationAuthorization, "forbidden");
+    const explicitlyAuthorized = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "work-k2",
+      sourceType: "mcp",
+      title: "Authorized work",
+      description: "Apply the user-requested repair",
+      workspaceMutationAuthorization: "allowed",
+    });
+    assert.equal(explicitlyAuthorized.workspaceMutationAuthorization, "allowed");
+    assert.throws(
+      () =>
+        store.createOrReuseWork({
+          principalId: "alice",
+          scope: "team-a",
+          idempotencyKey: "work-k2",
+          sourceType: "mcp",
+          title: "Authorized work",
+          description: "Apply the user-requested repair",
+          workspaceMutationAuthorization: "forbidden",
+        }),
+      /WORK_IDEMPOTENCY_CONFLICT/,
+    );
     assert.throws(
       () =>
         store.createOrReuseWork({
@@ -706,6 +454,186 @@ test("work submission is idempotent and conflicting reuse fails closed", () => {
         }),
       /WORK_IDEMPOTENCY_CONFLICT/,
     );
+  });
+});
+
+test("WorkItems persist an exact generic DAG policy snapshot and backfill missing columns idempotently", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-runtime-policy-snapshot-"));
+  const file = path.join(dir, "runtime.db");
+  try {
+    let store = new WorkOrchestrationStore(file);
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "runtime-policy-snapshot",
+      sourceType: "mcp",
+      title: "Snapshot runtime policy",
+      description: "Keep runtime policy immutable for this WorkItem.",
+      policy: { dagRuntimePolicy: { maxReplans: 5, replanPolicy: ["manual"] } },
+    });
+    const expected = { schemaVersion: 1, maxReplans: 5, replanPolicy: ["manual"] };
+    assert.deepEqual(work.dagRuntimePolicy, expected);
+    store.close();
+
+    store = new WorkOrchestrationStore(file);
+    assert.deepEqual(store.getWorkInternal(work.workItemId).dagRuntimePolicy, expected);
+    store.close();
+
+    const legacyDb = new DatabaseSync(file);
+    try {
+      legacyDb.exec("ALTER TABLE work_items DROP COLUMN dag_runtime_policy_json");
+      legacyDb.exec("ALTER TABLE work_items DROP COLUMN user_requirements_json");
+      legacyDb.exec("ALTER TABLE work_items DROP COLUMN pinned_policy_obligations_json");
+      legacyDb.exec("ALTER TABLE work_items DROP COLUMN policy_context_seed_json");
+    } finally {
+      legacyDb.close();
+    }
+
+    store = new WorkOrchestrationStore(file);
+    const backfilled = store.getWorkInternal(work.workItemId);
+    assert.equal(backfilled.dagRuntimePolicy.schemaVersion, 1);
+    assert.equal(backfilled.dagRuntimePolicy.maxReplans, 12);
+    assert.deepEqual(backfilled.userRequirements, []);
+    store.close();
+
+    store = new WorkOrchestrationStore(file);
+    assert.deepEqual(store.getWorkInternal(work.workItemId).dagRuntimePolicy, backfilled.dagRuntimePolicy);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("malformed persisted WorkItem runtime policy JSON fails closed on read", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-runtime-policy-malformed-"));
+  const file = path.join(dir, "runtime.db");
+  try {
+    const store = new WorkOrchestrationStore(file);
+    const malformedPolicy = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "malformed-policy-snapshot",
+      sourceType: "mcp",
+      title: "Malformed policy snapshot",
+      description: "Must fail closed when policy JSON is corrupt.",
+    });
+    const malformedDb = new DatabaseSync(file);
+    try {
+      malformedDb
+        .prepare("UPDATE work_items SET dag_runtime_policy_json=? WHERE work_item_id=?")
+        .run("not-json", malformedPolicy.workItemId);
+    } finally {
+      malformedDb.close();
+    }
+    assert.throws(() => store.getWorkInternal(malformedPolicy.workItemId), /INVALID_PERSISTED_WORK_DAG_RUNTIME_POLICY/);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("typed WorkItem requirements are present in the first durable requirement snapshot", () => {
+  withStore((store) => {
+    const requirement = {
+      id: "user:required-build",
+      source: "user" as const,
+      strength: "required" as const,
+      condition: { kind: "always" as const },
+      satisfaction: { kind: "evidence" as const, type: "build" },
+    };
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "typed-requirement-initial-snapshot",
+      sourceType: "mcp",
+      title: "Build required",
+      description: "Preserve the typed build obligation atomically with Work creation.",
+      requirements: [requirement],
+    });
+
+    const snapshot = store.ensureRequirementSnapshot(work.workItemId);
+    assert.ok(snapshot.requirements.some((item) => item.id === requirement.id));
+    assert.equal(snapshot.requirements.find((item) => item.id === requirement.id)?.satisfaction.kind, "evidence");
+  });
+});
+
+test("initial RequirementSnapshot is seeded from WorkItem policy snapshots", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "snapshot-does-not-reload-workflow",
+      sourceType: "mcp",
+      title: "Review and verify the change",
+      description: "Review, fix blockers, and run unit tests.",
+      workspaceMutationAuthorization: "allowed",
+    });
+
+    const snapshot = store.ensureRequirementSnapshot(work.workItemId);
+    assert.equal(snapshot.policyRef, "work-policy@1");
+    assert.ok(
+      snapshot.policyObligations.some(
+        (obligation) => obligation.satisfaction.kind === "fact" && obligation.satisfaction.key === "review.accepted",
+      ),
+    );
+    assert.ok(snapshot.policyContext);
+  });
+});
+
+test("RequirementSnapshot updates use pinned generic obligations", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "generic-policy-requirement-update",
+      sourceType: "mcp",
+      title: "Add a required build gate",
+      description: "Inspect and add a typed build obligation.",
+    });
+    const initial = store.ensureRequirementSnapshot(work.workItemId);
+    const requirement = {
+      id: "user:required-build-update",
+      source: "user" as const,
+      strength: "required" as const,
+      condition: { kind: "always" as const },
+      satisfaction: { kind: "evidence" as const, type: "build" },
+    };
+    const updated = store.updateRequirementSnapshot(
+      work.workItemId,
+      "alice",
+      "team-a",
+      work.stateRevision,
+      initial.revision,
+      [requirement],
+      "typed-v1",
+      200,
+      initial.unresolved,
+    );
+    assert.ok(updated.snapshot.requirements.some((item) => item.id === requirement.id));
+    assert.equal(updated.snapshot.policyRef, "work-policy@1");
+  });
+});
+
+test("WorkAttempt creation enforces generic WorkItem budgets from policy snapshot", () => {
+  withStore((store) => {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "attempt-budget-from-policy-snapshot",
+      sourceType: "mcp",
+      title: "Start attempt from policy snapshot",
+      description: "Start one generic WorkAttempt.",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+
+    const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
+      reason: "initial",
+      expertId: "ota",
+      deploymentId: "ota-ro",
+      deploymentConfigVersion: 1,
+    });
+    assert.equal(attempt.reason, "initial");
+    assert.equal(attempt.sequence, 1);
   });
 });
 
@@ -1925,6 +1853,7 @@ test("completion gate requires current evidence and accepted review", () => {
       sourceType: "mcp",
       title: "Gate",
       description: "complete only with proof and review",
+      policy: { reviewRequired: true },
     });
     markWorkAsLegacy(file, work.workItemId);
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
@@ -1970,12 +1899,16 @@ test("completion gate requires current evidence and accepted review", () => {
 
 test("completion gate rejects failed and stale required verification evidence", () => {
   withStore((store) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    store.putWorkflow("verified-gate", 1, {
-      ...base,
-      validation: {
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "gate-verification",
+      sourceType: "mcp",
+      title: "Verified gate",
+      description: "only current passing verification may satisfy the gate",
+      policy: {
         requiredEvidence: ["unit_test"],
-        required: [
+        verificationSteps: [
           {
             id: "unit",
             type: "command",
@@ -1984,21 +1917,8 @@ test("completion gate rejects failed and stale required verification evidence", 
             evidenceType: "unit_test",
           },
         ],
+        reviewRequired: false,
       },
-      review: { required: false },
-      completion: {
-        require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"],
-      },
-    });
-
-    const work = store.createOrReuseWork({
-      principalId: "alice",
-      scope: "team-a",
-      idempotencyKey: "gate-verification",
-      sourceType: "mcp",
-      title: "Verified gate",
-      description: "only current passing verification may satisfy the gate",
-      workflowId: "verified-gate",
     });
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
       reason: "initial",
@@ -2039,16 +1959,6 @@ test("completion gate rejects failed and stale required verification evidence", 
 
 test("new authoritative verification binding stales older evidence for the same subject", () => {
   withStore((store, file) => {
-    const base = store.getWorkflow("code-fix-default", 1).definition;
-    store.putWorkflow("binding-stale", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: ["unit_test"], required: [] },
-      review: { required: false },
-      completion: {
-        require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"],
-      },
-    });
-
     let work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
@@ -2056,7 +1966,10 @@ test("new authoritative verification binding stales older evidence for the same 
       sourceType: "mcp",
       title: "Verification binding",
       description: "latest authoritative verification context wins",
-      workflowId: "binding-stale",
+      policy: {
+        requiredEvidence: ["unit_test"],
+        reviewRequired: false,
+      },
     });
     markWorkAsLegacy(file, work.workItemId);
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
@@ -2153,7 +2066,6 @@ test("native source request reuses an active Work across regenerated idempotency
       sourceScope: "claude-code/session-1",
       sourceRequestId: "srq_" + "a".repeat(64),
       sourceRequestSlot: JSON.stringify(["explicit", "ota", "repo-a", "deployment-a", "feature-change"]),
-      workflowId: "code-fix-default",
       expertId: "ota",
       repositoryId: "repo-a",
       deploymentId: "deployment-a",
@@ -2223,7 +2135,7 @@ test("work transitions use revision CAS and reject stale writers", () => {
   });
 });
 
-test("only one active work attempt is allowed and it pins workflow version", () => {
+test("only one active work attempt is allowed", () => {
   withStore((store) => {
     const work = store.createOrReuseWork({
       principalId: "alice",
@@ -2232,7 +2144,6 @@ test("only one active work attempt is allowed and it pins workflow version", () 
       sourceType: "mcp",
       title: "Attempt",
       description: "create one attempt",
-      workflowId: "code-fix-default",
     });
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
       reason: "initial",
@@ -2241,8 +2152,6 @@ test("only one active work attempt is allowed and it pins workflow version", () 
       deploymentConfigVersion: 7,
     });
     assert.equal(attempt.sequence, 1);
-    assert.equal(attempt.workflowId, "code-fix-default");
-    assert.equal(attempt.workflowVersion, 1);
     const current = store.getWork(work.workItemId, "alice", "team-a");
     assert.equal(current.activeWorkAttemptId, attempt.workAttemptId);
     assert.throws(
@@ -2258,128 +2167,11 @@ test("only one active work attempt is allowed and it pins workflow version", () 
   });
 });
 
-test("workflow validation policy is append-only, version-pinned and rejects malformed definitions", () => {
-  withStore((store) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    const definition = {
-      ...base,
-      validation: {
-        requiredEvidence: ["expert_result", "unit_test"],
-        required: [
-          {
-            id: "unit-test",
-            type: "command",
-            argv: ["npm", "test"],
-            timeoutMs: 120_000,
-            evidenceType: "unit_test",
-          },
-        ],
-      },
-    };
-    const registered = store.putWorkflow("verified-code-fix", 1, definition, 100);
-    assert.deepEqual(registered.definition.validation.required, definition.validation.required);
-    assert.equal(store.putWorkflow("verified-code-fix", 1, definition, 101).version, 1);
-    assert.throws(
-      () =>
-        store.putWorkflow(
-          "verified-code-fix",
-          1,
-          { ...definition, review: { required: true, reviewerExpertId: "reviewer" } },
-          102,
-        ),
-      /WORKFLOW_VERSION_CONFLICT/,
-    );
-    assert.throws(
-      () =>
-        store.putWorkflow(
-          "bad-validation",
-          1,
-          {
-            ...base,
-            validation: {
-              requiredEvidence: ["unit_test"],
-              required: [{ id: "bad", type: "command", argv: [], timeoutMs: 1_000, evidenceType: "unit_test" }],
-            },
-          },
-          103,
-        ),
-      /INVALID_VERIFICATION_POLICY/,
-    );
-
-    const work = store.createOrReuseWork({
-      principalId: "alice",
-      scope: "team-a",
-      idempotencyKey: "workflow-pin",
-      sourceType: "mcp",
-      title: "workflow pin",
-      description: "workflow pin",
-      workflowId: "verified-code-fix",
-    });
-    const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
-      reason: "initial",
-      expertId: "ota",
-      deploymentId: "ota-default",
-      deploymentConfigVersion: 1,
-    });
-    assert.equal(attempt.workflowId, "verified-code-fix");
-    assert.equal(attempt.workflowVersion, 1);
-  });
-});
-
-test("code-change workflow fails closed without mandatory quality and delivery gates", () => {
-  withStore((store) => {
-    const base = structuredClone(store.getWorkflow("bug-fix").definition);
-    const withoutBuild = structuredClone(base);
-    withoutBuild.validation.requiredEvidence = withoutBuild.validation.requiredEvidence.filter(
-      (item) => item !== "build",
-    );
-    assert.throws(() => store.putWorkflow("bad-code-change-build", 1, withoutBuild), /INVALID_WORKFLOW/);
-
-    const withoutUnit = structuredClone(base);
-    withoutUnit.validation.requiredEvidence = withoutUnit.validation.requiredEvidence.filter(
-      (item) => item !== "unit_test",
-    );
-    assert.throws(() => store.putWorkflow("bad-code-change-unit", 1, withoutUnit), /INVALID_WORKFLOW/);
-
-    const withoutReview = structuredClone(base);
-    withoutReview.review = { required: false };
-    withoutReview.completion.require = withoutReview.completion.require.filter((item) => item !== "review_accepted");
-    assert.throws(() => store.putWorkflow("bad-code-change-review", 1, withoutReview), /INVALID_WORKFLOW/);
-
-    const withoutMr = structuredClone(base);
-    withoutMr.completion.require = withoutMr.completion.require.filter((item) => item !== "change_request_created");
-    assert.throws(() => store.putWorkflow("bad-code-change-mr", 1, withoutMr), /INVALID_WORKFLOW/);
-  });
-});
-
-test("configured integration test becomes mandatory evidence automatically", () => {
-  withStore((store) => {
-    const base = structuredClone(store.getWorkflow("bug-fix").definition);
-    base.validation.required.push({
-      id: "integration",
-      type: "command",
-      argv: ["./scripts/integration-test.sh"],
-      timeoutMs: 600_000,
-      evidenceType: "integration_test",
-    });
-    const registered = store.putWorkflow("integration-code-change", 1, base);
-    assert.ok(registered.definition.validation.requiredEvidence.includes("integration_test"));
-  });
-});
-
-test("default workflow policy is immutable and available after reopen", () => {
+test("default work policy and active work attempt survive reopen", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "work-orchestration-reopen-"));
   const file = path.join(dir, "runtime.db");
   try {
     let store = new WorkOrchestrationStore(file);
-    const workflow = store.getWorkflow("code-fix-default", 1);
-    assert.equal(workflow.version, 1);
-    assert.equal(workflow.definition.lifecycle.attempt.maxWorkAttempts, 5);
-    assert.equal(workflow.definition.lifecycle.attempt.maxReworks, 3);
-    assert.equal(workflow.definition.lifecycle.retry.failure.maxRunsPerWorkAttempt, 3);
-    assert.equal(workflow.definition.lifecycle.continuation.maxTurnsPerRun, 20);
-    assert.deepEqual(workflow.definition.validation.requiredEvidence, ["expert_result"]);
-
     const work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
@@ -2388,6 +2180,15 @@ test("default workflow policy is immutable and available after reopen", () => {
       title: "Persist",
       description: "survive reopen",
     });
+    assert.equal(work.lifecyclePolicy.attempt.maxWorkAttempts, 5);
+    assert.equal(work.lifecyclePolicy.attempt.maxReworks, 3);
+    assert.equal(work.lifecyclePolicy.retry.failure.maxRunsPerWorkAttempt, 3);
+    assert.equal(work.lifecyclePolicy.continuation.maxTurnsPerRun, 20);
+    assert.ok(
+      work.pinnedPolicyObligations.some(
+        (item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === "expert_result",
+      ),
+    );
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
       reason: "initial",
       expertId: "ota",
@@ -2399,126 +2200,15 @@ test("default workflow policy is immutable and available after reopen", () => {
     store = new WorkOrchestrationStore(file);
     const reopened = store.getWork(work.workItemId, "alice", "team-a");
     assert.equal(reopened.activeWorkAttemptId, attempt.workAttemptId);
+    assert.deepEqual(reopened.lifecyclePolicy, work.lifecyclePolicy);
     assert.equal(store.getWorkAttempt(attempt.workAttemptId).deploymentConfigVersion, 3);
-    assert.equal(store.getWorkflow("code-fix-default", 1).version, 1);
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("workflow accepts platform write profile and structured approval requirements", () => {
-  withStore((store) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    const record = store.putWorkflow("write-flow", 1, {
-      ...structuredClone(base),
-      execution: {
-        ...structuredClone(base.execution),
-        requiredRuntimeProfile: "codex-workspace-write",
-      },
-      completion: {
-        require: [...base.completion.require, "required_approvals_approved"],
-        requiredApprovals: [{ scope: "work_completion", subjectType: "workspace_revision" }],
-      },
-    });
-    assert.equal(record.definition.execution.requiredRuntimeProfile, "codex-workspace-write");
-    assert.deepEqual(record.definition.completion.requiredApprovals, [
-      { scope: "work_completion", subjectType: "workspace_revision" },
-    ]);
-  });
-});
-
-test("workflow rejects unknown write profiles and malformed approval requirements", () => {
-  withStore((store) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-profile", 1, {
-          ...structuredClone(base),
-          execution: {
-            ...structuredClone(base.execution),
-            requiredRuntimeProfile: "custom-workspace-write" as any,
-          },
-        }),
-      /INVALID_WORKFLOW/,
-    );
-    const codeChange = structuredClone(store.getWorkflow("bug-fix").definition);
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-code-change-runtime", 1, {
-          ...codeChange,
-          execution: {
-            ...structuredClone(codeChange.execution),
-            requiredRuntimeProfile: "claude-readonly",
-          },
-        }),
-      /INVALID_WORKFLOW/,
-    );
-    const readonly = structuredClone(store.getWorkflow("investigation").definition);
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-readonly-runtime", 1, {
-          ...readonly,
-          execution: {
-            ...structuredClone(readonly.execution),
-            requiredRuntimeProfile: "claude-workspace-write",
-          },
-        }),
-      /INVALID_WORKFLOW/,
-    );
-    assert.throws(
-      () =>
-        store.putWorkflow("missing-approval", 1, {
-          ...structuredClone(base),
-          completion: {
-            require: [...base.completion.require, "required_approvals_approved"] as any,
-          },
-        }),
-      /INVALID_WORKFLOW/,
-    );
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-approval", 1, {
-          ...structuredClone(base),
-          completion: {
-            require: [...base.completion.require, "required_approvals_approved"] as any,
-            requiredApprovals: [{ scope: "merge", subjectType: "source_revision" }] as any,
-          },
-        }),
-      /INVALID_WORKFLOW/,
-    );
-  });
-});
-
-test("legacy workflow without runtime or approval requirements remains normalized unchanged", () => {
-  withStore((store) => {
-    const base = structuredClone(store.getWorkflow("code-fix-default").definition);
-    const record = store.putWorkflow("legacy-compatible", 1, base);
-    assert.equal(record.definition.execution.requiredRuntimeProfile, undefined);
-    assert.equal(record.definition.completion.requiredApprovals, undefined);
-    assert.deepEqual(record.definition.completion.require, base.completion.require);
-  });
-});
-
-test("legacy humanReview workflow shape normalizes to required review", () => {
-  withStore((store) => {
-    const base = structuredClone(store.getWorkflow("code-fix-default").definition) as any;
-    base.review = { humanReview: true };
-    const record = store.putWorkflow("legacy-human-review", 1, base);
-    assert.deepEqual(record.definition.review, { required: true });
-  });
-});
-
 function createApprovalGatedWork(store: WorkOrchestrationStore, file: string, idempotencyKey: string) {
-  const base = store.getWorkflow("code-fix-default").definition;
-  const workflowId = "approval-gated-" + idempotencyKey;
-  store.putWorkflow(workflowId, 1, {
-    ...structuredClone(base),
-    completion: {
-      require: [...base.completion.require, "required_approvals_approved"],
-      requiredApprovals: [{ scope: "work_completion", subjectType: "workspace_revision" }],
-    },
-  });
   const work = store.createOrReuseWork({
     principalId: "alice",
     scope: "team-a",
@@ -2526,7 +2216,10 @@ function createApprovalGatedWork(store: WorkOrchestrationStore, file: string, id
     sourceType: "mcp",
     title: "Approval Gate",
     description: "require exact current approval",
-    workflowId,
+    policy: {
+      reviewRequired: true,
+      requiredApprovals: [{ scope: "work_completion", subjectType: "workspace_revision" }],
+    },
   });
   markWorkAsLegacy(file, work.workItemId);
   const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
@@ -2639,15 +2332,6 @@ test("approval without review is insufficient and becomes stale after subject re
 
 test("new WorkAttempt invalidates prior attempt evidence even when subject revision is unchanged", () => {
   withStore((store, file) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    store.putWorkflow("attempt-bound-evidence", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: ["unit_test"], required: [] },
-      review: { required: false },
-      completion: {
-        require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"],
-      },
-    });
     let work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
@@ -2655,7 +2339,10 @@ test("new WorkAttempt invalidates prior attempt evidence even when subject revis
       sourceType: "mcp",
       title: "Attempt evidence",
       description: "evidence belongs to latest attempt",
-      workflowId: "attempt-bound-evidence",
+      policy: {
+        requiredEvidence: ["unit_test"],
+        reviewRequired: false,
+      },
     });
     markWorkAsLegacy(file, work.workItemId);
     const first = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
@@ -2807,28 +2494,12 @@ test("approval store accepts only platform-defined subject/scope pairs", () => {
   });
 });
 
-test("publication-required workflow gates completion on exact pushed artifact evidence and approval", () => {
+test("publication-required work gates completion on exact pushed artifact evidence and approval", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "work-publication-gate-"));
   const file = path.join(dir, "runtime.db");
   const publications = new WorkPublicationStore(file);
   try {
     const store = new WorkOrchestrationStore(file);
-    const base = store.getWorkflow("code-fix-default").definition;
-    store.putWorkflow("publication-gate", 1, {
-      ...base,
-      publication: { required: true, mode: "work_branch" },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-          "required_approvals_approved",
-          "publication_succeeded",
-        ],
-        requiredApprovals: [{ scope: "publish_work_branch", subjectType: "publication_artifact" }],
-      },
-    } as any);
     let work = store.createOrReuseWork({
       principalId: "alice",
       scope: "team-a",
@@ -2836,7 +2507,12 @@ test("publication-required workflow gates completion on exact pushed artifact ev
       sourceType: "mcp",
       title: "Publish",
       description: "Publish exact branch",
-      workflowId: "publication-gate",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: true },
+        requiredApprovals: [{ scope: "publish_work_branch", subjectType: "publication_artifact" }],
+      },
     });
     markWorkAsLegacy(file, work.workItemId);
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
@@ -3017,7 +2693,13 @@ test("code-change completion waits for change-request evidence after branch publ
       sourceType: "mcp",
       title: "Code change",
       description: "Require branch and MR",
-      workflowId: "bug-fix",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+        publication: { required: true, approvalRequired: false },
+        changeRequestRequired: true,
+      },
     });
     markWorkAsLegacy(file, work.workItemId);
     const attempt = store.createWorkAttempt(work.workItemId, "alice", "team-a", work.stateRevision, {
@@ -3144,20 +2826,6 @@ test("code-change completion waits for change-request evidence after branch publ
     publications.close();
     rmSync(dir, { recursive: true, force: true });
   }
-});
-
-test("publication_succeeded token is invalid without publication-required workflow", () => {
-  withStore((store) => {
-    const base = store.getWorkflow("code-fix-default").definition;
-    assert.throws(
-      () =>
-        store.putWorkflow("bad-publication-gate", 1, {
-          ...base,
-          completion: { require: [...base.completion.require, "publication_succeeded"] },
-        } as any),
-      /INVALID_WORKFLOW/,
-    );
-  });
 });
 
 test("durable orchestration claim is exclusive, fenced by epoch, and survives reopen", () => {

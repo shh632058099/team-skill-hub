@@ -23,7 +23,7 @@ export interface ShadowSource {
   stateRevision: number;
   subject: string | null;
   status: WorkStatus;
-  workflow: string;
+  policyRef: string;
   attempts: ShadowAttemptSource[];
   observations: ShadowObservationSource[];
 }

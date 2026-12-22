@@ -1,6 +1,6 @@
 # GitLab CE 11.11.8 Issues Adapter — Live Acceptance
 
-**Status: PARTIAL PASS — live Issue ingestion, REST API publishing, source lifecycle, and Hub-owned MR API creation verified against GitLab CE 11.11.8. Full Worker-driven execution through branch push and MR publication remains blocked by the sandbox model backend.**
+**Status: PASS for the live Issue → WorkItem → DAG execution → verification/review → MR flow (Issue #21, 2026-12-20); PARTIAL for the broader failure/recovery matrix.** The earlier partial-pass observations below are retained as historical evidence. The successful full-flow run is recorded in `docs/superpowers/plans/2026-12-16-gitlab-issues-tracker-adapter.md` (2026-12-20 Full-Flow Acceptance After Planner Recovery Deployment, lines 369–377).
 
 ## Isolated test environment
 
@@ -15,9 +15,9 @@
 
 The GitLab container publishes only on `127.0.0.1`. GitLab data uses three dedicated Docker volumes. No production GitLab project or repository-sync credential was used. The API token and Hook secret are separate; credentials are stored in mode-0600 files under `/tmp/skillhub-gitlab-11118` and are intentionally not recorded here.
 
-Since the original Issue acceptance run, GitLab MR REST operations have been moved to a Hub-side executor using the same `GITLAB_TOKEN` as Issue REST operations. Worker-side Change Request claims now exclude GitLab; Worker retains only Git branch push with the existing repository Git credential. A Worker was subsequently registered for the live sandbox, but the Issue-triggered WorkItem could not complete agent execution: its DAG exhausted retries with `MODEL_REQUEST_FAILED`. The Hub MR executor was therefore verified separately using a prepared sandbox branch; this proves Hub token/origin/API handling and durable MR recording, but not the complete Worker-driven branch-push-to-MR path.
+Since the original Issue acceptance run, GitLab MR REST operations have been moved to a Hub-side executor using the same `GITLAB_TOKEN` as Issue REST operations. Worker-side Change Request claims now exclude GitLab; Worker retains only Git branch push with the existing repository Git credential. The initial post-change Worker attempt failed with `MODEL_REQUEST_FAILED`; this was superseded by the successful Issue #21 full-flow run cited above. Do not interpret the historical failure as the current end-to-end result.
 
-The Hub MR executor is now configured independently of the optional Issues Adapter. Its allowlisted origin is derived from active Expert Deployment repositories whose publication policy grants `create-change-request`; it no longer requires an Issue project mapping or webhook secret. This is a code-level configuration change and has automated coverage, but the Docker-container network path and a fresh live Worker-driven end-to-end run remain unverified.
+The Hub MR executor is configured independently of the optional Issues Adapter. Its allowlisted origin is derived from active Expert Deployment repositories whose publication policy grants `create-change-request`; it no longer requires an Issue project mapping or webhook secret. The Issue #21 run above subsequently exercised the Worker branch push and Hub MR creation together. The current checkout has not independently repeated that live deployment run.
 
 ## Hub-owned Merge Request API smoke test (Task 8)
 
@@ -107,5 +107,7 @@ The E2E test uses a mocked GitLab API for deterministic CI. The fixture payloads
 | WorkItem creation / Dynamic DAG initialization    | Verified live, one WorkItem per Issue                                                                                                               |
 | Close / trigger-label removal / terminal feedback | Verified live, including no-op reconciliation after fix                                                                                             |
 | Reopen semantics                                  | Hook accepted; cancelled WorkItem stays terminal (v1 limitation)                                                                                    |
-| Worker execution / MR links                       | Worker registered; full WorkItem execution blocked by `MODEL_REQUEST_FAILED`; Hub API smoke created MR `!1`                                         |
-| Overall                                           | **PARTIAL PASS — Issue adapter/lifecycle and Hub MR API verified; full Worker-driven execution/publication remains pending model-backend recovery** |
+| Worker execution / MR links                       | Issue #21 completed Agent, Build, CTest and Reviewer; publication was pushed and Hub created MR `!10` targeting `main`, left open and unmerged |
+| Required build/unit-test evidence                 | Both passed and were durably recorded against the WorkItem; see the cited live-flow ledger                                                         |
+| Failure/recovery matrix                           | Partial: revoked token, 429/5xx and process restart are not live-tested; duplicate/out-of-order cases are deterministic-test-only                  |
+| Overall                                           | **PASS for the requested successful GitLab Issue → WorkItem → DAG execution → terminal completion flow; broader operational failure matrix remains partial** |

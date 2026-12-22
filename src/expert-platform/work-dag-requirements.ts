@@ -1,4 +1,3 @@
-import type { WorkflowDefinition } from "./work-orchestration-store.js";
 import {
   canonicalResourceIdentity,
   stableDigest,
@@ -459,89 +458,7 @@ export function normalizePinnedPolicyObligations(value: readonly DagObligation[]
   });
 }
 
-export function policyObligations(workflow: WorkflowDefinition): DagObligation[] {
-  const obligations: DagObligation[] = [];
-  const conditionalChange = workflow.change?.mode === "conditional_code_change";
-  const changedDelivery =
-    workflow.change?.mode === "code_change" || workflow.change?.mode === "conditional_code_change";
-  const changedCondition: DagPredicate = { kind: "fact", key: "workspace.changed", equals: true };
-  const add = (id: string, satisfaction: DagPredicate, condition: DagPredicate = { kind: "always" }) => {
-    if (!obligations.some((item) => item.id === id)) {
-      obligations.push({ id, condition, satisfaction });
-    }
-  };
-  for (const evidenceType of workflow.validation.requiredEvidence) {
-    add(
-      "policy:evidence:" + evidenceType,
-      { kind: "evidence", type: evidenceType },
-      conditionalChange ? changedCondition : { kind: "always" },
-    );
-  }
-  for (const gate of workflow.completion.require) {
-    switch (gate) {
-      case "required_evidence_passed":
-        break;
-      case "latest_work_attempt_succeeded":
-        add("policy:latest_work_attempt_succeeded", {
-          kind: "fact",
-          key: "attempt.latest_succeeded",
-          equals: true,
-        });
-        break;
-      case "no_unresolved_blocker":
-        add("policy:no_unresolved_blocker", { kind: "no_blocker" });
-        break;
-      case "review_accepted":
-        add("policy:review_accepted", { kind: "fact", key: "review.accepted", equals: true });
-        break;
-      case "required_approvals_approved": {
-        const requiredApprovals = workflow.completion.requiredApprovals ?? [];
-        if (requiredApprovals.length === 0) {
-          add(
-            "policy:required_approvals_approved",
-            {
-              kind: "fact",
-              key: "approval.required_approved",
-              equals: true,
-            },
-            conditionalChange ? changedCondition : { kind: "always" },
-          );
-          break;
-        }
-        for (const required of requiredApprovals) {
-          add(
-            "policy:approval:" + required.scope + ":" + required.subjectType,
-            {
-              kind: "fact",
-              key: approvalRequirementFactKey(required.scope, required.subjectType),
-              equals: true,
-            },
-            conditionalChange ? changedCondition : { kind: "always" },
-          );
-        }
-        break;
-      }
-      case "publication_succeeded":
-        add(
-          "policy:publication_succeeded",
-          { kind: "fact", key: "publication.succeeded", equals: true },
-          changedDelivery ? changedCondition : { kind: "always" },
-        );
-        break;
-      case "change_request_created":
-        add(
-          "policy:change_request_created",
-          { kind: "fact", key: "change_request.created", equals: true },
-          changedDelivery ? changedCondition : { kind: "always" },
-        );
-        break;
-    }
-  }
-  return obligations;
-}
-
 export function effectiveObligations(
-  _workflow: WorkflowDefinition,
   requirements: readonly WorkRequirement[],
   unresolved: readonly UnresolvedWorkRequirement[] = [],
   pinnedPolicyObligations: readonly DagObligation[] = [],
@@ -583,7 +500,6 @@ function obligationSemanticDigest(obligation: DagObligation): string {
 }
 
 export function classifyRequirementUpdateImpact(
-  workflow: WorkflowDefinition,
   previousRequirements: readonly WorkRequirement[],
   nextRequirements: readonly WorkRequirement[],
   previousUnresolved: readonly UnresolvedWorkRequirement[] = [],
@@ -627,13 +543,8 @@ export function classifyRequirementUpdateImpact(
     }
   }
 
-  const previousObligations = effectiveObligations(
-    workflow,
-    previousRequirements,
-    previousUnresolved,
-    pinnedPolicyObligations,
-  );
-  const nextObligations = effectiveObligations(workflow, nextRequirements, nextUnresolved, pinnedPolicyObligations);
+  const previousObligations = effectiveObligations(previousRequirements, previousUnresolved, pinnedPolicyObligations);
+  const nextObligations = effectiveObligations(nextRequirements, nextUnresolved, pinnedPolicyObligations);
   const previousSemantics = new Set(previousObligations.map(obligationSemanticDigest));
   const nextSemantics = new Set(nextObligations.map(obligationSemanticDigest));
   const addedRequiredObligationIds = nextObligations
@@ -662,16 +573,19 @@ export function classifyRequirementUpdateImpact(
   };
 }
 export function policyIdentity(
-  workflowId: string,
-  workflowVersion: number,
-  workflow: WorkflowDefinition,
+  pinnedPolicyObligations: readonly DagObligation[],
+  policyContextDigest: string,
 ): {
   policyRef: string;
   policyDigest: string;
 } {
   return {
-    policyRef: workflowId + "@" + workflowVersion,
-    policyDigest: stableDigest(workflow),
+    policyRef: "work-policy@1",
+    policyDigest: stableDigest({
+      schemaVersion: 1,
+      policyObligations: normalizePinnedPolicyObligations(pinnedPolicyObligations),
+      policyContextDigest,
+    }),
   };
 }
 
@@ -713,7 +627,6 @@ export function outputRequirementSemanticsDigest(
 
 /** Read-only compatibility digest for pre-output-contract rows in the legacy single-node engine. */
 export function legacyEvidenceRequirementSemanticsDigest(
-  workflow: WorkflowDefinition,
   requirements: readonly WorkRequirement[],
   evidenceType: string,
   pinnedPolicyObligations: readonly DagObligation[] = [],
@@ -721,7 +634,7 @@ export function legacyEvidenceRequirementSemanticsDigest(
 ): string {
   return stableDigest({
     policyContextDigest,
-    obligations: effectiveObligations(workflow, requirements, [], pinnedPolicyObligations)
+    obligations: effectiveObligations(requirements, [], pinnedPolicyObligations)
       .filter((item) => item.satisfaction.kind === "evidence" && item.satisfaction.type === evidenceType)
       .sort((a, b) => a.id.localeCompare(b.id)),
   });
@@ -729,14 +642,13 @@ export function legacyEvidenceRequirementSemanticsDigest(
 
 /** Compatibility wrapper for callers that still evaluate Work-wide Evidence semantics. */
 export function evidenceRequirementSemanticsDigest(
-  workflow: WorkflowDefinition,
   requirements: readonly WorkRequirement[],
   evidenceType: string,
   pinnedPolicyObligations: readonly DagObligation[] = [],
   policyContextDigest = "",
 ): string {
   return outputRequirementSemanticsDigest(
-    effectiveObligations(workflow, requirements, [], pinnedPolicyObligations),
+    effectiveObligations(requirements, [], pinnedPolicyObligations),
     "evidence",
     evidenceType,
     null,
@@ -745,19 +657,17 @@ export function evidenceRequirementSemanticsDigest(
   );
 }
 export function effectiveRequirementDigest(
-  workflowId: string,
-  workflowVersion: number,
-  workflow: WorkflowDefinition,
+  policyRef: string,
+  policyDigest: string,
   requirements: readonly WorkRequirement[],
   unresolved: readonly UnresolvedWorkRequirement[] = [],
   originalRequestDigest = "",
   policyContextDigest = "",
   pinnedPolicyObligations: readonly DagObligation[] = [],
 ): string {
-  const policy = policyIdentity(workflowId, workflowVersion, workflow);
   return stableDigest({
-    policyRef: policy.policyRef,
-    policyDigest: policy.policyDigest,
+    policyRef,
+    policyDigest,
     originalRequestDigest,
     policyContextDigest,
     requirements: normalizeWorkRequirements(requirements)
@@ -768,6 +678,6 @@ export function effectiveRequirementDigest(
         ),
       }))
       .sort((left, right) => left.id.localeCompare(right.id)),
-    obligations: effectiveObligations(workflow, requirements, unresolved, pinnedPolicyObligations),
+    obligations: effectiveObligations(requirements, unresolved, pinnedPolicyObligations),
   });
 }

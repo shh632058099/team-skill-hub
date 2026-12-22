@@ -13,7 +13,7 @@ import { createExpertTaskDagAdapters } from "../src/expert-platform/work-dag-exp
 import { evaluatePredicate, type DagGraph } from "../src/expert-platform/work-dag.js";
 
 function fixture(
-  reviewerExpertId?: string,
+  sharedReviewerExpertId?: string,
   reviewerRuntimeProfile: "codex-readonly" | "codex-workspace-write" = "codex-readonly",
 ) {
   const dir = mkdtempSync(join(tmpdir(), "dag-review-adapter-"));
@@ -22,9 +22,9 @@ function fixture(
   const tasks = new ExpertTaskStore(file);
   const works = new WorkOrchestrationStore(file);
   experts.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: ["ota"], active: true });
-  if (reviewerExpertId) {
+  if (sharedReviewerExpertId) {
     experts.putDefinition({
-      id: reviewerExpertId,
+      id: sharedReviewerExpertId,
       displayName: "Reviewer",
       capabilities: ["review"],
       keywords: ["review"],
@@ -53,10 +53,10 @@ function fixture(
       },
     },
   });
-  if (reviewerExpertId) {
+  if (sharedReviewerExpertId) {
     experts.putDeployment({
       id: "reviewer-ro",
-      expertId: reviewerExpertId,
+      expertId: sharedReviewerExpertId,
       repositoryIds: ["repo", "repo-b"],
       repositories: [
         { id: "repo", url: "https://example.test/repo.git", branch: "main" },
@@ -77,14 +77,9 @@ function fixture(
       },
     });
   }
-  const base = works.getWorkflow("investigation").definition;
-  works.putWorkflow("dynamic-review", 1, {
-    ...structuredClone(base),
-    validation: { requiredEvidence: [], required: [] },
-    review: { required: true, ...(reviewerExpertId ? { reviewerExpertId } : {}) },
-    completion: { require: ["latest_work_attempt_succeeded", "no_unresolved_blocker", "review_accepted"] },
-    graph: { mode: "dynamic-dag" },
-  });
+  if (sharedReviewerExpertId) {
+    works.putSharedReviewerConfig({ enabled: true, deploymentId: "reviewer-ro", maxReworkAttempts: 2 });
+  }
   const work = works.createOrReuseWork({
     principalId: "alice",
     scope: "team",
@@ -92,7 +87,7 @@ function fixture(
     sourceType: "mcp",
     title: "t",
     description: "review me",
-    workflowId: "dynamic-review",
+    policy: { requiredEvidence: [], reviewRequired: true },
     expertId: "ota",
     deploymentId: "ota-ro",
     repositoryId: "repo",
@@ -110,9 +105,11 @@ function fixture(
     requiredWorkspaceAccess: "read-only",
   });
   let current = works.getWorkInternal(work.workItemId);
-  const workflow = works.getWorkflow(current.workflowId, current.workflowVersion);
-  const policyContext = new WorkDagPolicyContextResolver(works, dispatch, experts, tasks).resolve(current, workflow);
   const initialRequirementSnapshot = works.getRequirementSnapshot(work.workItemId, current.currentRequirementRevision);
+  const policyContext = new WorkDagPolicyContextResolver(works, dispatch, experts, tasks).resolve(
+    current,
+    initialRequirementSnapshot.policyContext ?? null,
+  );
   const boundPolicy = works.bindRequirementPolicyContext(
     work.workItemId,
     current.principalId,
@@ -143,7 +140,7 @@ function fixture(
     { repositoryUrl: "https://example.test/repo.git", branch: "main" },
     11,
   );
-  if (reviewerExpertId) {
+  if (sharedReviewerExpertId) {
     const workspace = works.getWorkspace(works.getWorkAttempt(attempt.workAttemptId).workspaceId!);
     works.assignWorkspaceOwner(workspace.workspaceId, "worker-1", "/tmp/dag-review-workspace", 11, "a".repeat(40));
   }
@@ -208,16 +205,25 @@ function installReview(
   assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
 }
 
-test("review node can use a read-write deployment for a read-only review task", async () => {
-  const f = fixture("reviewer", "codex-workspace-write");
+function agentReviewResult(decision: "accepted" | "rework", reason: string): string {
+  return JSON.stringify({
+    decision,
+    reason,
+    summary: "Review completed against the current subject.",
+    requirementCoverage: [{ requirement: "Current requirements", status: "passed" }],
+  });
+}
+
+test("shared Reviewer deployment dispatches a read-only review task", async () => {
+  const f = fixture("reviewer");
   try {
     installReview(f.works, f.workId);
     const scheduler = new WorkDagScheduler(f.works, createExpertTaskDagAdapters(f.works, f.tasks, f.dispatch));
     assert.equal(await scheduler.runOne(f.workId, "alice", "team", "hub", 30), true);
     const execution = f.works.listDagExecutions(f.workId).find((item) => item.nodeId === "review")!;
     const task = f.tasks.getByIdempotency("alice", "team", "dag:" + execution.idempotencyKey);
-    assert.ok(task);
-    assert.equal(task.deploymentSnapshot?.runtimeProfile, "codex-workspace-write");
+    assert.ok(task, JSON.stringify({ execution, tasks: f.tasks.listByWorkAttempt(f.attemptId, "alice", "team") }));
+    assert.equal(task.deploymentSnapshot?.runtimeProfile, "codex-readonly");
     assert.equal(task.executionWorkspaceAccess, "read-only");
   } finally {
     f.works.close();
@@ -339,28 +345,7 @@ test("250a69b1: clean workspace Review output normalizes to the base commit befo
         },
       },
     });
-    const base = works.getWorkflow("bug-fix").definition;
-    works.putWorkflow("conditional-review", 1, {
-      ...structuredClone(base),
-      execution: {
-        ...structuredClone(base.execution),
-        requiredRuntimeProfile: "codex-workspace-write",
-      },
-      change: { mode: "conditional_code_change" },
-      validation: { requiredEvidence: ["build", "unit_test"], required: [] },
-      review: { required: true, reviewerExpertId: "reviewer" },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-        ],
-      },
-      planning: { maxReplans: 10, replanPolicy: ["on_failure", "on_review_rework", "always_after_agent_turn"] },
-      graph: { mode: "dynamic-dag" },
-    });
+    works.putSharedReviewerConfig({ enabled: true, deploymentId: "reviewer-ro", maxReworkAttempts: 2 });
     const work = works.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -368,7 +353,17 @@ test("250a69b1: clean workspace Review output normalizes to the base commit befo
       sourceType: "mcp",
       title: "review first",
       description: "review first, fix only if a blocking issue exists, then verify",
-      workflowId: "conditional-review",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["build", "unit_test"],
+        reviewRequired: true,
+        conditionalOnWorkspaceChange: true,
+        publication: { required: false, approvalRequired: false },
+        dagRuntimePolicy: {
+          maxReplans: 10,
+          replanPolicy: ["on_failure", "on_review_rework", "always_after_agent_turn"],
+        },
+      },
       expertId: "ota",
       deploymentId: "ota-write",
       repositoryId: "repo",
@@ -376,10 +371,13 @@ test("250a69b1: clean workspace Review output normalizes to the base commit befo
     works.ensureRequirementSnapshot(work.workItemId);
     const dispatch = new ExpertDispatchService(experts, tasks);
     const currentBeforePlan = works.getWorkInternal(work.workItemId);
-    const workflow = works.getWorkflow(currentBeforePlan.workflowId, currentBeforePlan.workflowVersion);
+    const snapshotBeforePlan = works.getRequirementSnapshot(
+      work.workItemId,
+      currentBeforePlan.currentRequirementRevision,
+    );
     const policyContext = new WorkDagPolicyContextResolver(works, dispatch, experts, tasks).resolve(
       currentBeforePlan,
-      workflow,
+      snapshotBeforePlan.policyContext ?? null,
     );
     const requirementSnapshot = works.getRequirementSnapshot(
       work.workItemId,
@@ -446,7 +444,7 @@ test("250a69b1: clean workspace Review output normalizes to the base commit befo
     assert.match(claim.problem, /Skill\/Knowledge lookup/i);
     tasks.complete(
       claim,
-      JSON.stringify({ decision: "accepted", reason: "no blocking findings" }),
+      agentReviewResult("accepted", "no blocking findings"),
       22,
       {
         repositoryUrl: "https://example.test/repo.git",
@@ -490,23 +488,6 @@ test("250a69b1: clean workspace Review output normalizes to the base commit befo
         },
       },
     });
-    works.putWorkflow("conditional-auto-review", 1, {
-      ...structuredClone(base),
-      change: { mode: "conditional_code_change" },
-      validation: { requiredEvidence: ["build", "unit_test"], required: [] },
-      review: { required: true },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-        ],
-      },
-      planning: { maxReplans: 10, replanPolicy: ["on_failure", "on_review_rework", "always_after_agent_turn"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const autoWork = works.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -514,7 +495,17 @@ test("250a69b1: clean workspace Review output normalizes to the base commit befo
       sourceType: "mcp",
       title: "auto review first",
       description: "review first, fix only if needed, then verify",
-      workflowId: "conditional-auto-review",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["build", "unit_test"],
+        reviewRequired: true,
+        conditionalOnWorkspaceChange: true,
+        publication: { required: false, approvalRequired: false },
+        dagRuntimePolicy: {
+          maxReplans: 10,
+          replanPolicy: ["on_failure", "on_review_rework", "always_after_agent_turn"],
+        },
+      },
       expertId: "ota",
       deploymentId: "ota-write",
       repositoryId: "repo",
@@ -556,8 +547,8 @@ test("250a69b1: clean workspace Review output normalizes to the base commit befo
     assert.equal(autoAttempt.deploymentId, "ota-write");
     const autoExecution = works.listDagExecutions(autoWork.workItemId)[0]!;
     const autoReviewTask = tasks.getByIdempotency("alice", "team", "dag:" + autoExecution.idempotencyKey)!;
-    assert.equal(autoReviewTask.expertId, "ota");
-    assert.equal(autoReviewTask.deploymentId, "ota-ro");
+    assert.equal(autoReviewTask.expertId, "reviewer");
+    assert.equal(autoReviewTask.deploymentId, "reviewer-ro");
   } finally {
     works.close();
     tasks.close();
@@ -747,7 +738,7 @@ test("a newer rejected DAG review supersedes an older accepted Fact for the same
   }
 });
 
-test("configured reviewerExpertId dispatches a read-only reviewer task and records its decision", async () => {
+test("shared Reviewer deployment dispatches a read-only reviewer task without Workflow lookup", async () => {
   const f = fixture("reviewer");
   try {
     installReview(f.works, f.workId);
@@ -766,9 +757,19 @@ test("configured reviewerExpertId dispatches a read-only reviewer task and recor
       backend: "codex",
       runtimeProfiles: ["codex-readonly"],
     })!;
-    f.tasks.complete(claim, JSON.stringify({ decision: "accepted", reason: "looks good" }), 32);
+    f.tasks.complete(
+      claim,
+      JSON.stringify({
+        decision: "accepted",
+        reason: "looks good",
+        summary: "Review passed",
+        requirementCoverage: [{ requirement: "No additional requirements", status: "passed" }],
+      }),
+      32,
+    );
     assert.equal(await scheduler.reconcileOne(f.workId, "alice", "team", "hub", 33), true);
-    assert.equal(f.works.listDagExecutions(f.workId).find((item) => item.nodeId === "review")?.state, "succeeded");
+    const reviewExecutionState = f.works.listDagExecutions(f.workId).find((item) => item.nodeId === "review");
+    assert.equal(reviewExecutionState?.state, "succeeded", JSON.stringify(reviewExecutionState));
     assert.equal(f.works.getWorkAttempt(f.attemptId).status, "succeeded");
     assert.equal(f.works.getActiveAttempt(f.workId), null);
     const decision = f.works.listReviewDecisions(f.workId).at(-1)!;
@@ -831,7 +832,7 @@ test("review inherits Agent environment changes and rework Agent inherits Review
     );
     assert.deepEqual(reviewEnvironment.packages, ["libssl-dev", "clang-tidy"]);
 
-    f.tasks.complete(reviewClaim, JSON.stringify({ decision: "rework", reason: "fix review issue" }), 33);
+    f.tasks.complete(reviewClaim, agentReviewResult("rework", "fix review issue"), 33);
     assert.equal(await scheduler.reconcileOne(f.workId, "alice", "team", "hub", 34), true);
     assert.equal(f.works.getWorkInternal(f.workId).status, "rework");
 
@@ -898,7 +899,7 @@ test("agent review result is rejected when the reviewed subject changes before r
       backend: "codex",
       runtimeProfiles: ["codex-readonly"],
     })!;
-    f.tasks.complete(claim, JSON.stringify({ decision: "accepted", reason: "looks good" }), 32);
+    f.tasks.complete(claim, agentReviewResult("accepted", "looks good"), 32);
     const current = f.works.getWorkInternal(f.workId);
     f.works.setCurrentSubjectRevision(f.workId, "alice", "team", current.stateRevision, "subject-v2", 33);
 
@@ -928,7 +929,7 @@ test("stale succeeded agent review is rerun before it can authorize a newer subj
       backend: "codex",
       runtimeProfiles: ["codex-readonly"],
     })!;
-    f.tasks.complete(firstClaim, JSON.stringify({ decision: "accepted", reason: "old subject is fine" }), 32);
+    f.tasks.complete(firstClaim, agentReviewResult("accepted", "old subject is fine"), 32);
 
     let current = f.works.getWorkInternal(f.workId);
     f.works.setCurrentSubjectRevision(f.workId, "alice", "team", current.stateRevision, "subject-v2", 33);
@@ -950,7 +951,7 @@ test("stale succeeded agent review is rerun before it can authorize a newer subj
       runtimeProfiles: ["codex-readonly"],
     })!;
     assert.match(secondClaim.problem, /dag:review-v2/);
-    f.tasks.complete(secondClaim, JSON.stringify({ decision: "accepted", reason: "new subject is fine" }), 42);
+    f.tasks.complete(secondClaim, agentReviewResult("accepted", "new subject is fine"), 42);
     assert.equal(await scheduler.reconcileOne(f.workId, "alice", "team", "hub", 43), true);
     assert.equal(f.works.getDagContext(f.workId).facts["review.accepted"], true);
   } finally {
@@ -1091,8 +1092,7 @@ test("repo-scoped agent review stays valid when another repository subject chang
       backend: "codex",
       runtimeProfiles: ["codex-readonly"],
     })!;
-    const result = JSON.stringify({ decision: "accepted", reason: "repo looks good" });
-    f.tasks.complete(claim, result, 32);
+    f.tasks.complete(claim, agentReviewResult("accepted", "repo looks good"), 32);
     f.works.setDagResourceSubject(f.workId, "repo:repo-b", "subject-b2", 33);
     const compositeAfterOtherRepoChange = f.works.getWorkInternal(f.workId).currentSubjectRevision;
     assert.notEqual(compositeAfterOtherRepoChange, compositeBeforeReview);

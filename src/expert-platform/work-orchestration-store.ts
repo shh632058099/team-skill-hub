@@ -7,16 +7,25 @@ import {
   normalizeVerificationPolicy,
   type VerificationPolicyStep,
 } from "./verification-policy.js";
-import { resolveRuntimeProfilePolicy, type RuntimeProfileId } from "./runtime-profile-policy.js";
 import { DatabaseSync } from "node:sqlite";
 import type { ShadowDagProjection } from "./work-dag-shadow.js";
 import { resolveWorkIntentDeterministically } from "./work-requirement-resolver.js";
 import {
+  DEFAULT_WORK_DAG_RUNTIME_POLICY,
+  DEFAULT_WORK_LIFECYCLE_POLICY,
+  normalizeWorkDagRuntimePolicySnapshot,
+  normalizeWorkLifecyclePolicySnapshot,
+  resolveWorkPolicySnapshot,
+  type WorkDagRuntimePolicySnapshot,
+  type WorkLifecyclePolicySnapshot,
+  type WorkPolicyInput,
+} from "./work-dag-runtime-policy.js";
+import {
+  genericDagPolicyContext,
   policyContextObligations,
   workDagPolicyContextRef,
   workDagRelevantPolicyDigest,
   verifyWorkDagPolicyContextSnapshot,
-  workflowOnlyDagPolicyContext,
   type WorkDagPolicyContext,
 } from "./work-dag-policy-context.js";
 import {
@@ -72,7 +81,6 @@ import {
 import {
   effectiveObligations,
   classifyRequirementUpdateImpact,
-  evidenceRequirementSemanticsDigest,
   legacyEvidenceRequirementSemanticsDigest,
   outputRequirementSemanticsDigest,
   pinLegacyRequirementResourceScopes,
@@ -81,7 +89,6 @@ import {
   normalizePinnedPolicyObligations,
   normalizeUnresolvedWorkRequirements,
   policyIdentity,
-  policyObligations,
   parseApprovalRequirementFactKey,
   type RequirementSnapshot,
   type RequirementUpdateImpact,
@@ -142,82 +149,6 @@ export interface WorkRequirementAssistantProposalRecord {
   createdAt: number;
 }
 
-export interface WorkflowDefinition {
-  lifecycle: {
-    attempt: { maxWorkAttempts: number; maxReworks: number };
-    continuation: { maxTurnsPerRun: number };
-    retry: {
-      failure: {
-        enabled: boolean;
-        maxRunsPerWorkAttempt: number;
-        initialBackoffMs: number;
-        maxBackoffMs: number;
-      };
-    };
-    blocked: { timeoutPolicy: "manual" };
-  };
-  execution: {
-    requiredRuntimeProfile?: RuntimeProfileId;
-    workspace: {
-      strategy: "isolated";
-      reuseOnContinuation: boolean;
-      cleanup: "on_terminal" | "retain";
-    };
-  };
-  validation: { requiredEvidence: string[]; required: VerificationPolicyStep[] };
-  review: { required: boolean; reviewerExpertId?: string };
-  change?: { mode: "readonly" | "code_change" | "conditional_code_change"; delivery?: "merge_request" };
-  selection?: { summary: string; useWhen: string[]; notWhen: string[] };
-  source?: { terminal: { active: "cancel"; waitingReview: "retain_review" } };
-  publication?: { required: boolean; mode: "work_branch"; approvalRequired?: boolean };
-  planning?: {
-    maxReplans: number;
-    replanPolicy: Array<
-      | "always_after_agent_turn"
-      | "on_new_information"
-      | "on_failure"
-      | "on_review_rework"
-      | "on_blocker_resolution"
-      | "on_user_update"
-      | "manual"
-    >;
-  };
-  completion: {
-    require: Array<
-      | "latest_work_attempt_succeeded"
-      | "required_evidence_passed"
-      | "no_unresolved_blocker"
-      | "review_accepted"
-      | "required_approvals_approved"
-      | "publication_succeeded"
-      | "change_request_created"
-    >;
-    requiredApprovals?: Array<
-      | { scope: "work_completion"; subjectType: "workspace_revision" }
-      | { scope: "publish_work_branch"; subjectType: "publication_artifact" }
-    >;
-  };
-  graph: { mode: "single-node" | "dynamic-dag" };
-}
-
-export interface WorkflowDefinitionRecord {
-  workflowId: string;
-  version: number;
-  definition: WorkflowDefinition;
-  createdAt: number;
-}
-
-export interface SelectableWorkflowRecord {
-  workflowId: string;
-  version: number;
-  changeMode: "readonly" | "code_change" | "conditional_code_change" | null;
-  delivery: "merge_request" | null;
-  summary: string;
-  useWhen: string[];
-  notWhen: string[];
-  selectionConfigured: boolean;
-}
-
 export interface WorkSubmission {
   principalId: string;
   scope: string;
@@ -230,7 +161,12 @@ export interface WorkSubmission {
   sourceRequestSlot?: string;
   title: string;
   description: string;
-  workflowId?: string;
+  /** Explicit user authorization for repository/workspace mutation. Omission means read-only. */
+  workspaceMutationAuthorization?: "allowed" | "forbidden";
+  /** Typed requirements provided at submission; persisted before the first DAG snapshot is created. */
+  requirements?: WorkRequirement[];
+  /** Optional generic workbench/policy overrides snapshotted on the WorkItem (never a named workflow). */
+  policy?: WorkPolicyInput;
   priority?: number;
   expertId?: string;
   deploymentId?: string;
@@ -255,8 +191,6 @@ export interface WorkItemRecord {
   description: string;
   status: WorkStatus;
   stateRevision: number;
-  workflowId: string;
-  workflowVersion: number;
   orchestrationEngine: WorkOrchestrationEngine;
   currentRequirementRevision: number;
   currentDagRevision: number;
@@ -276,6 +210,12 @@ export interface WorkItemRecord {
   requestedExpertId: string | null;
   requestedDeploymentId: string | null;
   repositoryId: string | null;
+  workspaceMutationAuthorization: "allowed" | "forbidden";
+  dagRuntimePolicy: WorkDagRuntimePolicySnapshot;
+  lifecyclePolicy: WorkLifecyclePolicySnapshot;
+  userRequirements: WorkRequirement[];
+  pinnedPolicyObligations: DagObligation[];
+  policyContextSeed: WorkDagPolicyContext;
   blockedReason: string | null;
   blockedContext: string | null;
   blockedAt: number | null;
@@ -330,8 +270,6 @@ export interface WorkAttemptRecord {
   expertId: string;
   deploymentId: string;
   deploymentConfigVersion: number;
-  workflowId: string;
-  workflowVersion: number;
   workspaceId: string | null;
   taskId: string | null;
   reviewTaskId: string | null;
@@ -501,8 +439,6 @@ export interface WorkSourceObservationRecord extends Omit<WorkSourceObservationI
 export interface CompletionGateResult {
   ready: boolean;
   missing: string[];
-  workflowId: string;
-  workflowVersion: number;
   subjectRevision: string | null;
 }
 
@@ -518,6 +454,50 @@ export interface WorkEventRecord {
   interventionKind: WorkInterventionKind | null;
   interventionRef: string | null;
   createdAt: number;
+}
+
+export interface WorkDagCardLineageRecord {
+  cardId: string;
+  workItemId: string;
+  nodeId: string;
+  originDagRevision: number;
+  latestDagRevision: number;
+  status: "active" | "retained" | "superseded";
+  supersededAtRevision: number | null;
+  reworkFromCardId: string | null;
+  causeFindingRef: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type WorkDagCardMessageStatus = "queued" | "running" | "answered" | "failed" | "waiting_for_execution";
+
+export interface WorkDagCardMessageRecord {
+  messageId: string;
+  workItemId: string;
+  dagRevision: number;
+  sourceNodeId: string;
+  sourceCardId: string;
+  sourceNodeExecutionId: string | null;
+  targetNodeId: string;
+  targetCardId: string;
+  targetExpertId: string | null;
+  mode: "consultation" | "recall" | "card_message";
+  initiatorKind: "agent" | "human";
+  senderId: string;
+  question: string;
+  contextExcerpt: string | null;
+  requestVersion: number;
+  requestDigest: string;
+  status: WorkDagCardMessageStatus;
+  childTaskId: string | null;
+  childRunId: string | null;
+  replyText: string | null;
+  replyResultRef: string | null;
+  consumableByNodeExecutionId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  repliedAt: number | null;
 }
 
 export interface WorkInterventionDetail {
@@ -541,352 +521,6 @@ export interface WorkInterventionSummary {
 
 type Row = Record<string, unknown>;
 
-const DEFAULT_WORKFLOW_ID = "code-fix-default";
-const DEFAULT_WORKFLOW_VERSION = 1;
-const DEFAULT_WORKFLOW: WorkflowDefinition = {
-  lifecycle: {
-    attempt: { maxWorkAttempts: 5, maxReworks: 3 },
-    continuation: { maxTurnsPerRun: 20 },
-    retry: {
-      failure: {
-        enabled: true,
-        maxRunsPerWorkAttempt: 3,
-        initialBackoffMs: 1_000,
-        maxBackoffMs: 30_000,
-      },
-    },
-    blocked: { timeoutPolicy: "manual" },
-  },
-  execution: {
-    workspace: {
-      strategy: "isolated",
-      reuseOnContinuation: true,
-      cleanup: "on_terminal",
-    },
-  },
-  validation: { requiredEvidence: ["expert_result"], required: [] },
-  review: { required: true },
-  completion: {
-    require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker", "review_accepted"],
-  },
-  graph: { mode: "single-node" },
-};
-
-function presetWorkflow(overrides: Partial<WorkflowDefinition> = {}): WorkflowDefinition {
-  return {
-    ...structuredClone(DEFAULT_WORKFLOW),
-    ...overrides,
-    lifecycle: { ...structuredClone(DEFAULT_WORKFLOW.lifecycle), ...(overrides.lifecycle ?? {}) },
-    execution: { ...structuredClone(DEFAULT_WORKFLOW.execution), ...(overrides.execution ?? {}) },
-    validation: { ...structuredClone(DEFAULT_WORKFLOW.validation), ...(overrides.validation ?? {}) },
-    review: { ...structuredClone(DEFAULT_WORKFLOW.review), ...(overrides.review ?? {}) },
-    completion: { ...structuredClone(DEFAULT_WORKFLOW.completion), ...(overrides.completion ?? {}) },
-    graph: { ...structuredClone(DEFAULT_WORKFLOW.graph), ...(overrides.graph ?? {}) },
-  };
-}
-
-function codeChangePreset(selection?: NonNullable<WorkflowDefinition["selection"]>): WorkflowDefinition {
-  return presetWorkflow({
-    ...(selection ? { selection } : {}),
-    change: { mode: "code_change", delivery: "merge_request" },
-    validation: { requiredEvidence: ["expert_result", "build", "unit_test"], required: [] },
-    review: { required: true },
-    publication: { required: true, mode: "work_branch", approvalRequired: false },
-    completion: {
-      require: [
-        "latest_work_attempt_succeeded",
-        "required_evidence_passed",
-        "no_unresolved_blocker",
-        "review_accepted",
-        "publication_succeeded",
-        "change_request_created",
-      ],
-    },
-  });
-}
-
-function dynamicCodeChangePreset(selection?: NonNullable<WorkflowDefinition["selection"]>): WorkflowDefinition {
-  return {
-    ...codeChangePreset(selection),
-    planning: {
-      maxReplans: 12,
-      replanPolicy: [
-        "always_after_agent_turn",
-        "on_new_information",
-        "on_failure",
-        "on_review_rework",
-        "on_blocker_resolution",
-        "on_user_update",
-        "manual",
-      ],
-    },
-    graph: { mode: "dynamic-dag" },
-  };
-}
-
-function readonlyPreset(selection?: NonNullable<WorkflowDefinition["selection"]>): WorkflowDefinition {
-  return presetWorkflow({
-    ...(selection ? { selection } : {}),
-    change: { mode: "readonly" },
-    lifecycle: { ...DEFAULT_WORKFLOW.lifecycle, attempt: { maxWorkAttempts: 3, maxReworks: 2 } },
-    review: { required: false },
-    completion: {
-      require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"],
-    },
-  });
-}
-
-function conditionalReviewFixPreset(selection?: NonNullable<WorkflowDefinition["selection"]>): WorkflowDefinition {
-  return presetWorkflow({
-    ...(selection ? { selection } : {}),
-    change: { mode: "conditional_code_change" },
-    validation: { requiredEvidence: ["build", "unit_test"], required: [] },
-    review: { required: true },
-    publication: { required: false, mode: "work_branch", approvalRequired: false },
-    completion: {
-      require: [
-        "latest_work_attempt_succeeded",
-        "required_evidence_passed",
-        "no_unresolved_blocker",
-        "review_accepted",
-      ],
-    },
-    planning: {
-      maxReplans: 12,
-      replanPolicy: [
-        "always_after_agent_turn",
-        "on_new_information",
-        "on_failure",
-        "on_review_rework",
-        "on_blocker_resolution",
-        "on_user_update",
-        "manual",
-      ],
-    },
-    graph: { mode: "dynamic-dag" },
-  });
-}
-
-const PLATFORM_PRESET_WORKFLOWS: ReadonlyArray<readonly [string, number, WorkflowDefinition]> = [
-  [
-    "investigation",
-    1,
-    presetWorkflow({ lifecycle: { ...DEFAULT_WORKFLOW.lifecycle, attempt: { maxWorkAttempts: 3, maxReworks: 2 } } }),
-  ],
-  [
-    "code-review",
-    1,
-    presetWorkflow({ lifecycle: { ...DEFAULT_WORKFLOW.lifecycle, attempt: { maxWorkAttempts: 3, maxReworks: 2 } } }),
-  ],
-  ["bug-fix", 1, presetWorkflow()],
-  ["feature-change", 1, presetWorkflow()],
-  ["refactor", 1, presetWorkflow()],
-  ["test-improvement", 1, presetWorkflow()],
-  ["build-fix", 1, presetWorkflow()],
-  [
-    "release-change",
-    1,
-    presetWorkflow({
-      publication: { required: true, mode: "work_branch" },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-          "required_approvals_approved",
-          "publication_succeeded",
-        ],
-        requiredApprovals: [{ scope: "publish_work_branch", subjectType: "publication_artifact" }],
-      },
-    }),
-  ],
-  [
-    "investigation",
-    2,
-    presetWorkflow({
-      change: { mode: "readonly" },
-      lifecycle: { ...DEFAULT_WORKFLOW.lifecycle, attempt: { maxWorkAttempts: 3, maxReworks: 2 } },
-    }),
-  ],
-  [
-    "code-review",
-    2,
-    presetWorkflow({
-      change: { mode: "readonly" },
-      lifecycle: { ...DEFAULT_WORKFLOW.lifecycle, attempt: { maxWorkAttempts: 3, maxReworks: 2 } },
-    }),
-  ],
-  ["investigation", 3, readonlyPreset()],
-  ["code-review", 3, readonlyPreset()],
-  ["bug-fix", 2, codeChangePreset()],
-  ["feature-change", 2, codeChangePreset()],
-  ["refactor", 2, codeChangePreset()],
-  ["test-improvement", 2, codeChangePreset()],
-  ["build-fix", 2, codeChangePreset()],
-  ["release-change", 2, codeChangePreset()],
-  [
-    "investigation",
-    4,
-    readonlyPreset({
-      summary: "Readonly analysis, search, statistics, diagnosis, or code inspection.",
-      useWhen: [
-        "the primary requested outcome is to understand, inspect, search, diagnose, or measure without modifying repository files",
-      ],
-      notWhen: ["the user asks to modify repository files or deliver a code change"],
-    }),
-  ],
-  [
-    "code-review",
-    4,
-    readonlyPreset({
-      summary: "Readonly code review that produces findings without modifying repository files.",
-      useWhen: ["the primary requested outcome is review findings, risks, or maintainability feedback without edits"],
-      notWhen: ["the user asks to fix findings or otherwise modify repository files"],
-    }),
-  ],
-  [
-    "review-fix-verify",
-    1,
-    conditionalReviewFixPreset({
-      summary:
-        "Review code first. Only if review finds a blocking issue, fix it, then build/test to verify and review the repaired result.",
-      useWhen: [
-        "review code first, fix blocking findings if any, then verify the repaired result",
-        "review一下，有问题就修，修完验证",
-        "review, fix if needed, then verify",
-      ],
-      notWhen: [
-        "the user requests readonly review findings and explicitly forbids fixes",
-        "the primary outcome is a known bug fix or feature implementation rather than review-first conditional repair",
-      ],
-    }),
-  ],
-  [
-    "bug-fix",
-    3,
-    codeChangePreset({
-      summary: "Fix incorrect existing runtime or business behavior.",
-      useWhen: [
-        "broken existing functionality, regressions, crashes, or incorrect behavior are the primary requested outcome",
-      ],
-      notWhen: [
-        "the primary requested outcome is a new feature, test-only improvement, build-system repair, or release change",
-      ],
-    }),
-  ],
-  [
-    "feature-change",
-    3,
-    codeChangePreset({
-      summary: "Implement new or changed externally observable behavior.",
-      useWhen: [
-        "a new feature, requirement, API behavior, or externally observable behavior is the primary requested outcome",
-      ],
-      notWhen: ["the primary requested outcome is only refactoring, tests, buildability, or release preparation"],
-    }),
-  ],
-  [
-    "refactor",
-    3,
-    codeChangePreset({
-      summary: "Restructure existing code without an intended behavior change.",
-      useWhen: [
-        "code structure, maintainability, or organization is the primary requested outcome and behavior should stay stable",
-      ],
-      notWhen: ["the user primarily requests a bug fix, new behavior, test change, build repair, or release change"],
-    }),
-  ],
-  [
-    "test-improvement",
-    3,
-    codeChangePreset({
-      summary: "Add, fix, or improve tests when the tests themselves are the primary deliverable.",
-      useWhen: ["test coverage, test cases, or test infrastructure are the primary requested outcome"],
-      notWhen: ["tests are secondary work supporting a bug fix or feature change"],
-    }),
-  ],
-  [
-    "build-fix",
-    3,
-    codeChangePreset({
-      summary: "Restore compilation, linking, or CI buildability when buildability itself is the primary deliverable.",
-      useWhen: ["build, link, toolchain, or CI buildability repair is the primary requested outcome"],
-      notWhen: ["a feature or bug task merely happens to encounter a build failure during verification"],
-    }),
-  ],
-  [
-    "release-change",
-    3,
-    codeChangePreset({
-      summary: "Change versioning, packaging, release, or publishing behavior.",
-      useWhen: ["versioning, packaging, release preparation, or publishing is the primary requested outcome"],
-      notWhen: ["release activity is only a downstream consequence of another primary code-change task"],
-    }),
-  ],
-  [
-    "bug-fix",
-    4,
-    dynamicCodeChangePreset({
-      summary: "Fix incorrect existing runtime or business behavior.",
-      useWhen: [
-        "broken existing functionality, regressions, crashes, or incorrect behavior are the primary requested outcome",
-      ],
-      notWhen: [
-        "the primary requested outcome is a new feature, test-only improvement, build-system repair, or release change",
-      ],
-    }),
-  ],
-  [
-    "feature-change",
-    4,
-    dynamicCodeChangePreset({
-      summary: "Implement new or changed externally observable behavior.",
-      useWhen: [
-        "a new feature, requirement, API behavior, or externally observable behavior is the primary requested outcome",
-      ],
-      notWhen: ["the primary requested outcome is only refactoring, tests, buildability, or release preparation"],
-    }),
-  ],
-  [
-    "refactor",
-    4,
-    dynamicCodeChangePreset({
-      summary: "Restructure existing code without an intended behavior change.",
-      useWhen: [
-        "code structure, maintainability, or organization is the primary requested outcome and behavior should stay stable",
-      ],
-      notWhen: ["the user primarily requests a bug fix, new behavior, test change, build repair, or release change"],
-    }),
-  ],
-  [
-    "test-improvement",
-    4,
-    dynamicCodeChangePreset({
-      summary: "Add, fix, or improve tests when the tests themselves are the primary deliverable.",
-      useWhen: ["test coverage, test cases, or test infrastructure are the primary requested outcome"],
-      notWhen: ["tests are secondary work supporting a bug fix or feature change"],
-    }),
-  ],
-  [
-    "build-fix",
-    4,
-    dynamicCodeChangePreset({
-      summary: "Restore compilation, linking, or CI buildability when buildability itself is the primary deliverable.",
-      useWhen: ["build, link, toolchain, or CI buildability repair is the primary requested outcome"],
-      notWhen: ["a feature or bug task merely happens to encounter a build failure during verification"],
-    }),
-  ],
-  [
-    "release-change",
-    4,
-    dynamicCodeChangePreset({
-      summary: "Change versioning, packaging, release, or publishing behavior.",
-      useWhen: ["versioning, packaging, release preparation, or publishing is the primary requested outcome"],
-      notWhen: ["release activity is only a downstream consequence of another primary code-change task"],
-    }),
-  ],
-];
 const WORK_STATUSES = new Set<WorkStatus>([
   "queued",
   "running",
@@ -912,7 +546,7 @@ function optionalText(value: string | undefined, max: number): string | null {
   return normalized;
 }
 
-function requestDigest(input: WorkSubmission, workflowId: string): string {
+function requestDigest(input: WorkSubmission): string {
   return createHash("sha256")
     .update(
       JSON.stringify({
@@ -922,15 +556,62 @@ function requestDigest(input: WorkSubmission, workflowId: string): string {
         sourceUrl: input.sourceUrl?.trim() || null,
         title: input.title.trim(),
         description: input.description.trim(),
-        workflowId,
+        workspaceMutationAuthorization: input.workspaceMutationAuthorization ?? "forbidden",
         priority: input.priority ?? null,
         expertId: input.expertId?.trim() || null,
         deploymentId: input.deploymentId?.trim() || null,
         repositoryId: input.repositoryId?.trim() || null,
         requirementsDigest: input.requirementsDigest?.trim() || null,
+        requirements: normalizeWorkRequirements(input.requirements ?? []),
+        ...(input.policy
+          ? {
+              policy: resolveWorkPolicySnapshot({
+                workspaceMutationAuthorization: input.workspaceMutationAuthorization,
+                policy: input.policy,
+              }),
+            }
+          : {}),
       }),
     )
     .digest("hex");
+}
+
+function parsePersistedWorkDagRuntimePolicy(value: unknown): WorkDagRuntimePolicySnapshot {
+  try {
+    if (typeof value !== "string" || !value.trim()) throw new Error("EMPTY_POLICY_SNAPSHOT");
+    return normalizeWorkDagRuntimePolicySnapshot(JSON.parse(value));
+  } catch {
+    throw new Error("INVALID_PERSISTED_WORK_DAG_RUNTIME_POLICY");
+  }
+}
+
+function parsePersistedWorkLifecyclePolicy(value: unknown): WorkLifecyclePolicySnapshot {
+  try {
+    if (typeof value !== "string" || !value.trim()) throw new Error("EMPTY_LIFECYCLE_POLICY");
+    return normalizeWorkLifecyclePolicySnapshot(JSON.parse(value));
+  } catch {
+    throw new Error("INVALID_PERSISTED_WORK_LIFECYCLE_POLICY");
+  }
+}
+
+function parsePersistedWorkPolicyObligations(value: unknown): DagObligation[] {
+  try {
+    if (typeof value !== "string" || !value.trim()) throw new Error("EMPTY_POLICY_OBLIGATIONS");
+    return normalizePinnedPolicyObligations(JSON.parse(value) as DagObligation[]);
+  } catch {
+    throw new Error("INVALID_PERSISTED_WORK_POLICY_OBLIGATIONS");
+  }
+}
+
+function parsePersistedWorkPolicyContextSeed(value: unknown): WorkDagPolicyContext {
+  try {
+    if (typeof value !== "string" || !value.trim()) throw new Error("EMPTY_POLICY_CONTEXT");
+    const context = JSON.parse(value) as WorkDagPolicyContext;
+    if (!verifyWorkDagPolicyContextSnapshot(context)) throw new Error("INVALID_POLICY_CONTEXT_DIGEST");
+    return context;
+  } catch {
+    throw new Error("INVALID_PERSISTED_WORK_POLICY_CONTEXT");
+  }
 }
 
 function dagPrimaryResourceIdentity(
@@ -957,18 +638,6 @@ export class WorkOrchestrationStore {
       [
         "PRAGMA journal_mode=WAL;",
         "PRAGMA foreign_keys=ON;",
-        "CREATE TABLE IF NOT EXISTS work_workflows (",
-        "  workflow_id TEXT NOT NULL,",
-        "  version INTEGER NOT NULL,",
-        "  definition_json TEXT NOT NULL,",
-        "  created_at INTEGER NOT NULL,",
-        "  PRIMARY KEY(workflow_id,version)",
-        ");",
-        "CREATE TABLE IF NOT EXISTS work_repository_workflow_defaults (",
-        "  repository_id TEXT PRIMARY KEY,",
-        "  workflow_id TEXT NOT NULL,",
-        "  updated_at INTEGER NOT NULL",
-        ");",
         "CREATE TABLE IF NOT EXISTS work_shared_reviewer_config (",
         "  singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),",
         "  enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),",
@@ -992,9 +661,7 @@ export class WorkOrchestrationStore {
         "  description TEXT NOT NULL,",
         "  status TEXT NOT NULL CHECK(status IN ('queued','running','blocked','waiting_review','rework','completed','failed','cancelled')),",
         "  state_revision INTEGER NOT NULL DEFAULT 1,",
-        "  workflow_id TEXT NOT NULL,",
-        "  workflow_version INTEGER NOT NULL,",
-        "  orchestration_engine TEXT NOT NULL DEFAULT 'legacy-single-node' CHECK(orchestration_engine IN ('legacy-single-node','dynamic-dag')),",
+        "  orchestration_engine TEXT NOT NULL DEFAULT 'dynamic-dag' CHECK(orchestration_engine IN ('legacy-single-node','dynamic-dag')),",
         "  current_requirement_revision INTEGER NOT NULL DEFAULT 0,",
         "  current_dag_revision INTEGER NOT NULL DEFAULT 0,",
         "  active_work_attempt_id TEXT,",
@@ -1013,7 +680,13 @@ export class WorkOrchestrationStore {
         "  requested_expert_id TEXT,",
         "  requested_deployment_id TEXT,",
         "  repository_id TEXT,",
+        "  workspace_mutation_authorization TEXT NOT NULL DEFAULT 'forbidden' CHECK(workspace_mutation_authorization IN ('allowed','forbidden')),",
         "  blocked_reason TEXT,",
+        "  dag_runtime_policy_json TEXT,",
+        "  lifecycle_policy_json TEXT,",
+        "  user_requirements_json TEXT NOT NULL DEFAULT '[]',",
+        "  pinned_policy_obligations_json TEXT NOT NULL DEFAULT '[]',",
+        "  policy_context_seed_json TEXT NOT NULL DEFAULT '',",
         "  blocked_context TEXT,",
         "  blocked_at INTEGER,",
         "  resume_condition TEXT,",
@@ -1035,8 +708,6 @@ export class WorkOrchestrationStore {
         "  expert_id TEXT NOT NULL,",
         "  deployment_id TEXT NOT NULL,",
         "  deployment_config_version INTEGER NOT NULL,",
-        "  workflow_id TEXT NOT NULL,",
-        "  workflow_version INTEGER NOT NULL,",
         "  workspace_id TEXT,",
         "  task_id TEXT,",
         "  review_task_id TEXT,",
@@ -1307,6 +978,49 @@ export class WorkOrchestrationStore {
         "  event_id TEXT PRIMARY KEY, correlation_key TEXT NOT NULL, payload_digest TEXT NOT NULL, payload_json TEXT NOT NULL,",
         "  disposition TEXT NOT NULL, created_at INTEGER NOT NULL",
         ");",
+        "CREATE TABLE IF NOT EXISTS work_dag_card_lineage (",
+        "  card_id TEXT PRIMARY KEY,",
+        "  work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
+        "  node_id TEXT NOT NULL,",
+        "  origin_dag_revision INTEGER NOT NULL,",
+        "  latest_dag_revision INTEGER NOT NULL,",
+        "  status TEXT NOT NULL CHECK(status IN ('active','retained','superseded')),",
+        "  superseded_at_revision INTEGER,",
+        "  rework_from_card_id TEXT,",
+        "  cause_finding_ref TEXT,",
+        "  created_at INTEGER NOT NULL,",
+        "  updated_at INTEGER NOT NULL",
+        ");",
+        "CREATE INDEX IF NOT EXISTS idx_work_dag_card_lineage_item ON work_dag_card_lineage(work_item_id,node_id,origin_dag_revision);",
+        "CREATE TABLE IF NOT EXISTS work_dag_card_messages (",
+        "  message_id TEXT PRIMARY KEY,",
+        "  work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
+        "  dag_revision INTEGER NOT NULL,",
+        "  source_node_id TEXT NOT NULL,",
+        "  source_card_id TEXT NOT NULL,",
+        "  source_node_execution_id TEXT,",
+        "  target_node_id TEXT NOT NULL,",
+        "  target_card_id TEXT NOT NULL,",
+        "  target_expert_id TEXT,",
+        "  mode TEXT NOT NULL CHECK(mode IN ('consultation','recall','card_message')),",
+        "  initiator_kind TEXT NOT NULL CHECK(initiator_kind IN ('agent','human')),",
+        "  sender_id TEXT NOT NULL,",
+        "  question TEXT NOT NULL,",
+        "  context_excerpt TEXT,",
+        "  request_version INTEGER NOT NULL DEFAULT 1,",
+        "  request_digest TEXT NOT NULL,",
+        "  status TEXT NOT NULL CHECK(status IN ('queued','running','answered','failed','waiting_for_execution')),",
+        "  child_task_id TEXT,",
+        "  child_run_id TEXT,",
+        "  reply_text TEXT,",
+        "  reply_result_ref TEXT,",
+        "  consumable_by_node_execution_id TEXT,",
+        "  created_at INTEGER NOT NULL,",
+        "  updated_at INTEGER NOT NULL,",
+        "  replied_at INTEGER,",
+        "  UNIQUE(work_item_id,source_card_id,target_card_id,request_digest,request_version)",
+        ");",
+        "CREATE INDEX IF NOT EXISTS idx_work_dag_card_messages_item ON work_dag_card_messages(work_item_id,created_at);",
       ].join("\n"),
     );
     const workEventColumns = new Set(
@@ -1367,7 +1081,8 @@ export class WorkOrchestrationStore {
     );
     if (!dagWaitColumns.has("condition_json"))
       this.db.exec("ALTER TABLE work_dag_waits ADD COLUMN condition_json TEXT");
-    this.ensureDefaultWorkflow();
+    this.db.exec("DROP TABLE IF EXISTS work_repository_workflow_defaults;");
+    this.db.exec("DROP TABLE IF EXISTS work_workflows;");
     this.db.exec(
       "INSERT OR IGNORE INTO work_source_control_tokens(token_hash,work_item_id,created_at,expires_at) " +
         "SELECT token_hash,work_item_id,rotated_at,rotated_at+2592000000 FROM work_source_controls",
@@ -1375,6 +1090,11 @@ export class WorkOrchestrationStore {
     const workColumns = new Set(
       (this.db.prepare("PRAGMA table_info(work_items)").all() as Array<{ name: string }>).map((column) => column.name),
     );
+    if (!workColumns.has("workspace_mutation_authorization")) {
+      this.db.exec(
+        "ALTER TABLE work_items ADD COLUMN workspace_mutation_authorization TEXT NOT NULL DEFAULT 'forbidden' CHECK(workspace_mutation_authorization IN ('allowed','forbidden'))",
+      );
+    }
     if (!workColumns.has("current_requirement_revision")) {
       this.db.exec("ALTER TABLE work_items ADD COLUMN current_requirement_revision INTEGER NOT NULL DEFAULT 0");
     }
@@ -1383,8 +1103,134 @@ export class WorkOrchestrationStore {
     }
     if (!workColumns.has("orchestration_engine")) {
       this.db.exec(
-        "ALTER TABLE work_items ADD COLUMN orchestration_engine TEXT NOT NULL DEFAULT 'legacy-single-node' CHECK(orchestration_engine IN ('legacy-single-node','dynamic-dag'))",
+        "ALTER TABLE work_items ADD COLUMN orchestration_engine TEXT NOT NULL DEFAULT 'dynamic-dag' CHECK(orchestration_engine IN ('legacy-single-node','dynamic-dag'))",
       );
+    }
+    if (workColumns.has("workflow_id")) {
+      this.db.exec("ALTER TABLE work_items DROP COLUMN workflow_id");
+    }
+    if (workColumns.has("workflow_version")) {
+      this.db.exec("ALTER TABLE work_items DROP COLUMN workflow_version");
+    }
+    const attemptWorkflowColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_attempts)").all() as Array<{ name: string }>).map(
+        (column) => column.name,
+      ),
+    );
+    if (attemptWorkflowColumns.has("workflow_id")) {
+      this.db.exec("ALTER TABLE work_attempts DROP COLUMN workflow_id");
+    }
+    if (attemptWorkflowColumns.has("workflow_version")) {
+      this.db.exec("ALTER TABLE work_attempts DROP COLUMN workflow_version");
+    }
+    const migratedWorkColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_items)").all() as Array<{ name: string }>).map((column) => column.name),
+    );
+    if (!migratedWorkColumns.has("dag_runtime_policy_json")) {
+      this.db.exec("ALTER TABLE work_items ADD COLUMN dag_runtime_policy_json TEXT");
+    }
+    if (!migratedWorkColumns.has("lifecycle_policy_json")) {
+      this.db.exec("ALTER TABLE work_items ADD COLUMN lifecycle_policy_json TEXT");
+    }
+    const policySeedColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_items)").all() as Array<{ name: string }>).map((column) => column.name),
+    );
+    const backfillPolicyObligations = !policySeedColumns.has("pinned_policy_obligations_json");
+    const backfillPolicyContextSeed = !policySeedColumns.has("policy_context_seed_json");
+    if (!policySeedColumns.has("user_requirements_json")) {
+      this.db.exec("ALTER TABLE work_items ADD COLUMN user_requirements_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!policySeedColumns.has("pinned_policy_obligations_json")) {
+      this.db.exec("ALTER TABLE work_items ADD COLUMN pinned_policy_obligations_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!policySeedColumns.has("policy_context_seed_json")) {
+      this.db.exec("ALTER TABLE work_items ADD COLUMN policy_context_seed_json TEXT NOT NULL DEFAULT ''");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const workRows = this.db.prepare("SELECT * FROM work_items ORDER BY work_item_id").all() as Row[];
+      const updatePolicy = this.db.prepare(
+        "UPDATE work_items SET dag_runtime_policy_json=?,lifecycle_policy_json=?,pinned_policy_obligations_json=?,policy_context_seed_json=? WHERE work_item_id=?",
+      );
+      for (const row of workRows) {
+        const workItemId = String(row.work_item_id);
+        const authorization = row.workspace_mutation_authorization === "allowed" ? "allowed" : "forbidden";
+        const defaultResolved = resolveWorkPolicySnapshot({ workspaceMutationAuthorization: authorization });
+        let snapshot: WorkDagRuntimePolicySnapshot;
+        if (typeof row.dag_runtime_policy_json === "string" && row.dag_runtime_policy_json.trim()) {
+          try {
+            snapshot = normalizeWorkDagRuntimePolicySnapshot(JSON.parse(row.dag_runtime_policy_json));
+          } catch {
+            throw new Error("INVALID_PERSISTED_WORK_DAG_RUNTIME_POLICY:" + workItemId);
+          }
+        } else {
+          snapshot = defaultResolved.dagRuntimePolicy;
+        }
+        let lifecyclePolicy: WorkLifecyclePolicySnapshot;
+        if (typeof row.lifecycle_policy_json === "string" && row.lifecycle_policy_json.trim()) {
+          try {
+            lifecyclePolicy = normalizeWorkLifecyclePolicySnapshot(JSON.parse(row.lifecycle_policy_json));
+          } catch {
+            throw new Error("INVALID_PERSISTED_WORK_LIFECYCLE_POLICY:" + workItemId);
+          }
+        } else {
+          lifecyclePolicy = defaultResolved.lifecyclePolicy;
+        }
+        let pinnedObligations: DagObligation[];
+        if (
+          !backfillPolicyObligations &&
+          typeof row.pinned_policy_obligations_json === "string" &&
+          row.pinned_policy_obligations_json.trim()
+        ) {
+          try {
+            pinnedObligations = normalizePinnedPolicyObligations(JSON.parse(row.pinned_policy_obligations_json));
+          } catch {
+            throw new Error("INVALID_PERSISTED_WORK_POLICY_OBLIGATIONS:" + workItemId);
+          }
+        } else {
+          pinnedObligations = defaultResolved.pinnedPolicyObligations;
+        }
+        let policyContextSeed: WorkDagPolicyContext;
+        if (
+          !backfillPolicyContextSeed &&
+          typeof row.policy_context_seed_json === "string" &&
+          row.policy_context_seed_json.trim()
+        ) {
+          try {
+            policyContextSeed = parsePersistedWorkPolicyContextSeed(row.policy_context_seed_json);
+          } catch {
+            throw new Error("INVALID_PERSISTED_WORK_POLICY_CONTEXT:" + workItemId);
+          }
+        } else {
+          policyContextSeed = genericDagPolicyContext({
+            workspaceMutationAuthorization: authorization,
+            lifecyclePolicy,
+            dagRuntimePolicy: snapshot,
+          });
+        }
+        const canonicalRuntimePolicy = JSON.stringify(snapshot);
+        const canonicalLifecyclePolicy = JSON.stringify(lifecyclePolicy);
+        const canonicalObligations = JSON.stringify(pinnedObligations);
+        const canonicalPolicyContextSeed = JSON.stringify(policyContextSeed);
+        if (
+          row.dag_runtime_policy_json !== canonicalRuntimePolicy ||
+          row.lifecycle_policy_json !== canonicalLifecyclePolicy ||
+          row.pinned_policy_obligations_json !== canonicalObligations ||
+          row.policy_context_seed_json !== canonicalPolicyContextSeed
+        ) {
+          updatePolicy.run(
+            canonicalRuntimePolicy,
+            canonicalLifecyclePolicy,
+            canonicalObligations,
+            canonicalPolicyContextSeed,
+            workItemId,
+          );
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
     }
     const workspaceEnvironmentColumns = new Set(
       (this.db.prepare("PRAGMA table_info(work_workspaces)").all() as Array<{ name: string }>).map(
@@ -1785,392 +1631,6 @@ export class WorkOrchestrationStore {
     }
   }
 
-  private ensureDefaultWorkflow(): void {
-    const insert = this.db.prepare(
-      "INSERT OR IGNORE INTO work_workflows(workflow_id,version,definition_json,created_at) VALUES(?,?,?,?)",
-    );
-    const now = Date.now();
-    insert.run(DEFAULT_WORKFLOW_ID, DEFAULT_WORKFLOW_VERSION, JSON.stringify(DEFAULT_WORKFLOW), now);
-    for (const [workflowId, version, definition] of PLATFORM_PRESET_WORKFLOWS) {
-      insert.run(workflowId, version, JSON.stringify(this.normalizeWorkflowDefinition(definition)), now);
-    }
-  }
-  private normalizeWorkflowDefinition(value: unknown): WorkflowDefinition {
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("INVALID_WORKFLOW");
-    const definition = structuredClone(value) as WorkflowDefinition;
-    if (
-      !definition.validation ||
-      !Array.isArray(definition.validation.requiredEvidence) ||
-      definition.validation.requiredEvidence.some(
-        (type) => typeof type !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(type),
-      )
-    ) {
-      throw new Error("INVALID_WORKFLOW");
-    }
-    definition.validation.required = normalizeVerificationPolicy(
-      (definition.validation as { required?: unknown }).required,
-    );
-
-    const rawChange = (definition as { change?: unknown }).change;
-    if (rawChange !== undefined) {
-      if (!rawChange || typeof rawChange !== "object" || Array.isArray(rawChange)) throw new Error("INVALID_WORKFLOW");
-      const mode = (rawChange as { mode?: unknown }).mode;
-      const delivery = (rawChange as { delivery?: unknown }).delivery;
-      if (mode !== "readonly" && mode !== "code_change" && mode !== "conditional_code_change")
-        throw new Error("INVALID_WORKFLOW");
-      if (delivery !== undefined && delivery !== "merge_request") throw new Error("INVALID_WORKFLOW");
-      if (mode === "readonly" && delivery !== undefined) throw new Error("INVALID_WORKFLOW");
-      definition.change = { mode, ...(delivery ? { delivery } : {}) };
-    }
-
-    const rawSelection = (definition as { selection?: unknown }).selection;
-    if (rawSelection !== undefined) {
-      if (!rawSelection || typeof rawSelection !== "object" || Array.isArray(rawSelection)) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-      const summary = (rawSelection as { summary?: unknown }).summary;
-      const useWhen = (rawSelection as { useWhen?: unknown }).useWhen;
-      const notWhen = (rawSelection as { notWhen?: unknown }).notWhen;
-      const normalizeSelectionList = (value: unknown): string[] => {
-        if (!Array.isArray(value) || value.length > 20) throw new Error("INVALID_WORKFLOW");
-        return value.map((item) => {
-          if (typeof item !== "string") throw new Error("INVALID_WORKFLOW");
-          const normalized = item.trim();
-          if (!normalized || normalized.length > 500) throw new Error("INVALID_WORKFLOW");
-          return normalized;
-        });
-      };
-      if (typeof summary !== "string") throw new Error("INVALID_WORKFLOW");
-      const normalizedSummary = summary.trim();
-      if (!normalizedSummary || normalizedSummary.length > 500) throw new Error("INVALID_WORKFLOW");
-      definition.selection = {
-        summary: normalizedSummary,
-        useWhen: normalizeSelectionList(useWhen),
-        notWhen: normalizeSelectionList(notWhen),
-      };
-    }
-
-    if (definition.validation.required.some((step) => step.evidenceType === "integration_test")) {
-      definition.validation.requiredEvidence = [
-        ...new Set([...definition.validation.requiredEvidence, "integration_test"]),
-      ];
-    }
-
-    const source = (definition as { source?: unknown }).source;
-    if (source !== undefined) {
-      if (!source || typeof source !== "object" || Array.isArray(source)) throw new Error("INVALID_WORKFLOW");
-      const terminal = (source as { terminal?: unknown }).terminal;
-      if (
-        !terminal ||
-        typeof terminal !== "object" ||
-        Array.isArray(terminal) ||
-        (terminal as { active?: unknown }).active !== "cancel" ||
-        (terminal as { waitingReview?: unknown }).waitingReview !== "retain_review"
-      ) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-      definition.source = { terminal: { active: "cancel", waitingReview: "retain_review" } };
-    }
-
-    const rawPlanning = (definition as { planning?: unknown }).planning;
-    if (rawPlanning !== undefined) {
-      if (!rawPlanning || typeof rawPlanning !== "object" || Array.isArray(rawPlanning)) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-      const maxReplans = (rawPlanning as { maxReplans?: unknown }).maxReplans;
-      const replanPolicy = (rawPlanning as { replanPolicy?: unknown }).replanPolicy;
-      const allowed = new Set([
-        "always_after_agent_turn",
-        "on_new_information",
-        "on_failure",
-        "on_review_rework",
-        "on_blocker_resolution",
-        "on_user_update",
-        "manual",
-      ]);
-      if (
-        !Number.isSafeInteger(maxReplans) ||
-        Number(maxReplans) < 1 ||
-        Number(maxReplans) > 100 ||
-        !Array.isArray(replanPolicy) ||
-        replanPolicy.length > 20 ||
-        replanPolicy.some((item) => typeof item !== "string" || !allowed.has(item))
-      ) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-      definition.planning = {
-        maxReplans: Number(maxReplans),
-        replanPolicy: [...new Set(replanPolicy)] as NonNullable<WorkflowDefinition["planning"]>["replanPolicy"],
-      };
-    }
-
-    const graphMode = (definition as { graph?: { mode?: unknown } }).graph?.mode;
-    if (graphMode !== "single-node" && graphMode !== "dynamic-dag") throw new Error("INVALID_WORKFLOW");
-    definition.graph = { mode: graphMode };
-
-    const rawReview = (definition as { review?: unknown }).review;
-    if (!rawReview || typeof rawReview !== "object" || Array.isArray(rawReview)) throw new Error("INVALID_WORKFLOW");
-    const legacyHumanReview = (rawReview as { humanReview?: unknown }).humanReview;
-    const reviewRequired =
-      typeof (rawReview as { required?: unknown }).required === "boolean"
-        ? (rawReview as { required: boolean }).required
-        : typeof legacyHumanReview === "boolean"
-          ? legacyHumanReview
-          : true;
-    const reviewerExpertId =
-      typeof (rawReview as { reviewerExpertId?: unknown }).reviewerExpertId === "string"
-        ? (rawReview as { reviewerExpertId: string }).reviewerExpertId.trim()
-        : "";
-    if (reviewerExpertId && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(reviewerExpertId)) {
-      throw new Error("INVALID_WORKFLOW");
-    }
-    definition.review = { required: reviewRequired, ...(reviewerExpertId ? { reviewerExpertId } : {}) };
-    if (reviewerExpertId && !reviewRequired) throw new Error("INVALID_WORKFLOW");
-    if (!reviewRequired && definition.completion?.require?.includes("review_accepted")) {
-      throw new Error("INVALID_WORKFLOW");
-    }
-
-    const publication = (definition as { publication?: unknown }).publication;
-    if (publication !== undefined) {
-      if (
-        !publication ||
-        typeof publication !== "object" ||
-        Array.isArray(publication) ||
-        typeof (publication as { required?: unknown }).required !== "boolean" ||
-        (publication as { mode?: unknown }).mode !== "work_branch" ||
-        ((publication as { approvalRequired?: unknown }).approvalRequired !== undefined &&
-          typeof (publication as { approvalRequired?: unknown }).approvalRequired !== "boolean")
-      ) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-      definition.publication = {
-        required: (publication as { required: boolean }).required,
-        mode: "work_branch",
-        approvalRequired: (publication as { approvalRequired?: boolean }).approvalRequired ?? true,
-      };
-    }
-
-    const requiredRuntimeProfile = definition.execution?.requiredRuntimeProfile;
-    if (requiredRuntimeProfile !== undefined) {
-      let runtimePolicy;
-      try {
-        runtimePolicy = resolveRuntimeProfilePolicy(requiredRuntimeProfile);
-      } catch {
-        throw new Error("INVALID_WORKFLOW");
-      }
-      if (
-        ((definition.change?.mode === "code_change" || definition.change?.mode === "conditional_code_change") &&
-          runtimePolicy.workspaceAccess !== "read-write") ||
-        (definition.change?.mode === "readonly" && runtimePolicy.workspaceAccess !== "read-only")
-      ) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-    }
-    if (definition.change?.mode === "code_change" || definition.change?.mode === "conditional_code_change") {
-      for (const evidenceType of ["build", "unit_test"]) {
-        if (!definition.validation.requiredEvidence.includes(evidenceType)) throw new Error("INVALID_WORKFLOW");
-      }
-      if (!definition.review.required || !definition.completion.require.includes("review_accepted")) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-      const conditional = definition.change.mode === "conditional_code_change";
-
-      const mergeRequestDelivery = definition.change.delivery === "merge_request";
-      if (!conditional && !mergeRequestDelivery) throw new Error("INVALID_WORKFLOW");
-      if (mergeRequestDelivery) {
-        if (!definition.publication?.required || definition.publication.mode !== "work_branch") {
-          throw new Error("INVALID_WORKFLOW");
-        }
-        if (!definition.completion.require.includes("publication_succeeded")) throw new Error("INVALID_WORKFLOW");
-        if (!definition.completion.require.includes("change_request_created")) throw new Error("INVALID_WORKFLOW");
-      } else if (
-        definition.publication?.required ||
-        definition.completion.require.includes("publication_succeeded") ||
-        definition.completion.require.includes("change_request_created")
-      ) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-    }
-    const requireApproval = definition.completion?.require?.includes("required_approvals_approved") ?? false;
-    const rawApprovals = (definition.completion as { requiredApprovals?: unknown } | undefined)?.requiredApprovals;
-    if (rawApprovals !== undefined && !Array.isArray(rawApprovals)) throw new Error("INVALID_WORKFLOW");
-    const requiredApprovals = Array.isArray(rawApprovals) ? rawApprovals : [];
-    if (
-      requiredApprovals.some(
-        (item) =>
-          !item ||
-          typeof item !== "object" ||
-          Array.isArray(item) ||
-          !(
-            ((item as { scope?: unknown }).scope === "work_completion" &&
-              (item as { subjectType?: unknown }).subjectType === "workspace_revision") ||
-            ((item as { scope?: unknown }).scope === "publish_work_branch" &&
-              (item as { subjectType?: unknown }).subjectType === "publication_artifact")
-          ),
-      )
-    ) {
-      throw new Error("INVALID_WORKFLOW");
-    }
-    if (requireApproval && requiredApprovals.length === 0) throw new Error("INVALID_WORKFLOW");
-    if (!requireApproval && requiredApprovals.length > 0) throw new Error("INVALID_WORKFLOW");
-
-    const requirePublication = definition.completion?.require?.includes("publication_succeeded") ?? false;
-    if (requirePublication !== (definition.publication?.required === true)) throw new Error("INVALID_WORKFLOW");
-    if (definition.publication?.required && definition.publication.approvalRequired !== false) {
-      if (!requireApproval) throw new Error("INVALID_WORKFLOW");
-      if (
-        !requiredApprovals.some(
-          (item) => item.scope === "publish_work_branch" && item.subjectType === "publication_artifact",
-        )
-      ) {
-        throw new Error("INVALID_WORKFLOW");
-      }
-    }
-    if (
-      definition.publication?.approvalRequired === false &&
-      requiredApprovals.some(
-        (item) => item.scope === "publish_work_branch" && item.subjectType === "publication_artifact",
-      )
-    ) {
-      throw new Error("INVALID_WORKFLOW");
-    }
-
-    if (requiredApprovals.length > 0) {
-      definition.completion.requiredApprovals = requiredApprovals as NonNullable<
-        WorkflowDefinition["completion"]["requiredApprovals"]
-      >;
-    } else {
-      delete definition.completion.requiredApprovals;
-    }
-    return definition;
-  }
-  putWorkflow(
-    workflowId: string,
-    version: number,
-    definition: WorkflowDefinition,
-    now = Date.now(),
-  ): WorkflowDefinitionRecord {
-    const id = requiredText(workflowId, 200);
-    if (!id || !Number.isSafeInteger(version) || version < 1 || !Number.isFinite(now))
-      throw new Error("INVALID_WORKFLOW");
-    const normalized = this.normalizeWorkflowDefinition(definition);
-    const encoded = JSON.stringify(normalized);
-    const existing = this.db
-      .prepare("SELECT * FROM work_workflows WHERE workflow_id=? AND version=?")
-      .get(id, version) as Row | undefined;
-    if (existing) {
-      if (String(existing.definition_json) !== encoded) throw new Error("WORKFLOW_VERSION_CONFLICT");
-      return {
-        workflowId: id,
-        version,
-        definition: normalized,
-        createdAt: Number(existing.created_at),
-      };
-    }
-    this.db
-      .prepare("INSERT INTO work_workflows(workflow_id,version,definition_json,created_at) VALUES(?,?,?,?)")
-      .run(id, version, encoded, now);
-    return { workflowId: id, version, definition: normalized, createdAt: now };
-  }
-
-  getWorkflow(workflowId: string, version?: number): WorkflowDefinitionRecord {
-    const id = requiredText(workflowId, 200);
-    if (!id) throw new Error("INVALID_WORKFLOW");
-    const row =
-      version === undefined
-        ? (this.db.prepare("SELECT * FROM work_workflows WHERE workflow_id=? ORDER BY version DESC LIMIT 1").get(id) as
-            Row | undefined)
-        : (this.db.prepare("SELECT * FROM work_workflows WHERE workflow_id=? AND version=?").get(id, version) as
-            Row | undefined);
-    if (!row) throw new Error("WORKFLOW_NOT_FOUND");
-    return {
-      workflowId: String(row.workflow_id),
-      version: Number(row.version),
-      definition: this.normalizeWorkflowDefinition(JSON.parse(String(row.definition_json))),
-      createdAt: Number(row.created_at),
-    };
-  }
-
-  listWorkflows(): WorkflowDefinitionRecord[] {
-    return (this.db.prepare("SELECT * FROM work_workflows ORDER BY workflow_id,version DESC").all() as Row[]).map(
-      (row) => ({
-        workflowId: String(row.workflow_id),
-        version: Number(row.version),
-        definition: this.normalizeWorkflowDefinition(JSON.parse(String(row.definition_json))),
-        createdAt: Number(row.created_at),
-      }),
-    );
-  }
-
-  listSelectableWorkflows(): SelectableWorkflowRecord[] {
-    const rows = this.db
-      .prepare(
-        [
-          "SELECT w.* FROM work_workflows w",
-          "JOIN (SELECT workflow_id, MAX(version) AS version FROM work_workflows WHERE workflow_id<>? GROUP BY workflow_id) latest",
-          "ON latest.workflow_id=w.workflow_id AND latest.version=w.version",
-          "ORDER BY w.workflow_id",
-        ].join(" "),
-      )
-      .all(DEFAULT_WORKFLOW_ID) as Row[];
-    return rows.map((row) => {
-      const workflowId = String(row.workflow_id);
-      const definition = this.normalizeWorkflowDefinition(JSON.parse(String(row.definition_json)));
-      const selection = definition.selection;
-      return {
-        workflowId,
-        version: Number(row.version),
-        changeMode: definition.change?.mode ?? null,
-        delivery: definition.change?.delivery ?? null,
-        summary: selection?.summary ?? `Workflow ${workflowId} has no selection metadata configured.`,
-        useWhen: selection ? [...selection.useWhen] : [],
-        notWhen: selection ? [...selection.notWhen] : [],
-        selectionConfigured: Boolean(selection),
-      };
-    });
-  }
-
-  putRepositoryWorkflowDefault(repositoryId: string, workflowId: string, now = Date.now()): void {
-    const repository = requiredText(repositoryId, 200);
-    const workflow = requiredText(workflowId, 200);
-    if (!repository || !workflow || !Number.isFinite(now)) throw new Error("INVALID_REPOSITORY_WORKFLOW_DEFAULT");
-    this.getWorkflow(workflow);
-    this.db
-      .prepare(
-        "INSERT INTO work_repository_workflow_defaults(repository_id,workflow_id,updated_at) VALUES(?,?,?) ON CONFLICT(repository_id) DO UPDATE SET workflow_id=excluded.workflow_id,updated_at=excluded.updated_at",
-      )
-      .run(repository, workflow, now);
-  }
-
-  deleteRepositoryWorkflowDefault(repositoryId: string): void {
-    const repository = requiredText(repositoryId, 200);
-    if (!repository) throw new Error("INVALID_REPOSITORY_WORKFLOW_DEFAULT");
-    this.db.prepare("DELETE FROM work_repository_workflow_defaults WHERE repository_id=?").run(repository);
-  }
-
-  getRepositoryWorkflowDefault(repositoryId: string): string | null {
-    const repository = requiredText(repositoryId, 200);
-    if (!repository) throw new Error("INVALID_REPOSITORY_WORKFLOW_DEFAULT");
-    const row = this.db
-      .prepare("SELECT workflow_id FROM work_repository_workflow_defaults WHERE repository_id=?")
-      .get(repository) as { workflow_id?: string } | undefined;
-    return row?.workflow_id ? String(row.workflow_id) : null;
-  }
-
-  listRepositoryWorkflowDefaults(): Array<{ repositoryId: string; workflowId: string; updatedAt: number }> {
-    return (
-      this.db
-        .prepare(
-          "SELECT repository_id,workflow_id,updated_at FROM work_repository_workflow_defaults ORDER BY repository_id",
-        )
-        .all() as Array<{
-        repository_id: string;
-        workflow_id: string;
-        updated_at: number;
-      }>
-    ).map((row) => ({ repositoryId: row.repository_id, workflowId: row.workflow_id, updatedAt: row.updated_at }));
-  }
-
   getSharedReviewerConfig(): SharedReviewerConfig {
     const row = this.db
       .prepare("SELECT enabled,deployment_id,max_rework_attempts FROM work_shared_reviewer_config WHERE singleton_id=1")
@@ -2383,11 +1843,21 @@ export class WorkOrchestrationStore {
     if (sourceRequestId !== null && !/^srq_[a-f0-9]{64}$/.test(sourceRequestId))
       throw new Error("INVALID_WORK_SOURCE_REQUEST");
     if (input.priority !== undefined && !Number.isSafeInteger(input.priority)) throw new Error("INVALID_WORK_REQUEST");
-    const repositoryDefault = input.repositoryId?.trim()
-      ? this.getRepositoryWorkflowDefault(input.repositoryId.trim())
-      : null;
-    const workflow = this.getWorkflow(input.workflowId?.trim() || repositoryDefault || DEFAULT_WORKFLOW_ID);
-    const digest = requestDigest(input, workflow.workflowId);
+    const authorization = input.workspaceMutationAuthorization ?? "forbidden";
+    const resolvedPolicy = resolveWorkPolicySnapshot({
+      workspaceMutationAuthorization: authorization,
+      policy: input.policy,
+    });
+    const dagRuntimePolicy = resolvedPolicy.dagRuntimePolicy;
+    const lifecyclePolicy = resolvedPolicy.lifecyclePolicy;
+    const pinnedPolicyObligations = resolvedPolicy.pinnedPolicyObligations;
+    const policyContextSeed = genericDagPolicyContext({
+      workspaceMutationAuthorization: authorization,
+      verificationSteps: resolvedPolicy.verificationSteps,
+      lifecyclePolicy,
+      dagRuntimePolicy,
+    });
+    const digest = requestDigest(input);
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -2446,8 +1916,8 @@ export class WorkOrchestrationStore {
           [
             "INSERT INTO work_items(",
             "work_item_id,principal_id,scope,idempotency_key,request_digest,source_type,source_scope,source_ref,source_url,source_request_id,source_request_slot," +
-              "title,description,status,state_revision,workflow_id,workflow_version,orchestration_engine,orchestration_epoch,priority,requested_expert_id,requested_deployment_id,repository_id,created_at,updated_at",
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',1,?,?,'dynamic-dag',1,?,?,?,?,?,?)",
+              "title,description,status,state_revision,orchestration_engine,orchestration_epoch,priority,requested_expert_id,requested_deployment_id,repository_id,workspace_mutation_authorization,dag_runtime_policy_json,lifecycle_policy_json,user_requirements_json,pinned_policy_obligations_json,policy_context_seed_json,created_at,updated_at",
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',1,'dynamic-dag',1,?,?,?,?,?,?,?,?,?,?,?,?)",
           ].join(" "),
         )
         .run(
@@ -2464,12 +1934,16 @@ export class WorkOrchestrationStore {
           sourceRequestSlot,
           title,
           description,
-          workflow.workflowId,
-          workflow.version,
           input.priority ?? null,
           input.expertId?.trim() || null,
           input.deploymentId?.trim() || null,
           input.repositoryId?.trim() || null,
+          authorization,
+          JSON.stringify(dagRuntimePolicy),
+          JSON.stringify(lifecyclePolicy),
+          JSON.stringify(normalizeWorkRequirements(input.requirements ?? [])),
+          JSON.stringify(pinnedPolicyObligations),
+          JSON.stringify(policyContextSeed),
           now,
           now,
         );
@@ -2478,7 +1952,12 @@ export class WorkOrchestrationStore {
       this.db.exec("COMMIT");
       return { ...this.fromWorkRow(row), reusedExistingWork: false };
     } catch (error) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Preserve the original failure when a record hydration error occurs
+        // after the INSERT transaction has already committed.
+      }
       throw error;
     }
   }
@@ -2749,12 +2228,11 @@ export class WorkOrchestrationStore {
         .prepare("SELECT work_attempt_id FROM work_attempts WHERE work_item_id=? AND status='active'")
         .get(workItemId) as Row | undefined;
       if (active) throw new Error("ACTIVE_WORK_ATTEMPT_EXISTS");
-      const workflow = this.getWorkflow(work.workflowId, work.workflowVersion);
       const sequenceRow = this.db
         .prepare("SELECT COALESCE(MAX(sequence),0)+1 AS n FROM work_attempts WHERE work_item_id=?")
         .get(workItemId) as { n: number };
       const sequence = Number(sequenceRow.n);
-      if (sequence > workflow.definition.lifecycle.attempt.maxWorkAttempts) {
+      if (sequence > (work.policyContextSeed.limits.maxWorkAttempts ?? 5)) {
         throw new Error("WORK_ATTEMPT_LIMIT_REACHED");
       }
       if (input.reason === "human_rework" || input.reason === "review_rework") {
@@ -2763,7 +2241,7 @@ export class WorkOrchestrationStore {
             "SELECT COUNT(*) AS n FROM work_attempts WHERE work_item_id=? AND reason IN ('human_rework','review_rework')",
           )
           .get(workItemId) as { n: number };
-        if (Number(reworkRow.n) >= workflow.definition.lifecycle.attempt.maxReworks) {
+        if (Number(reworkRow.n) >= work.policyContextSeed.limits.maxReworks) {
           throw new Error("WORK_REWORK_LIMIT_REACHED");
         }
       }
@@ -2809,8 +2287,8 @@ export class WorkOrchestrationStore {
           [
             "INSERT INTO work_attempts(",
             "work_attempt_id,work_item_id,sequence,reason,status,expert_id,deployment_id,deployment_config_version,",
-            "workflow_id,workflow_version,parent_work_attempt_id,review_context,what_should_change,created_by,started_at,dispatch_binding_json",
-            ") VALUES(?,?,?,?,'active',?,?,?,?,?,?,?,?,?,?,?)",
+            "parent_work_attempt_id,review_context,what_should_change,created_by,started_at,dispatch_binding_json",
+            ") VALUES(?,?,?,?,'active',?,?,?,?,?,?,?,?,?)",
           ].join(" "),
         )
         .run(
@@ -2821,8 +2299,6 @@ export class WorkOrchestrationStore {
           expertId,
           deploymentId,
           input.deploymentConfigVersion,
-          workflow.workflowId,
-          workflow.version,
           input.parentWorkAttemptId?.trim() || null,
           optionalText(input.reviewContext, 4000),
           optionalText(input.whatShouldChange, 4000),
@@ -4349,8 +3825,24 @@ export class WorkOrchestrationStore {
   }
 
   getEffectiveRequiredEvidence(workItemId: string): string[] {
+    const work = this.getWorkInternal(workItemId);
+    const obligations = this.getEffectiveDagObligations(workItemId);
+    const activeObligations =
+      work.orchestrationEngine === "dynamic-dag" && work.currentDagRevision > 0
+        ? (() => {
+            const context = this.getDagContext(workItemId);
+            const executions: DagExecution[] = this.listDagExecutions(workItemId).map((execution) => ({
+              nodeId: execution.nodeId,
+              generation: execution.generation,
+              state: execution.state,
+              fence: execution.fence,
+              key: execution.idempotencyKey,
+            }));
+            return obligations.filter((obligation) => obligationState(obligation, context, executions) !== "inactive");
+          })()
+        : obligations;
     const required = new Set(
-      this.getEffectiveDagObligations(workItemId)
+      activeObligations
         .filter((obligation) => obligation.satisfaction.kind === "evidence")
         .map((obligation) => (obligation.satisfaction.kind === "evidence" ? obligation.satisfaction.type : "")),
     );
@@ -4501,22 +3993,6 @@ export class WorkOrchestrationStore {
     for (const requirement of approvalRequirements) {
       facts[requirement.key] = approvalSatisfied(requirement.parsed.scope, requirement.parsed.subjectType);
     }
-
-    if (
-      obligations.some(
-        (obligation) =>
-          obligation.satisfaction.kind === "fact" &&
-          obligation.satisfaction.key === "approval.required_approved" &&
-          obligation.satisfaction.equals === true,
-      )
-    ) {
-      // Legacy snapshot compatibility only. New snapshots use scoped approval facts.
-      const workflow = this.getWorkflow(work.workflowId, work.workflowVersion);
-      const legacyRequirements = workflow.definition.completion.requiredApprovals ?? [];
-      facts["approval.required_approved"] =
-        legacyRequirements.length > 0 &&
-        legacyRequirements.every((required) => approvalSatisfied(required.scope, required.subjectType));
-    }
     return facts;
   }
 
@@ -4577,13 +4053,7 @@ export class WorkOrchestrationStore {
           else {
             const approval = parseApprovalRequirementFactKey(key);
             if (approval) addMissing("required_approval:" + approval.scope);
-            else if (key === "approval.required_approved") {
-              const workflow = this.getWorkflow(work.workflowId, work.workflowVersion);
-              for (const required of workflow.definition.completion.requiredApprovals ?? []) {
-                addMissing("required_approval:" + required.scope);
-              }
-              if (!(workflow.definition.completion.requiredApprovals ?? []).length) addMissing(obligation.id);
-            } else addMissing(obligation.id);
+            else addMissing(obligation.id);
           }
           break;
         }
@@ -4592,12 +4062,9 @@ export class WorkOrchestrationStore {
           break;
       }
     }
-    const workflow = this.getWorkflow(work.workflowId, work.workflowVersion);
     return {
       ready: missing.length === 0,
       missing,
-      workflowId: workflow.workflowId,
-      workflowVersion: workflow.version,
       subjectRevision: work.currentSubjectRevision,
     };
   }
@@ -5504,13 +4971,12 @@ export class WorkOrchestrationStore {
         this.db.exec("COMMIT");
         return existing;
       }
-      const workflow = this.getWorkflow(work.workflowId, work.workflowVersion);
       const resolved = resolveWorkIntentDeterministically(work.description);
-      const requirements = normalizeWorkRequirements(resolved.requirements);
+      const requirements = normalizeWorkRequirements([...resolved.requirements, ...work.userRequirements]);
       const unresolved = normalizeUnresolvedWorkRequirements(resolved.unresolved);
-      const policy = policyIdentity(workflow.workflowId, workflow.version, workflow.definition);
-      const policyContext = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
-      const pinnedPolicyObligations = policyObligations(workflow.definition);
+      const policyContext = work.policyContextSeed;
+      const pinnedPolicyObligations = work.pinnedPolicyObligations;
+      const policy = policyIdentity(pinnedPolicyObligations, policyContext.digest);
       const snapshot: RequirementSnapshot = {
         workItemId,
         revision: 1,
@@ -5527,9 +4993,8 @@ export class WorkOrchestrationStore {
         policyRef: policy.policyRef,
         policyDigest: policy.policyDigest,
         effectiveDigest: effectiveRequirementDigest(
-          workflow.workflowId,
-          workflow.version,
-          workflow.definition,
+          policy.policyRef,
+          policy.policyDigest,
           requirements,
           unresolved,
           resolved.originalRequestDigest,
@@ -5611,7 +5076,6 @@ export class WorkOrchestrationStore {
       if (current.currentRequirementRevision !== expectedRequirementRevision) {
         throw new Error("STALE_REQUIREMENT_REVISION");
       }
-      const workflow = this.getWorkflow(current.workflowId, current.workflowVersion);
       const previous = this.getRequirementSnapshot(workItemId, expectedRequirementRevision);
       const scopedRequirements = pinLegacyRequirementResourceScopes(normalized, previous.policyContext);
       const unresolved =
@@ -5619,15 +5083,14 @@ export class WorkOrchestrationStore {
           ? previous.unresolved
           : normalizeUnresolvedWorkRequirements(unresolvedRequirements);
       const impact = classifyRequirementUpdateImpact(
-        workflow.definition,
         previous.requirements,
         scopedRequirements,
         previous.unresolved,
         unresolved,
         previous.policyObligations,
       );
-      effectiveObligations(workflow.definition, scopedRequirements, unresolved, previous.policyObligations);
-      const policy = policyIdentity(workflow.workflowId, workflow.version, workflow.definition);
+      effectiveObligations(scopedRequirements, unresolved, previous.policyObligations);
+      const policy = policyIdentity(previous.policyObligations, previous.policyContextDigest);
       const nextRevision = expectedRequirementRevision + 1;
       const snapshot: RequirementSnapshot = {
         workItemId,
@@ -5645,9 +5108,8 @@ export class WorkOrchestrationStore {
         policyRef: policy.policyRef,
         policyDigest: policy.policyDigest,
         effectiveDigest: effectiveRequirementDigest(
-          workflow.workflowId,
-          workflow.version,
-          workflow.definition,
+          policy.policyRef,
+          policy.policyDigest,
           scopedRequirements,
           unresolved,
           previous.originalRequestDigest,
@@ -5742,12 +5204,10 @@ export class WorkOrchestrationStore {
         throw new Error("REQUIREMENT_POLICY_CONTEXT_DRIFT");
       }
     }
-    const workflow = this.getWorkflow(current.workflowId, current.workflowVersion);
     const nextRevision = previous.revision + 1;
     const policyContextRef = workDagPolicyContextRef(policyContext);
     const pinnedRequirements = pinLegacyRequirementResourceScopes(previous.requirements, policyContext);
     const baseEffectiveObligations = effectiveObligations(
-      workflow.definition,
       pinnedRequirements,
       previous.unresolved,
       previous.policyObligations,
@@ -5756,10 +5216,10 @@ export class WorkOrchestrationStore {
       ...previous.policyObligations,
       ...policyContextObligations(baseEffectiveObligations, policyContext),
     ]);
+    const policy = policyIdentity(pinnedPolicyObligations, policyContext.digest);
     const effectiveDigest = effectiveRequirementDigest(
-      workflow.workflowId,
-      workflow.version,
-      workflow.definition,
+      policy.policyRef,
+      policy.policyDigest,
       pinnedRequirements,
       previous.unresolved,
       previous.originalRequestDigest,
@@ -5791,8 +5251,8 @@ export class WorkOrchestrationStore {
           policyContextRef,
           policyContext.digest,
           JSON.stringify(policyContext),
-          previous.policyRef,
-          previous.policyDigest,
+          policy.policyRef,
+          policy.policyDigest,
           effectiveDigest,
           now,
         );
@@ -5819,19 +5279,8 @@ export class WorkOrchestrationStore {
   }
 
   private getDagObligationsForRequirementRevision(workItemId: string, requirementRevision: number): DagObligation[] {
-    const work = this.getWorkInternal(workItemId);
     const snapshot = this.getRequirementSnapshot(workItemId, requirementRevision);
-    const workflow = this.getWorkflow(work.workflowId, work.workflowVersion);
-    const identity = policyIdentity(workflow.workflowId, workflow.version, workflow.definition);
-    if (snapshot.policyRef !== identity.policyRef || snapshot.policyDigest !== identity.policyDigest) {
-      throw new Error("REQUIREMENT_POLICY_BINDING_MISMATCH");
-    }
-    return effectiveObligations(
-      workflow.definition,
-      snapshot.requirements,
-      snapshot.unresolved,
-      snapshot.policyObligations,
-    );
+    return effectiveObligations(snapshot.requirements, snapshot.unresolved, snapshot.policyObligations);
   }
 
   getEffectiveDagObligations(workItemId: string): DagObligation[] {
@@ -5854,6 +5303,422 @@ export class WorkOrchestrationStore {
             .get(workItemId, revision) as Row | undefined);
     if (!row) throw new Error("DAG_REVISION_NOT_FOUND");
     return this.fromDagRevisionRow(row);
+  }
+
+  addDagCardComment(input: {
+    workItemId: string;
+    dagRevision: number;
+    nodeId: string;
+    body: string;
+    actor: WorkEventActor;
+    now?: number;
+  }): WorkEventRecord {
+    const workItemId = requiredText(input.workItemId, 100);
+    const nodeId = requiredText(input.nodeId, 200);
+    const body = requiredText(input.body, 4000);
+    const actorId = requiredText(input.actor.id ?? "", 200);
+    const actorSource = requiredText(input.actor.source ?? "", 100);
+    const now = input.now ?? Date.now();
+    if (
+      !workItemId ||
+      !nodeId ||
+      !body ||
+      !actorId ||
+      !actorSource ||
+      input.actor.kind !== "human" ||
+      !Number.isSafeInteger(input.dagRevision) ||
+      input.dagRevision < 1 ||
+      !Number.isFinite(now)
+    ) {
+      throw new Error("INVALID_DAG_CARD_COMMENT");
+    }
+    const work = this.getWorkInternal(workItemId);
+    if (work.currentDagRevision !== input.dagRevision) throw new Error("STALE_DAG_CARD_REVISION");
+    const revision = this.getDagRevision(workItemId, input.dagRevision);
+    if (!revision.graph.nodes.some((node) => node.id === nodeId)) throw new Error("DAG_CARD_NODE_NOT_FOUND");
+    const eventId = this.event(
+      workItemId,
+      work.activeWorkAttemptId,
+      "dag.card_comment_added",
+      JSON.stringify({
+        dagRevision: input.dagRevision,
+        cardOriginRevision:
+          this.listDagRevisions(workItemId).find(
+            (revision) =>
+              revision.revision <= input.dagRevision && revision.graph.nodes.some((node) => node.id === nodeId),
+          )?.revision ?? input.dagRevision,
+        nodeId,
+        cardId:
+          workItemId +
+          "/" +
+          (this.listDagRevisions(workItemId).find(
+            (revision) =>
+              revision.revision <= input.dagRevision && revision.graph.nodes.some((node) => node.id === nodeId),
+          )?.revision ?? input.dagRevision) +
+          "/" +
+          nodeId,
+        body,
+      }),
+      now,
+      { kind: "human", id: actorId, source: actorSource },
+    );
+    const row = this.db
+      .prepare(
+        "SELECT event_id,work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at FROM work_events WHERE event_id=?",
+      )
+      .get(eventId) as Row | undefined;
+    if (!row) throw new Error("DAG_CARD_COMMENT_WRITE_FAILED");
+    return {
+      eventId: Number(row.event_id),
+      workItemId: String(row.work_item_id),
+      workAttemptId: row.work_attempt_id == null ? null : String(row.work_attempt_id),
+      eventType: String(row.event_type),
+      details: row.details ? (JSON.parse(String(row.details)) as Record<string, unknown>) : null,
+      actorKind: String(row.actor_kind ?? "unknown") as WorkActorKind,
+      actorId: row.actor_id == null ? null : String(row.actor_id),
+      actorSource: row.actor_source == null ? null : String(row.actor_source),
+      interventionKind: row.intervention_kind == null ? null : (String(row.intervention_kind) as WorkInterventionKind),
+      interventionRef: row.intervention_ref == null ? null : String(row.intervention_ref),
+      createdAt: Number(row.created_at),
+    };
+  }
+
+  listDagCardComments(workItemId: string, dagRevision: number, nodeId: string): WorkEventRecord[] {
+    const normalizedWorkItemId = requiredText(workItemId, 100);
+    const normalizedNodeId = requiredText(nodeId, 200);
+    if (!normalizedWorkItemId || !normalizedNodeId || !Number.isSafeInteger(dagRevision) || dagRevision < 1) {
+      throw new Error("INVALID_DAG_CARD_COMMENT_QUERY");
+    }
+    const revisions = this.listDagRevisions(normalizedWorkItemId);
+    const originRevision = revisions.find(
+      (revision) =>
+        revision.revision <= dagRevision && revision.graph.nodes.some((node) => node.id === normalizedNodeId),
+    )?.revision;
+    if (originRevision === undefined) throw new Error("DAG_CARD_NODE_NOT_FOUND");
+    const rows = this.db
+      .prepare(
+        "SELECT event_id,work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at FROM work_events WHERE work_item_id=? AND event_type='dag.card_comment_added' AND (json_extract(details,'$.cardOriginRevision')=? OR (json_extract(details,'$.cardOriginRevision') IS NULL AND json_extract(details,'$.dagRevision')=?)) AND json_extract(details,'$.nodeId')=? ORDER BY event_id DESC LIMIT 200",
+      )
+      .all(normalizedWorkItemId, originRevision, originRevision, normalizedNodeId) as Row[];
+    return rows
+      .map((row) => ({
+        eventId: Number(row.event_id),
+        workItemId: String(row.work_item_id),
+        workAttemptId: row.work_attempt_id == null ? null : String(row.work_attempt_id),
+        eventType: String(row.event_type),
+        details: row.details ? (JSON.parse(String(row.details)) as Record<string, unknown>) : null,
+        actorKind: String(row.actor_kind ?? "unknown") as WorkActorKind,
+        actorId: row.actor_id == null ? null : String(row.actor_id),
+        actorSource: row.actor_source == null ? null : String(row.actor_source),
+        interventionKind:
+          row.intervention_kind == null ? null : (String(row.intervention_kind) as WorkInterventionKind),
+        interventionRef: row.intervention_ref == null ? null : String(row.intervention_ref),
+        createdAt: Number(row.created_at),
+      }))
+      .filter(
+        (event) =>
+          (event.details?.cardOriginRevision ?? event.details?.dagRevision) === originRevision &&
+          event.details?.nodeId === normalizedNodeId,
+      )
+      .reverse();
+  }
+
+  private fromDagCardLineageRow(row: Row): WorkDagCardLineageRecord {
+    return {
+      cardId: String(row.card_id),
+      workItemId: String(row.work_item_id),
+      nodeId: String(row.node_id),
+      originDagRevision: Number(row.origin_dag_revision),
+      latestDagRevision: Number(row.latest_dag_revision),
+      status: String(row.status) as WorkDagCardLineageRecord["status"],
+      supersededAtRevision: row.superseded_at_revision == null ? null : Number(row.superseded_at_revision),
+      reworkFromCardId: row.rework_from_card_id == null ? null : String(row.rework_from_card_id),
+      causeFindingRef: row.cause_finding_ref == null ? null : String(row.cause_finding_ref),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+    };
+  }
+
+  listDagCardLineage(workItemId: string): WorkDagCardLineageRecord[] {
+    return (
+      this.db
+        .prepare(
+          "SELECT * FROM work_dag_card_lineage WHERE work_item_id=? ORDER BY origin_dag_revision ASC, node_id ASC",
+        )
+        .all(workItemId) as Row[]
+    ).map((row) => this.fromDagCardLineageRow(row));
+  }
+
+  private fromDagCardMessageRow(row: Row): WorkDagCardMessageRecord {
+    return {
+      messageId: String(row.message_id),
+      workItemId: String(row.work_item_id),
+      dagRevision: Number(row.dag_revision),
+      sourceNodeId: String(row.source_node_id),
+      sourceCardId: String(row.source_card_id),
+      sourceNodeExecutionId: row.source_node_execution_id == null ? null : String(row.source_node_execution_id),
+      targetNodeId: String(row.target_node_id),
+      targetCardId: String(row.target_card_id),
+      targetExpertId: row.target_expert_id == null ? null : String(row.target_expert_id),
+      mode: String(row.mode) as WorkDagCardMessageRecord["mode"],
+      initiatorKind: String(row.initiator_kind) as WorkDagCardMessageRecord["initiatorKind"],
+      senderId: String(row.sender_id),
+      question: String(row.question),
+      contextExcerpt: row.context_excerpt == null ? null : String(row.context_excerpt),
+      requestVersion: Number(row.request_version),
+      requestDigest: String(row.request_digest),
+      status: String(row.status) as WorkDagCardMessageStatus,
+      childTaskId: row.child_task_id == null ? null : String(row.child_task_id),
+      childRunId: row.child_run_id == null ? null : String(row.child_run_id),
+      replyText: row.reply_text == null ? null : String(row.reply_text),
+      replyResultRef: row.reply_result_ref == null ? null : String(row.reply_result_ref),
+      consumableByNodeExecutionId:
+        row.consumable_by_node_execution_id == null ? null : String(row.consumable_by_node_execution_id),
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      repliedAt: row.replied_at == null ? null : Number(row.replied_at),
+    };
+  }
+
+  private resolveCardIdForNode(workItemId: string, nodeId: string): string {
+    const lineage = this.db
+      .prepare(
+        "SELECT card_id FROM work_dag_card_lineage WHERE work_item_id=? AND node_id=? ORDER BY latest_dag_revision DESC LIMIT 1",
+      )
+      .get(workItemId, nodeId) as { card_id?: string } | undefined;
+    if (lineage?.card_id) return String(lineage.card_id);
+    const revisions = this.listDagRevisions(workItemId);
+    const first = revisions.find((rev) => rev.graph.nodes.some((n) => n.id === nodeId));
+    if (!first) throw new Error("DAG_CARD_NODE_NOT_FOUND");
+    return `${workItemId}/${first.revision}/${nodeId}`;
+  }
+
+  addDagCardMessage(input: {
+    workItemId: string;
+    expectedDagRevision?: number;
+    sourceNodeId: string;
+    sourceNodeExecutionId?: string | null;
+    targetNodeId: string;
+    targetExpertId?: string | null;
+    mode?: "consultation" | "recall" | "card_message";
+    initiatorKind: "agent" | "human";
+    senderId: string;
+    question: string;
+    contextExcerpt?: string | null;
+    requestVersion?: number;
+    requestDigest?: string;
+    status?: WorkDagCardMessageStatus;
+    childTaskId?: string | null;
+    consumableByNodeExecutionId?: string | null;
+    now?: number;
+  }): WorkDagCardMessageRecord {
+    const workItemId = requiredText(input.workItemId, 100);
+    const sourceNodeId = requiredText(input.sourceNodeId, 200);
+    const targetNodeId = requiredText(input.targetNodeId, 200);
+    const senderId = requiredText(input.senderId, 200);
+    const question = requiredText(input.question, 4000);
+    const contextExcerpt = optionalText(input.contextExcerpt ?? undefined, 8000);
+    const requestVersion = input.requestVersion ?? 1;
+    const now = input.now ?? Date.now();
+    if (
+      !workItemId ||
+      !sourceNodeId ||
+      !targetNodeId ||
+      !senderId ||
+      !question ||
+      !Number.isSafeInteger(requestVersion) ||
+      requestVersion < 1 ||
+      !Number.isFinite(now)
+    ) {
+      throw new Error("INVALID_DAG_CARD_MESSAGE");
+    }
+    const work = this.getWorkInternal(workItemId);
+    if (work.currentDagRevision < 1) throw new Error("DAG_REVISION_NOT_FOUND");
+    if (input.expectedDagRevision !== undefined && input.expectedDagRevision !== work.currentDagRevision) {
+      throw new Error("STALE_DAG_REVISION");
+    }
+    const sourceCardId = this.resolveCardIdForNode(workItemId, sourceNodeId);
+    const targetCardId = this.resolveCardIdForNode(workItemId, targetNodeId);
+    const normalizedQuestion = question.replace(/\s+/g, " ").trim();
+    const targetExpertId = optionalText(input.targetExpertId ?? undefined, 200);
+    const mode = input.mode ?? "card_message";
+    const requestDigest =
+      input.requestDigest ??
+      createHash("sha256")
+        .update(
+          JSON.stringify({
+            sourceCardId,
+            targetCardId,
+            targetExpertId,
+            mode,
+            question: normalizedQuestion,
+            contextExcerpt,
+          }),
+        )
+        .digest("hex");
+
+    const activeSourceExec =
+      input.consumableByNodeExecutionId !== undefined
+        ? input.consumableByNodeExecutionId
+        : (this.listDagExecutions(workItemId)
+            .filter((e) => e.nodeId === sourceNodeId && e.state === "running")
+            .sort((a, b) => b.generation - a.generation)[0]?.nodeExecutionId ?? null);
+
+    const status: WorkDagCardMessageStatus =
+      input.status ?? (input.childTaskId ? "queued" : activeSourceExec ? "queued" : "waiting_for_execution");
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db
+        .prepare(
+          "SELECT * FROM work_dag_card_messages WHERE work_item_id=? AND source_card_id=? AND target_card_id=? AND request_digest=? AND request_version=?",
+        )
+        .get(workItemId, sourceCardId, targetCardId, requestDigest, requestVersion) as Row | undefined;
+      if (existing) {
+        this.db.exec("COMMIT");
+        return this.fromDagCardMessageRow(existing);
+      }
+      const messageId = randomUUID();
+      this.db
+        .prepare(
+          `INSERT INTO work_dag_card_messages(
+            message_id,work_item_id,dag_revision,source_node_id,source_card_id,source_node_execution_id,
+            target_node_id,target_card_id,target_expert_id,mode,initiator_kind,sender_id,question,
+            context_excerpt,request_version,request_digest,status,child_task_id,child_run_id,
+            reply_text,reply_result_ref,consumable_by_node_execution_id,created_at,updated_at,replied_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,?,?,?,NULL)`,
+        )
+        .run(
+          messageId,
+          workItemId,
+          work.currentDagRevision,
+          sourceNodeId,
+          sourceCardId,
+          input.sourceNodeExecutionId ?? activeSourceExec,
+          targetNodeId,
+          targetCardId,
+          targetExpertId,
+          mode,
+          input.initiatorKind,
+          senderId,
+          question,
+          contextExcerpt,
+          requestVersion,
+          requestDigest,
+          status,
+          input.childTaskId ?? null,
+          activeSourceExec,
+          now,
+          now,
+        );
+      this.event(
+        workItemId,
+        work.activeWorkAttemptId,
+        "dag.card_message_sent",
+        JSON.stringify({
+          messageId,
+          dagRevision: work.currentDagRevision,
+          sourceNodeId,
+          sourceCardId,
+          targetNodeId,
+          targetCardId,
+          targetExpertId,
+          mode,
+          childTaskId: input.childTaskId ?? null,
+          status,
+        }),
+        now,
+        {
+          kind: input.initiatorKind,
+          id: senderId,
+          source: input.initiatorKind === "agent" ? "dag_collaboration" : "admin_ui",
+        },
+      );
+      const inserted = this.db.prepare("SELECT * FROM work_dag_card_messages WHERE message_id=?").get(messageId) as Row;
+      this.db.exec("COMMIT");
+      return this.fromDagCardMessageRow(inserted);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  getDagCardMessage(messageId: string): WorkDagCardMessageRecord {
+    const row = this.db.prepare("SELECT * FROM work_dag_card_messages WHERE message_id=?").get(messageId) as
+      Row | undefined;
+    if (!row) throw new Error("DAG_CARD_MESSAGE_NOT_FOUND");
+    return this.fromDagCardMessageRow(row);
+  }
+
+  listDagCardMessages(workItemId: string, nodeId?: string, limit = 200): WorkDagCardMessageRecord[] {
+    const safeLimit = Math.max(1, Math.min(500, limit));
+    const rows = nodeId
+      ? (this.db
+          .prepare(
+            "SELECT * FROM work_dag_card_messages WHERE work_item_id=? AND (source_node_id=? OR target_node_id=?) ORDER BY created_at ASC, rowid ASC LIMIT ?",
+          )
+          .all(workItemId, nodeId, nodeId, safeLimit) as Row[])
+      : (this.db
+          .prepare(
+            "SELECT * FROM work_dag_card_messages WHERE work_item_id=? ORDER BY created_at ASC, rowid ASC LIMIT ?",
+          )
+          .all(workItemId, safeLimit) as Row[]);
+    return rows.map((row) => this.fromDagCardMessageRow(row));
+  }
+
+  syncDagCardMessageFromTask(
+    messageId: string,
+    task: { taskId: string; status: string; runId?: string | null; result?: string | null },
+    now = Date.now(),
+  ): WorkDagCardMessageRecord {
+    const existing = this.getDagCardMessage(messageId);
+    let nextStatus: WorkDagCardMessageStatus = existing.status;
+    let replyText = existing.replyText;
+    let replyResultRef = existing.replyResultRef;
+    let repliedAt = existing.repliedAt;
+    if (task.status === "queued") nextStatus = "queued";
+    else if (task.status === "running") nextStatus = "running";
+    else if (task.status === "succeeded") {
+      nextStatus = "answered";
+      replyText = (task.result ?? "").trim().slice(0, 8000) || null;
+      replyResultRef = `expert-task:${task.taskId}`;
+      repliedAt = existing.repliedAt ?? now;
+    } else if (task.status === "failed" || task.status === "cancelled") {
+      nextStatus = "failed";
+      replyText = (task.result ?? task.status).trim().slice(0, 4000) || null;
+      replyResultRef = `expert-task:${task.taskId}`;
+      repliedAt = existing.repliedAt ?? now;
+    }
+    const childRunId = task.runId ?? existing.childRunId;
+    if (
+      nextStatus !== existing.status ||
+      replyText !== existing.replyText ||
+      childRunId !== existing.childRunId ||
+      repliedAt !== existing.repliedAt
+    ) {
+      this.db
+        .prepare(
+          "UPDATE work_dag_card_messages SET status=?,child_run_id=?,reply_text=?,reply_result_ref=?,updated_at=?,replied_at=? WHERE message_id=?",
+        )
+        .run(nextStatus, childRunId, replyText, replyResultRef, now, repliedAt, messageId);
+      if (nextStatus === "answered" || nextStatus === "failed") {
+        this.event(
+          existing.workItemId,
+          null,
+          "dag.card_message_replied",
+          JSON.stringify({
+            messageId,
+            sourceCardId: existing.sourceCardId,
+            targetCardId: existing.targetCardId,
+            childTaskId: task.taskId,
+            status: nextStatus,
+          }),
+          now,
+          { kind: "agent", id: existing.targetExpertId ?? "expert", source: "dag_collaboration" },
+        );
+      }
+    }
+    return this.getDagCardMessage(messageId);
   }
 
   listDagRevisions(workItemId: string): WorkDagRevisionRecord[] {
@@ -6424,7 +6289,6 @@ export class WorkOrchestrationStore {
       work = this.getWorkInternal(workItemId);
     }
     const requirementSnapshot = this.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
-    const requirementWorkflow = this.getWorkflow(work.workflowId, work.workflowVersion);
     const resourceSubjects = this.listDagResourceSubjects(workItemId);
     const primaryResource = dagPrimaryResourceIdentity(work, requirementSnapshot);
     const authorizedResources = [
@@ -6656,7 +6520,6 @@ export class WorkOrchestrationStore {
             ? true
             : evidence.requirementSemanticsDigest !==
               legacyEvidenceRequirementSemanticsDigest(
-                requirementWorkflow.definition,
                 requirementSnapshot.requirements,
                 evidence.type,
                 requirementSnapshot.policyObligations,
@@ -6858,20 +6721,13 @@ export class WorkOrchestrationStore {
         return finish("stale", ["PLAN_STALE_INPUT"], null);
       }
 
-      const workflow = this.getWorkflow(current.workflowId, current.workflowVersion);
       const snapshot = this.getRequirementSnapshot(input.workItemId, current.currentRequirementRevision);
-      const workflowOnlyContext = workflowOnlyDagPolicyContext(
-        workflow.workflowId,
-        workflow.version,
-        workflow.definition,
-      );
-      const policyContext = snapshot.policyContext ?? workflowOnlyContext;
-      const policyContextBound = snapshot.policyContext
-        ? verifyWorkDagPolicyContextSnapshot(snapshot.policyContext) &&
-          snapshot.policyContext.digest === snapshot.policyContextDigest &&
-          workDagPolicyContextRef(snapshot.policyContext) === snapshot.policyContextRef
-        : snapshot.policyContextDigest === workflowOnlyContext.digest &&
-          snapshot.policyContextRef === workDagPolicyContextRef(workflowOnlyContext);
+      const policyContext = snapshot.policyContext ?? current.policyContextSeed;
+      if (!policyContext) throw new Error("DAG_POLICY_CONTEXT_REQUIRED");
+      const policyContextBound =
+        verifyWorkDagPolicyContextSnapshot(policyContext) &&
+        policyContext.digest === snapshot.policyContextDigest &&
+        workDagPolicyContextRef(policyContext) === snapshot.policyContextRef;
       const suppliedPolicyContextMatches =
         !input.policyContext ||
         (verifyWorkDagPolicyContextSnapshot(input.policyContext) &&
@@ -6907,15 +6763,23 @@ export class WorkOrchestrationStore {
         requirementIds: snapshot.unresolved
           .filter((requirement) => requirement.strength === "required")
           .map((requirement) => requirement.id),
-        workflowRequiredEvidence: workflow.definition.validation.requiredEvidence,
+        policyRequiredEvidence: snapshot.policyObligations.flatMap((obligation) =>
+          obligation.satisfaction.kind === "evidence" ? [obligation.satisfaction.type] : [],
+        ),
         requirements: snapshot.requirements,
       });
       const validationCodes: string[] = [];
       if (current.orchestrationEngine !== "dynamic-dag") validationCodes.push("PLAN_DYNAMIC_DAG_NOT_ENABLED");
       const isReworkPlan = reasonCode === "review_rework" || current.status === "rework";
-      const requiresWorkspaceRepair =
-        workflow.definition.change?.mode === "code_change" ||
-        workflow.definition.change?.mode === "conditional_code_change";
+      const requiresWorkspaceRepair = obligations.some(
+        (obligation) =>
+          (obligation.condition.kind === "fact" &&
+            obligation.condition.key === "workspace.changed" &&
+            obligation.condition.equals === true) ||
+          (obligation.satisfaction.kind === "fact" &&
+            obligation.satisfaction.key === "workspace.changed" &&
+            obligation.satisfaction.equals === true),
+      );
       // A review-rework Attempt must own a fresh Agent execution/result before its
       // verification/review/publication nodes can bind to that Attempt's workspace.
       if (
@@ -6932,7 +6796,7 @@ export class WorkOrchestrationStore {
       ) {
         validationCodes.push("PLAN_POLICY_CONTEXT_DRIFT");
       }
-      const validation = validateDagProposal(input.graph, workflow.definition, outstandingObligations, {
+      const validation = validateDagProposal(input.graph, outstandingObligations, {
         outstandingOnly: true,
         policyContext,
         reasonCode,
@@ -7083,6 +6947,58 @@ export class WorkOrchestrationStore {
             idempotencyKey,
             node.subject,
             node.resource,
+            now,
+            now,
+          );
+      }
+
+      // Persist durable card lineage for retained, superseded, and newly introduced nodes.
+      const priorLineageRows = this.db
+        .prepare("SELECT * FROM work_dag_card_lineage WHERE work_item_id=? AND status IN ('active','retained')")
+        .all(input.workItemId) as Row[];
+      const priorLineageByNode = new Map(priorLineageRows.map((row) => [String(row.node_id), row]));
+      const reworkOriginCardId =
+        reasonCode === "review_rework"
+          ? ((priorLineageRows.find((row) => previousNodes.get(String(row.node_id))?.kind === "review")?.card_id as
+              string | undefined) ??
+            (priorLineageRows.find((row) => !proposedNodes.has(String(row.node_id)))?.card_id as string | undefined) ??
+            null)
+          : null;
+      const reworkCauseRef =
+        reasonCode === "review_rework" && current.currentDagRevision > 0
+          ? `review_rework:r${current.currentDagRevision}`
+          : null;
+
+      for (const [priorNodeId, priorRow] of priorLineageByNode) {
+        if (proposedNodes.has(priorNodeId)) {
+          this.db
+            .prepare(
+              "UPDATE work_dag_card_lineage SET latest_dag_revision=?,status='retained',updated_at=? WHERE card_id=?",
+            )
+            .run(nextRevision, now, String(priorRow.card_id));
+        } else {
+          this.db
+            .prepare(
+              "UPDATE work_dag_card_lineage SET status='superseded',superseded_at_revision=?,updated_at=? WHERE card_id=?",
+            )
+            .run(nextRevision, now, String(priorRow.card_id));
+        }
+      }
+      for (const node of input.graph.nodes) {
+        if (priorLineageByNode.has(node.id)) continue;
+        const cardId = `${input.workItemId}/${nextRevision}/${node.id}`;
+        this.db
+          .prepare(
+            "INSERT OR REPLACE INTO work_dag_card_lineage(card_id,work_item_id,node_id,origin_dag_revision,latest_dag_revision,status,superseded_at_revision,rework_from_card_id,cause_finding_ref,created_at,updated_at) VALUES(?,?,?,?,?,'active',NULL,?,?,?,?)",
+          )
+          .run(
+            cardId,
+            input.workItemId,
+            node.id,
+            nextRevision,
+            nextRevision,
+            reworkOriginCardId,
+            reworkCauseRef,
             now,
             now,
           );
@@ -7857,7 +7773,7 @@ export class WorkOrchestrationStore {
 
       const bindsFactsToCurrentSubject =
         claimNode.mutates ||
-        (claimNode.kind === "review" && execution.subjectRevision === null) ||
+        ((claimNode.kind === "agent" || claimNode.kind === "review") && execution.subjectRevision === null) ||
         (claimNode.kind === "verification" &&
           result.status === "failed" &&
           result.summary === "STALE_VERIFICATION_SUBJECT");
@@ -8685,8 +8601,7 @@ export class WorkOrchestrationStore {
       if (TERMINAL_WORK_STATUSES.has(work.status) || work.currentDagRevision < 1) {
         throw new Error("DAG_RETRY_NOT_ALLOWED");
       }
-      const workflow = this.getWorkflow(work.workflowId, work.workflowVersion);
-      if (!workflow.definition.lifecycle.retry.failure.enabled) throw new Error("DAG_RETRY_NOT_ALLOWED");
+      if (!work.lifecyclePolicy.retry.failure.enabled) throw new Error("DAG_RETRY_NOT_ALLOWED");
       const revision = this.getDagRevision(workItemId, work.currentDagRevision);
       const node = revision.graph.nodes.find((candidate) => candidate.id === nodeId);
       if (!node) throw new Error("DAG_NODE_NOT_FOUND");
@@ -8695,7 +8610,7 @@ export class WorkOrchestrationStore {
         .sort((a, b) => b.generation - a.generation)[0];
       if (!previous || previous.state !== "failed") throw new Error("DAG_RETRY_NOT_ALLOWED");
       const nextGeneration = previous.generation + 1;
-      if (nextGeneration > workflow.definition.lifecycle.retry.failure.maxRunsPerWorkAttempt && !options.manualRerun) {
+      if (nextGeneration > work.lifecyclePolicy.retry.failure.maxRunsPerWorkAttempt && !options.manualRerun) {
         throw new Error("DAG_RETRY_LIMIT_REACHED");
       }
       const idempotencyKey = executionKey(workItemId, node, nextGeneration);
@@ -8914,8 +8829,8 @@ export class WorkOrchestrationStore {
     now: number,
     actor: WorkEventActor = { kind: "unknown", id: null, source: null },
     intervention?: { kind: WorkInterventionKind; ref?: string },
-  ): void {
-    this.db
+  ): number {
+    const result = this.db
       .prepare(
         "INSERT INTO work_events(work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)",
       )
@@ -8931,6 +8846,7 @@ export class WorkOrchestrationStore {
         intervention?.ref ?? null,
         now,
       );
+    return Number(result.lastInsertRowid);
   }
 
   private fromDagReplanRequestRow(row: Row): WorkDagReplanRequestRecord {
@@ -9234,8 +9150,6 @@ export class WorkOrchestrationStore {
       description: String(row.description),
       status: String(row.status) as WorkStatus,
       stateRevision: Number(row.state_revision),
-      workflowId: String(row.workflow_id),
-      workflowVersion: Number(row.workflow_version),
       orchestrationEngine: String(row.orchestration_engine) as WorkOrchestrationEngine,
       currentRequirementRevision: Number(row.current_requirement_revision ?? 0),
       currentDagRevision: Number(row.current_dag_revision ?? 0),
@@ -9255,6 +9169,14 @@ export class WorkOrchestrationStore {
       requestedExpertId: row.requested_expert_id == null ? null : String(row.requested_expert_id),
       requestedDeploymentId: row.requested_deployment_id == null ? null : String(row.requested_deployment_id),
       repositoryId: row.repository_id == null ? null : String(row.repository_id),
+      workspaceMutationAuthorization: row.workspace_mutation_authorization === "allowed" ? "allowed" : "forbidden",
+      dagRuntimePolicy: parsePersistedWorkDagRuntimePolicy(row.dag_runtime_policy_json),
+      lifecyclePolicy: parsePersistedWorkLifecyclePolicy(row.lifecycle_policy_json),
+      userRequirements: normalizeWorkRequirements(
+        JSON.parse(String(row.user_requirements_json ?? "[]")) as WorkRequirement[],
+      ),
+      pinnedPolicyObligations: parsePersistedWorkPolicyObligations(row.pinned_policy_obligations_json),
+      policyContextSeed: parsePersistedWorkPolicyContextSeed(row.policy_context_seed_json),
       blockedReason: row.blocked_reason == null ? null : String(row.blocked_reason),
       blockedContext: row.blocked_context == null ? null : String(row.blocked_context),
       blockedAt: row.blocked_at == null ? null : Number(row.blocked_at),
@@ -9274,8 +9196,6 @@ export class WorkOrchestrationStore {
       expertId: String(row.expert_id),
       deploymentId: String(row.deployment_id),
       deploymentConfigVersion: Number(row.deployment_config_version),
-      workflowId: String(row.workflow_id),
-      workflowVersion: Number(row.workflow_version),
       workspaceId: row.workspace_id == null ? null : String(row.workspace_id),
       taskId: row.task_id == null ? null : String(row.task_id),
       reviewTaskId: row.review_task_id == null ? null : String(row.review_task_id),

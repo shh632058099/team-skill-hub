@@ -93,6 +93,29 @@ test("DAG card projection groups graph nodes by dependency and derives status fr
   assert.equal(result.lanes[2]?.nodes[0]?.status, "pending");
   assert.deepEqual(result.lanes[1]?.nodes[0]?.dependencies, ["implement"]);
   assert.deepEqual(result.lanes[2]?.nodes[0]?.dependencies, ["build"]);
+  assert.deepEqual(
+    result.lanes.flatMap((lane) => lane.nodes.map((card) => card.boardStatus)),
+    ["completed", "running", "pending"],
+  );
+});
+
+test("accepted DAG revisions preserve card identity for retained nodes and create new identities for new nodes", () => {
+  const nextGraph: DagGraph = {
+    nodes: [graph.nodes[0]!, { ...graph.nodes[1]!, id: "build-v2" }, graph.nodes[2]!],
+    edges: [
+      { from: "implement", to: "build-v2" },
+      { from: "build-v2", to: "review" },
+    ],
+  };
+  const old = projectWorkDagCards(1, graph, [], [], { workItemId: "work-1" });
+  const current = projectWorkDagCards(2, nextGraph, [], [], {
+    workItemId: "work-1",
+    acceptedRevisions: [{ revision: 1, graph }],
+  });
+  assert.equal(old?.lanes[0]?.nodes[0]?.cardId, "work-1/1/implement");
+  assert.equal(current?.lanes[0]?.nodes.find((card) => card.nodeId === "implement")?.cardId, "work-1/1/implement");
+  assert.equal(current?.lanes[1]?.nodes[0]?.cardId, "work-1/2/build-v2");
+  assert.equal(current?.lanes[2]?.nodes[0]?.cardId, "work-1/1/review");
 });
 
 test("DAG card projection chooses latest logical-node generation and bounds unsafe summaries", () => {

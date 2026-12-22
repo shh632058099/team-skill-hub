@@ -16,9 +16,9 @@ const context = (instanceUrl = "http://gitlab.example.test"): GitLabIssueAdapter
     principalId: "gitlab-integration",
     scope: "team",
     expertId: "ota-expert",
-    workflowId: "dynamic-dag",
     deploymentId: "ota-deployment",
     repositoryId: "ota-repo",
+    workspaceMutationAuthorization: "allowed",
   },
 });
 const workRecord = (sourceScope: string, sourceRef = "42001") =>
@@ -45,7 +45,8 @@ test("normalizes GitLab 11.11.8 Issue Hook into stable WorkSource identity and m
   assert.equal(normalized.title, "Optimize OTA CRC");
   assert.match(normalized.description, /Acceptance: unit tests pass/);
   assert.equal(normalized.expertId, "ota-expert");
-  assert.equal(normalized.workflowId, "dynamic-dag");
+  assert.equal(normalized.workspaceMutationAuthorization, "allowed");
+  assert.equal("workflowId" in normalized, false);
   assert.equal(normalized.repositoryId, "ota-repo");
   assert.equal(normalized.observation.state, "active");
 });

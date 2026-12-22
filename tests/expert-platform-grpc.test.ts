@@ -23,8 +23,6 @@ test("approved remote worker claims, renews and completes over real gRPC TCP", a
       sourceClient: "work_dag",
       workItemId: "work-grpc",
       workAttemptId: "attempt-grpc",
-      workflowId: "workflow-grpc",
-      workflowVersion: 1,
       problem: "investigate OTA failure",
       expertId: "ota",
       workspaceKey: "grpc-work-a1",
@@ -183,8 +181,6 @@ test("workspace.ready updates the durable Workspace and stale reports are fenced
       expertId: "ota",
       workItemId: item.workItemId,
       workAttemptId: attempt.workAttemptId,
-      workflowId: attempt.workflowId,
-      workflowVersion: attempt.workflowVersion,
       workspaceKey: workspace.workspaceKey,
       validationSnapshot: [
         {
@@ -320,8 +316,6 @@ test("workspace.ready updates the durable Workspace and stale reports are fenced
       expertId: "ota",
       workItemId: item.workItemId,
       workAttemptId: policyReplanAttempt.workAttemptId,
-      workflowId: policyReplanAttempt.workflowId,
-      workflowVersion: policyReplanAttempt.workflowVersion,
       workspaceKey: workspace.workspaceKey,
       workspacePermissionModel: "single-uid-v2",
       workspaceOwnerUid: 999,

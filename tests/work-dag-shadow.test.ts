@@ -13,7 +13,7 @@ test("shadow graph uses durable source identities and preserves failed turns", (
     stateRevision: 1,
     subject: "abc",
     status: "running",
-    workflow: "policy@1",
+    policyRef: "policy@1",
     attempts: [{ id: "attempt", parent: null, status: "active", deployment: "deployment@1", workspace: null }],
     observations: [
       {
@@ -62,7 +62,7 @@ test("shadow projection reconciles across restart and drift without modifying au
       stateRevision: work.stateRevision,
       subject: null,
       status: work.status,
-      workflow: "policy@1",
+      policyRef: "policy@1",
       attempts: [],
       observations: [],
     };

@@ -12,22 +12,24 @@ import { stableDigest } from "../src/expert-platform/work-dag.js";
 import { normalizeVerificationPolicy } from "../src/expert-platform/verification-policy.js";
 import {
   createExpertTaskDagAdapters,
+  effectiveDagNodeWorkspaceAccess,
   resolveReviewWorkspace,
 } from "../src/expert-platform/work-dag-expert-adapters.js";
-import {
-  workDagPolicyContextDigest,
-  workflowOnlyDagPolicyContext,
-} from "../src/expert-platform/work-dag-policy-context.js";
+import { genericDagPolicyContext, workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
 
 const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
 
 function repositoryPolicyContext(
-  workStore: WorkOrchestrationStore,
+  _workStore: WorkOrchestrationStore,
   work: ReturnType<WorkOrchestrationStore["getWorkInternal"]>,
   evidenceTypes: string[] = ["unit_test"],
 ) {
-  const workflow = workStore.getWorkflow(work.workflowId, work.workflowVersion);
-  const base = workflowOnlyDagPolicyContext(workflow.workflowId, workflow.version, workflow.definition);
+  const base = genericDagPolicyContext({
+    workspaceMutationAuthorization: work.workspaceMutationAuthorization,
+    verificationSteps: work.policyContextSeed.verificationSteps,
+    lifecyclePolicy: work.lifecyclePolicy,
+    dagRuntimePolicy: work.dagRuntimePolicy,
+  });
   const configuredSteps = evidenceTypes.map((evidenceType) => ({
     id: evidenceType === "unit_test" ? "unit" : evidenceType,
     type: "command",
@@ -72,6 +74,21 @@ function repositoryPolicyContext(
 
 import type { DagGraph } from "../src/expert-platform/work-dag.js";
 
+test("Planner mutation intent is capped by explicit WorkItem authorization", () => {
+  assert.equal(
+    effectiveDagNodeWorkspaceAccess({ workspaceMutationAuthorization: "forbidden" }, { mutates: true }),
+    "read-only",
+  );
+  assert.equal(
+    effectiveDagNodeWorkspaceAccess({ workspaceMutationAuthorization: "allowed" }, { mutates: true }),
+    "read-write",
+  );
+  assert.equal(
+    effectiveDagNodeWorkspaceAccess({ workspaceMutationAuthorization: "allowed" }, { mutates: false }),
+    "read-only",
+  );
+});
+
 test("250a69b1: clean workspace Agent output normalizes to the base commit before verification", async () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-expert-adapter-"));
   const file = join(dir, "runtime.db");
@@ -113,16 +130,6 @@ test("250a69b1: clean workspace Agent output normalizes to the base commit befor
         },
       },
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-test", 1, {
-      ...structuredClone(base),
-      validation: {
-        requiredEvidence: ["unit_test"],
-        required: [{ id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" }],
-      },
-      completion: { require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -130,7 +137,14 @@ test("250a69b1: clean workspace Agent output normalizes to the base commit befor
       sourceType: "mcp",
       title: "t",
       description: "analyze ota",
-      workflowId: "dynamic-test",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["unit_test"],
+        verificationSteps: [
+          { id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" },
+        ],
+        reviewRequired: false,
+      },
       expertId: "ota",
       deploymentId: "ota-ro",
       repositoryId: "repo",
@@ -280,7 +294,7 @@ test("250a69b1: clean workspace Agent output normalizes to the base commit befor
     assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 130), true);
     execution = workStore.listDagExecutions(work.workItemId).find((item) => item.nodeId === "verify")!;
     const verification = tasks.getByIdempotency("alice", "team", "dag:" + execution.idempotencyKey)!;
-    assert.ok(verification);
+    assert.ok(verification, JSON.stringify(execution));
     assert.equal(verification.executionKind, "verification");
     assert.deepEqual(
       verification.validationSnapshot.map((step) => step.evidenceType),
@@ -406,15 +420,6 @@ test("expert task dispatch recovers when crash happens after DAG correlation but
         },
       },
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-dispatch-recovery", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -422,7 +427,11 @@ test("expert task dispatch recovers when crash happens after DAG correlation but
       sourceType: "mcp",
       title: "recover dispatch",
       description: "analyze ota",
-      workflowId: "dynamic-dispatch-recovery",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       expertId: "ota",
       deploymentId: "ota-ro",
       repositoryId: "repo",
@@ -577,19 +586,6 @@ test("verification subject drift refreshes the Work subject without poisoning DA
         },
       },
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("verification-subject-drift", 1, {
-      ...structuredClone(base),
-      change: { mode: "readonly" },
-      validation: {
-        requiredEvidence: ["unit_test"],
-        required: [{ id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" }],
-      },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["required_evidence_passed", "no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -597,7 +593,14 @@ test("verification subject drift refreshes the Work subject without poisoning DA
       sourceType: "mcp",
       title: "verify",
       description: "verify ota",
-      workflowId: "verification-subject-drift",
+      policy: {
+        requiredEvidence: ["unit_test"],
+        verificationSteps: [
+          { id: "unit", type: "command", argv: ["ctest"], timeoutMs: 1000, evidenceType: "unit_test" },
+        ],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       expertId: "ota",
       deploymentId: "ota-write",
       repositoryId: "repo",
@@ -753,16 +756,6 @@ test("current RequirementSnapshot drives automatic expert routing and agent task
         },
       });
     }
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-requirement-routing", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      planning: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_user_update"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -770,7 +763,12 @@ test("current RequirementSnapshot drives automatic expert routing and agent task
       sourceType: "mcp",
       title: "route from current requirements",
       description: "legacy diagnosis",
-      workflowId: "dynamic-requirement-routing",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+        dagRuntimePolicy: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_user_update"] },
+      },
       repositoryId: "repo",
     });
     const initial = workStore.ensureRequirementSnapshot(work.workItemId);
@@ -880,15 +878,6 @@ test("RequirementSnapshot routing preserves original domain intent beside typed 
       });
     }
 
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-domain-routing", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -896,7 +885,11 @@ test("RequirementSnapshot routing preserves original domain intent beside typed 
       sourceType: "mcp",
       title: "domain routing",
       description: "analyze ota behavior",
-      workflowId: "dynamic-domain-routing",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       repositoryId: "repo",
     });
     const initial = workStore.ensureRequirementSnapshot(work.workItemId);
@@ -992,14 +985,6 @@ test("parallel read-only agent nodes keep distinct ExpertTask execution identiti
         },
       },
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-parallel-agents", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: ["expert_result", "build", "unit_test"], required: [] },
-      planning: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
-      completion: { require: ["latest_work_attempt_succeeded", "required_evidence_passed", "no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1007,7 +992,11 @@ test("parallel read-only agent nodes keep distinct ExpertTask execution identiti
       sourceType: "mcp",
       title: "parallel",
       description: "analyze two independent aspects",
-      workflowId: "dynamic-parallel-agents",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: false,
+        dagRuntimePolicy: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
+      },
       expertId: "ota",
       deploymentId: "ota-ro",
       repositoryId: "repo",
@@ -1084,15 +1073,6 @@ test("terminal ExpertTask is not reused before its owning DAG execution is recon
       runtimeProfile: "codex-readonly",
       active: true,
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-result-ownership", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1100,7 +1080,11 @@ test("terminal ExpertTask is not reused before its owning DAG execution is recon
       sourceType: "mcp",
       title: "parallel ownership",
       description: "analyze ota",
-      workflowId: "dynamic-result-ownership",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       expertId: "ota",
       deploymentId: "ota-ro",
       repositoryId: "repo",
@@ -1309,15 +1293,6 @@ test("agent dispatch after an abandoned Attempt creates a policy_replan Attempt 
         },
       },
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-policy-replan", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1325,7 +1300,11 @@ test("agent dispatch after an abandoned Attempt creates a policy_replan Attempt 
       sourceType: "mcp",
       title: "analysis",
       description: "analysis",
-      workflowId: "dynamic-policy-replan",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       expertId: "new-expert",
       deploymentId: "new-deployment",
       repositoryId: "repo-new",
@@ -1455,15 +1434,6 @@ test("policy_replan on the same repository reuses the parent workspace", async (
         },
       },
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-policy-replan", 1, {
-      ...structuredClone(base),
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1471,7 +1441,11 @@ test("policy_replan on the same repository reuses the parent workspace", async (
       sourceType: "mcp",
       title: "analysis",
       description: "analysis",
-      workflowId: "dynamic-policy-replan",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       expertId: "new-expert",
       deploymentId: "new-deployment",
       repositoryId: "repo-new",
@@ -1599,19 +1573,6 @@ test("agent adapter refuses a second DAG agent turn after the WorkAttempt turn b
         },
       },
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-turn-budget", 1, {
-      ...structuredClone(base),
-      lifecycle: {
-        ...structuredClone(base.lifecycle),
-        continuation: { ...structuredClone(base.lifecycle.continuation), maxTurnsPerRun: 1 },
-      },
-      validation: { requiredEvidence: [], required: [] },
-      review: { required: false },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      completion: { require: ["no_unresolved_blocker"] },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1619,7 +1580,12 @@ test("agent adapter refuses a second DAG agent turn after the WorkAttempt turn b
       sourceType: "mcp",
       title: "two turns",
       description: "perform two analysis steps",
-      workflowId: "dynamic-turn-budget",
+      policy: {
+        lifecyclePolicy: { continuation: { maxTurnsPerRun: 1 } },
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
       expertId: "ota",
       deploymentId: "ota-ro",
       repositoryId: "repo",
@@ -1714,7 +1680,7 @@ test("verification failure context reaches the repair continuation Worker prompt
         },
       ],
       principals: ["alice"],
-      runtimeProfile: "codex-readonly",
+      runtimeProfile: "codex-workspace-write",
       active: true,
       executor: {
         backend: "codex",
@@ -1727,27 +1693,6 @@ test("verification failure context reaches the repair continuation Worker prompt
         },
       },
     });
-    const base = workStore.getWorkflow("investigation").definition;
-    workStore.putWorkflow("dynamic-repair-context", 1, {
-      ...structuredClone(base),
-      validation: {
-        requiredEvidence: ["build", "unit_test"],
-        required: [],
-      },
-      review: { required: true, reviewerExpertId: "reviewer" },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-        ],
-      },
-      planning: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
-      change: { mode: "conditional_code_change" },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -1755,7 +1700,14 @@ test("verification failure context reaches the repair continuation Worker prompt
       sourceType: "mcp",
       title: "repair",
       description: "fix the implementation",
-      workflowId: "dynamic-repair-context",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["build", "unit_test"],
+        reviewRequired: true,
+        conditionalOnWorkspaceChange: true,
+        publication: { required: false, approvalRequired: false },
+        dagRuntimePolicy: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
+      },
       expertId: "ota",
       deploymentId: "ota-ro",
       repositoryId: "repo",
@@ -1816,7 +1768,7 @@ test("verification failure context reaches the repair continuation Worker prompt
     assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 11), true);
     const firstClaim = tasks.claim("worker", 12, 1000, "ota", {
       backend: "codex",
-      runtimeProfiles: ["codex-readonly"],
+      runtimeProfiles: ["codex-workspace-write"],
     })!;
     const firstAttempt = workStore.getActiveAttempt(work.workItemId)!;
     const workspace = workStore.getWorkspaceForResource(firstAttempt.workAttemptId, "workspace")!;
@@ -1894,7 +1846,7 @@ test("verification failure context reaches the repair continuation Worker prompt
     assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 21), true);
     const verifyClaim = tasks.claim("worker", 22, 1000, "ota", {
       backend: "codex",
-      runtimeProfiles: ["codex-readonly"],
+      runtimeProfiles: ["codex-workspace-write"],
     });
     assert.ok(
       verifyClaim,
@@ -2028,7 +1980,7 @@ test("verification failure context reaches the repair continuation Worker prompt
     assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 31), true);
     const repairClaim = tasks.claim("worker", 32, 1000, "ota", {
       backend: "codex",
-      runtimeProfiles: ["codex-readonly"],
+      runtimeProfiles: ["codex-workspace-write"],
     })!;
     assert.match(repairClaim.problem, /verify/);
     assert.match(repairClaim.problem, /VERIFICATION_ENVIRONMENT:unit:VERIFICATION_EXIT_127/);
@@ -2117,24 +2069,6 @@ test("Dynamic DAG final review resolves the inherited workspace on a policy repl
       executor: { backend: "codex", modelConfig },
     });
     workStore.putSharedReviewerConfig({ enabled: true, deploymentId: "shared-reviewer-ro", maxReworkAttempts: 2 });
-    const base = workStore.getWorkflow("feature-change").definition;
-    workStore.putWorkflow("dynamic-shared-reviewer", 1, {
-      ...structuredClone(base),
-      review: { required: true },
-      validation: { requiredEvidence: ["expert_result", "build", "unit_test"], required: [] },
-      planning: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
-      completion: {
-        require: [
-          "latest_work_attempt_succeeded",
-          "required_evidence_passed",
-          "no_unresolved_blocker",
-          "review_accepted",
-        ],
-      },
-      change: { mode: "conditional_code_change" },
-      publication: { required: false, mode: "work_branch", approvalRequired: false },
-      graph: { mode: "dynamic-dag" },
-    });
     const work = workStore.createOrReuseWork({
       principalId: "alice",
       scope: "team",
@@ -2142,7 +2076,14 @@ test("Dynamic DAG final review resolves the inherited workspace on a policy repl
       sourceType: "mcp",
       title: "Change OTA",
       description: "Implement and verify the requested OTA change",
-      workflowId: "dynamic-shared-reviewer",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: ["expert_result", "build", "unit_test"],
+        reviewRequired: true,
+        conditionalOnWorkspaceChange: true,
+        publication: { required: false, approvalRequired: false },
+        dagRuntimePolicy: { maxReplans: 10, replanPolicy: ["always_after_agent_turn", "on_failure"] },
+      },
       expertId: "ota",
       deploymentId: "ota-ro",
       repositoryId: "repo",

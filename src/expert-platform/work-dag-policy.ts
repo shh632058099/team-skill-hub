@@ -1,5 +1,5 @@
-import type { WorkflowDefinition } from "./work-orchestration-store.js";
 import { parseApprovalRequirementFactKey } from "./work-dag-requirements.js";
+import { DEFAULT_WORK_DAG_RUNTIME_POLICY, type WorkDagReplanPolicyEntry } from "./work-dag-runtime-policy.js";
 import {
   canonicalResourceIdentity,
   evaluatePredicate,
@@ -25,17 +25,12 @@ import {
 } from "./work-dag-output-contracts.js";
 export const WORK_DAG_POLICY_VALIDATOR_VERSION = "work-dag-policy@2";
 
-export const DEFAULT_WORK_DAG_PLANNING_POLICY: NonNullable<WorkflowDefinition["planning"]> = {
-  maxReplans: 12,
-  replanPolicy: [
-    "always_after_agent_turn",
-    "on_new_information",
-    "on_failure",
-    "on_review_rework",
-    "on_blocker_resolution",
-    "on_user_update",
-    "manual",
-  ],
+export const DEFAULT_WORK_DAG_PLANNING_POLICY: {
+  maxReplans: number;
+  replanPolicy: WorkDagReplanPolicyEntry[];
+} = {
+  maxReplans: DEFAULT_WORK_DAG_RUNTIME_POLICY.maxReplans,
+  replanPolicy: [...DEFAULT_WORK_DAG_RUNTIME_POLICY.replanPolicy],
 };
 
 export type DagPlanValidationCode =
@@ -49,6 +44,7 @@ export type DagPlanValidationCode =
   | "PLAN_PUBLICATION_WITHOUT_REVIEW"
   | "PLAN_PUBLICATION_PATH_MISSING"
   | "PLAN_PUBLICATION_WITHOUT_APPROVAL"
+  | "PLAN_UNREQUESTED_APPROVAL"
   | "PLAN_APPROVAL_WITHOUT_PREPARED_PUBLICATION"
   | "PLAN_CHANGE_REQUEST_WITHOUT_PUBLICATION"
   | "PLAN_INVALID_SUBJECT_BINDING"
@@ -345,7 +341,6 @@ function verificationStepsForResource(
 
 export function validateDagProposal(
   graph: DagGraph,
-  workflow: WorkflowDefinition,
   obligations: readonly DagObligation[],
   options: DagPlanValidationOptions = {},
 ): DagPlanValidation {
@@ -408,7 +403,9 @@ export function validateDagProposal(
       graph,
       policyContext,
       obligations,
-      workflowRequiredEvidence: workflow.validation.requiredEvidence,
+      policyRequiredEvidence: obligations.flatMap((obligation) =>
+        obligation.satisfaction.kind === "evidence" ? [obligation.satisfaction.type] : [],
+      ),
       requirements: options.requirements,
     });
 
@@ -448,6 +445,24 @@ export function validateDagProposal(
           codes.add("PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE");
         }
       }
+      if (
+        node.kind === "verification" &&
+        node.capability !== "verification" &&
+        node.capability !== "all" &&
+        node.capability !== "*"
+      ) {
+        const configuredSteps = [
+          ...(policyContext.verificationSteps ?? []),
+          ...(resourcePolicy?.repository.verificationSteps ?? policyContext.repository?.verificationSteps ?? []),
+        ];
+        if (configuredSteps.length > 0) {
+          const declaredEvidenceTypes = new Set(configuredSteps.map((step) => step.evidenceType));
+          if (!declaredEvidenceTypes.has(node.capability)) {
+            codes.add("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE");
+            codes.add("PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE");
+          }
+        }
+      }
       if (node.kind === "external_action") {
         const actionPolicy = externalActionPolicy(node, policyContext);
         if (
@@ -475,25 +490,14 @@ export function validateDagProposal(
       codes.add("PLAN_CONTINUATION_LIMIT_REACHED");
     }
   }
-  const dynamicForbidsWorkspaceWrite =
-    options.outstandingOnly && policyContext?.executionConstraints?.workspaceMutation === "forbidden";
-  const legacyForbidsWorkspaceWrite = !options.outstandingOnly && workflow.change?.mode === "readonly";
+  const forbidsWorkspaceWrite =
+    policyContext?.executionConstraints?.workspaceMutation === "forbidden" ||
+    policyContext?.executionConstraints?.userWorkspaceMutationAuthorization === "forbidden";
   if (
-    (dynamicForbidsWorkspaceWrite || legacyForbidsWorkspaceWrite) &&
+    forbidsWorkspaceWrite &&
     graph.nodes.some(
       (node) =>
         node.mutates && (node.resource === "workspace" || node.resource?.startsWith("repo:") || node.kind === "agent"),
-    )
-  ) {
-    codes.add("PLAN_WORKSPACE_WRITE_NOT_ALLOWED");
-  }
-  if (
-    !options.outstandingOnly &&
-    (workflow.change?.mode === "code_change" || workflow.change?.mode === "conditional_code_change") &&
-    graph.nodes.some(
-      (node) =>
-        node.kind === "agent" &&
-        (!node.mutates || (node.resource !== "workspace" && !node.resource?.startsWith("repo:"))),
     )
   ) {
     codes.add("PLAN_WORKSPACE_WRITE_NOT_ALLOWED");
@@ -521,13 +525,19 @@ export function validateDagProposal(
     if (node.subject !== null && !node.subject.trim()) codes.add("PLAN_INVALID_SUBJECT_BINDING");
   }
 
-  const effectiveReplanPolicy = workflow.planning?.replanPolicy ?? DEFAULT_WORK_DAG_PLANNING_POLICY.replanPolicy;
+  const effectiveReplanPolicy = policyContext?.replanPolicy ?? DEFAULT_WORK_DAG_PLANNING_POLICY.replanPolicy;
   const deferredAfterAgent =
     graph.nodes.some((node) => node.kind === "agent") && effectiveReplanPolicy.includes("always_after_agent_turn");
+  const hasConditionalWorkspaceMutation = obligations.some(
+    (obligation) =>
+      obligation.condition.kind === "fact" &&
+      obligation.condition.key === "workspace.changed" &&
+      obligation.condition.equals === true,
+  );
   const deferredAfterInitialConditionalReview =
     options.outstandingOnly === true &&
     options.reasonCode === "initial" &&
-    workflow.change?.mode === "conditional_code_change" &&
+    hasConditionalWorkspaceMutation &&
     graph.nodes.length === 1 &&
     graph.nodes[0]?.kind === "review" &&
     effectiveReplanPolicy.includes("on_review_rework");
@@ -575,7 +585,7 @@ export function validateDagProposal(
     }
   }
 
-  const requiredEvidence = new Set(options.outstandingOnly ? [] : workflow.validation.requiredEvidence);
+  const requiredEvidence = new Set<string>();
   const activeObligations = obligations.filter((obligation) => {
     const state = obligationState(obligation, runtime, executions);
     return state === "unresolved_condition" || state === "missing_satisfaction";
@@ -604,13 +614,30 @@ export function validateDagProposal(
         obligation.satisfaction.key === key &&
         obligation.satisfaction.equals === true,
     );
-  const requiresReview = options.outstandingOnly ? hasOutstandingFact("review.accepted") : workflow.review.required;
-  const requiresPublication = options.outstandingOnly
-    ? hasOutstandingFact("publication.succeeded")
-    : workflow.publication?.required === true;
-  const requiresChangeRequest = options.outstandingOnly
-    ? hasOutstandingFact("change_request.created")
-    : workflow.completion.require.includes("change_request_created");
+  const requiresReview = hasOutstandingFact("review.accepted");
+  const requiresPublication = hasOutstandingFact("publication.succeeded");
+  const requiresChangeRequest = hasOutstandingFact("change_request.created");
+  const declaredApprovalScopes = new Set(
+    activeObligations
+      .filter(
+        (obligation) =>
+          obligation.satisfaction.kind === "fact" &&
+          obligation.satisfaction.equals === true &&
+          parseApprovalRequirementFactKey(obligation.satisfaction.key) !== null,
+      )
+      .map((obligation) =>
+        obligation.satisfaction.kind === "fact"
+          ? parseApprovalRequirementFactKey(obligation.satisfaction.key)!.scope
+          : null,
+      )
+      .filter((scope): scope is "work_completion" | "publish_work_branch" => scope !== null),
+  );
+  const hasDeclaredGenericApproval = activeObligations.some(
+    (obligation) =>
+      obligation.satisfaction.kind === "fact" &&
+      obligation.satisfaction.key === "approval.required_approved" &&
+      obligation.satisfaction.equals === true,
+  );
   const outstandingApprovalScopes = new Set(
     activeObligations
       .filter(
@@ -627,9 +654,7 @@ export function validateDagProposal(
       )
       .filter((scope): scope is "work_completion" | "publish_work_branch" => scope !== null),
   );
-  const requiresApprovalFact = options.outstandingOnly
-    ? hasOutstandingFact("approval.required_approved") || outstandingApprovalScopes.size > 0
-    : workflow.completion.require.includes("required_approvals_approved");
+  const requiresApprovalFact = hasOutstandingFact("approval.required_approved") || outstandingApprovalScopes.size > 0;
   for (const type of requiredEvidence) {
     if (!type) continue;
     const resourceBound = requiredEvidenceObligations.filter(
@@ -711,12 +736,7 @@ export function validateDagProposal(
     }
   }
 
-  const requiresPublishApproval = options.outstandingOnly
-    ? outstandingApprovalScopes.has("publish_work_branch")
-    : requiresApprovalFact &&
-      workflow.completion.requiredApprovals?.some(
-        (approval) => approval.scope === "publish_work_branch" && approval.subjectType === "publication_artifact",
-      ) === true;
+  const requiresPublishApproval = outstandingApprovalScopes.has("publish_work_branch");
   if (requiresPublishApproval) {
     if (publishApprovalIds.size === 0 && !deferredAfterReplanBoundary) {
       codes.add("PLAN_PUBLICATION_WITHOUT_APPROVAL");
@@ -735,18 +755,24 @@ export function validateDagProposal(
     }
   }
 
-  const requiresWorkCompletionApproval = options.outstandingOnly
-    ? outstandingApprovalScopes.has("work_completion")
-    : requiresApprovalFact &&
-      workflow.completion.requiredApprovals?.some(
-        (approval) => approval.scope === "work_completion" && approval.subjectType === "workspace_revision",
-      ) === true;
+  const requiresWorkCompletionApproval = outstandingApprovalScopes.has("work_completion");
   if (
     requiresWorkCompletionApproval &&
     !graph.nodes.some((node) => node.kind === "approval" && node.capability === "work_completion") &&
     !deferredAfterReplanBoundary
   ) {
     codes.add("PLAN_PUBLICATION_WITHOUT_APPROVAL");
+  }
+
+  for (const approvalNode of graph.nodes.filter((node) => node.kind === "approval")) {
+    const scope = approvalNode.capability;
+    if (
+      !hasDeclaredGenericApproval &&
+      (scope === "work_completion" || scope === "publish_work_branch") &&
+      !declaredApprovalScopes.has(scope)
+    ) {
+      codes.add("PLAN_UNREQUESTED_APPROVAL");
+    }
   }
 
   if (requiresPublication && pushIds.size === 0 && !deferredAfterReplanBoundary) {
@@ -779,6 +805,7 @@ export function validateDagProposal(
     "PLAN_PUBLICATION_PATH_MISSING",
     "PLAN_APPROVAL_WITHOUT_PREPARED_PUBLICATION",
     "PLAN_PUBLICATION_WITHOUT_APPROVAL",
+    "PLAN_UNREQUESTED_APPROVAL",
     "PLAN_CHANGE_REQUEST_WITHOUT_PUBLICATION",
     "PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE",
     "PLAN_EXECUTOR_BEHAVIOR_MISMATCH",
