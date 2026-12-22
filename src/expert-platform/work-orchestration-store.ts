@@ -8,7 +8,6 @@ import {
   type VerificationPolicyStep,
 } from "./verification-policy.js";
 import { DatabaseSync } from "node:sqlite";
-import type { ShadowDagProjection } from "./work-dag-shadow.js";
 import { resolveWorkIntentDeterministically } from "./work-requirement-resolver.js";
 import {
   DEFAULT_WORK_DAG_RUNTIME_POLICY,
@@ -844,14 +843,6 @@ export class WorkOrchestrationStore {
         ");",
         "CREATE INDEX IF NOT EXISTS idx_work_approval_item ON work_approvals(work_item_id,stale);",
         "CREATE INDEX IF NOT EXISTS idx_work_event_item ON work_events(work_item_id,event_id);",
-        "CREATE TABLE IF NOT EXISTS work_shadow_dags (",
-        "  work_item_id TEXT PRIMARY KEY REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
-        "  state_revision INTEGER NOT NULL,",
-        "  source_digest TEXT NOT NULL,",
-        "  semantic_digest TEXT NOT NULL,",
-        "  projection_json TEXT NOT NULL,",
-        "  updated_at INTEGER NOT NULL",
-        ");",
         "CREATE TABLE IF NOT EXISTS work_requirement_snapshots (",
         "  work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
         "  revision INTEGER NOT NULL,",
@@ -8726,49 +8717,6 @@ export class WorkOrchestrationStore {
     }
   }
 
-  getShadowDag(workItemId: string): ShadowDagProjection | null {
-    const row = this.db.prepare("SELECT projection_json FROM work_shadow_dags WHERE work_item_id=?").get(workItemId) as
-      { projection_json?: string } | undefined;
-    if (!row?.projection_json) return null;
-    try {
-      return JSON.parse(row.projection_json) as ShadowDagProjection;
-    } catch {
-      return null;
-    }
-  }
-
-  saveShadowDag(projection: ShadowDagProjection, now = Date.now()): boolean {
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      const work = this.db
-        .prepare("SELECT state_revision FROM work_items WHERE work_item_id=?")
-        .get(projection.workItemId) as { state_revision?: number } | undefined;
-      if (!work || Number(work.state_revision) !== projection.stateRevision) {
-        this.db.exec("ROLLBACK");
-        return false;
-      }
-      this.db
-        .prepare(
-          "INSERT INTO work_shadow_dags(work_item_id,state_revision,source_digest,semantic_digest,projection_json,updated_at) " +
-            "VALUES(?,?,?,?,?,?) ON CONFLICT(work_item_id) DO UPDATE SET " +
-            "state_revision=excluded.state_revision,source_digest=excluded.source_digest," +
-            "semantic_digest=excluded.semantic_digest,projection_json=excluded.projection_json,updated_at=excluded.updated_at",
-        )
-        .run(
-          projection.workItemId,
-          projection.stateRevision,
-          projection.sourceDigest,
-          projection.semanticDigest,
-          JSON.stringify(projection),
-          now,
-        );
-      this.db.exec("COMMIT");
-      return true;
-    } catch (error) {
-      this.db.exec("ROLLBACK");
-      throw error;
-    }
-  }
   close(): void {
     this.db.close();
   }

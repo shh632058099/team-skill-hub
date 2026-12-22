@@ -24,7 +24,6 @@ import { WorkPublicationStore, type WorkPublicationRecord } from "./work-publica
 import { WorkChangeRequestStore, type WorkChangeRequestRecord } from "./work-change-request-store.js";
 import { buildPublicationCommitMetadata, buildWorkBranchName } from "./publication-policy.js";
 import { normalizeVerificationPolicy, type VerificationPolicyStep } from "./verification-policy.js";
-import { WorkDagShadowProjector } from "./work-dag-shadow-projector.js";
 import type { WorkDagDeliveryTarget } from "./work-dag-delivery-adapters.js";
 import { subjectForResource } from "./work-dag.js";
 import { buildProviderExecutionDiagnostics } from "./work-dag-output-contracts.js";
@@ -82,7 +81,6 @@ export interface WorkDetail {
     lateResults: ReturnType<WorkOrchestrationStore["listDagLateResults"]>;
     decisions: ReturnType<WorkOrchestrationStore["listDagDecisions"]>;
     completion: ReturnType<WorkOrchestrationStore["evaluateDagCompletion"]>;
-    shadow: ReturnType<WorkOrchestrationStore["getShadowDag"]>;
   } | null;
   publication: {
     publicationId: string;
@@ -350,7 +348,6 @@ function parseReworkRequest(context: string | null): WorkReworkRequest {
 export class WorkOrchestrator {
   private readonly orchestrationOwnerId = randomUUID();
   private readonly orchestrationLeaseMs = 30_000;
-  private readonly shadowProjector: WorkDagShadowProjector;
   constructor(
     private readonly workStore: WorkOrchestrationStore,
     private readonly tasks: ExpertTaskStore,
@@ -358,19 +355,11 @@ export class WorkOrchestrator {
     private readonly workerAvailable: (workerId: string, now: number) => boolean = () => true,
     private readonly publications?: WorkPublicationStore,
     private readonly changeRequests?: WorkChangeRequestStore,
-  ) {
-    this.shadowProjector = new WorkDagShadowProjector(
-      this.workStore,
-      this.tasks,
-      this.publications,
-      this.changeRequests,
-    );
-  }
+  ) {}
 
   stageWork(input: SubmitWorkInput, now = Date.now()): WorkDetail {
     const work = this.workStore.createOrReuseWork(input, now);
     this.workStore.ensureRequirementSnapshot(work.workItemId, now);
-    this.refreshShadowProjection(work.workItemId, now);
     const detail = this.detail(work.workItemId, input.principalId, input.scope);
     if (work.reusedExistingWork !== undefined) detail.work.reusedExistingWork = work.reusedExistingWork;
     if (work.deduplicationReason !== undefined) detail.work.deduplicationReason = work.deduplicationReason;
@@ -2622,26 +2611,11 @@ export class WorkOrchestrator {
     return this.detail(current.workItemId, current.principalId, current.scope);
   }
 
-  private refreshShadowProjection(workItemId: string, now = Date.now()): void {
-    try {
-      this.shadowProjector.reconcile(workItemId, now);
-    } catch (error) {
-      // Phase A projection is deliberately non-authoritative: projection failure must never alter
-      // existing Work/Attempt/Task behavior. Keep only a bounded diagnostic code.
-      const code =
-        error instanceof Error && /^[A-Z0-9_]{1,80}$/.test(error.message)
-          ? error.message
-          : "SHADOW_DAG_RECONCILE_FAILED";
-      console.error(JSON.stringify({ event: "work_dag.shadow_reconcile_failed", workItemId, code }));
-    }
-  }
-
   private orchestrationFence(epoch: number, now: number): WorkOrchestrationFence {
     return { ownerId: this.orchestrationOwnerId, epoch, now };
   }
 
   private detail(workItemId: string, principalId: string, scope: string): WorkDetail {
-    this.refreshShadowProjection(workItemId);
     const work = this.workStore.getWork(workItemId, principalId, scope);
     const attempts = this.workStore.listAttempts(workItemId);
     const latest = attempts.at(-1);
@@ -2762,7 +2736,6 @@ export class WorkOrchestrator {
             lateResults: this.workStore.listDagLateResults(workItemId),
             decisions: this.workStore.listDagDecisions(workItemId),
             completion: this.workStore.evaluateDagCompletion(workItemId),
-            shadow: this.workStore.getShadowDag(workItemId),
           }
         : null;
     const gate: CompletionGateResult = dag

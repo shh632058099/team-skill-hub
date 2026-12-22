@@ -27,6 +27,3 @@ export function verifyClientSessionProof(
     return timingSafeEqual(expected, supplied);
   });
 }
-
-/** @deprecated Use verifyClientSessionProof. Kept for downstream compatibility. */
-export const verifyClaudeSessionProof = verifyClientSessionProof;

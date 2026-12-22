@@ -171,37 +171,6 @@ const submission = {
   repositoryId: "ota-repo",
 } as const;
 
-test("orchestrator maintains a read-only shadow DAG projection without changing legacy execution", () => {
-  const f = fixture();
-  try {
-    const staged = f.orchestrator.stageWork(
-      {
-        ...submission,
-        idempotencyKey: "shadow-stage",
-      },
-      100,
-    );
-    assert.equal(staged.work.currentRequirementRevision, 1);
-    markPreCutoverLegacy(f.db, staged.work.workItemId);
-    const initial = f.work.getShadowDag(staged.work.workItemId);
-    assert.ok(initial);
-    assert.equal(initial!.graph.nodes.length, 0);
-
-    const running = f.orchestrator.reconcileWork(staged.work.workItemId, "alice", "team-a", 110);
-    assert.equal(running.work.status, "running");
-    const projected = f.work.getShadowDag(staged.work.workItemId);
-    assert.ok(projected);
-    assert.ok(projected!.graph.nodes.some((node) => node.kind === "agent"));
-    assert.equal(
-      f.work.getWorkInternal(staged.work.workItemId).stateRevision,
-      running.work.stateRevision,
-      "shadow projection must not advance authoritative Work state",
-    );
-  } finally {
-    f.close();
-  }
-});
-
 test("dynamic-dag work is staged for DAG runtime and legacy reconciler does not dispatch an attempt", () => {
   const f = fixture();
   try {
