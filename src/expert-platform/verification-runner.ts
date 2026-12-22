@@ -1,12 +1,19 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
-import type { VerificationPolicyStep, VerificationRunResult } from "./verification-policy.js";
+import {
+  sanitizeVerificationOutputTail,
+  type VerificationPolicyStep,
+  type VerificationRunResult,
+} from "./verification-policy.js";
+
+const MAX_VERIFICATION_TAIL_BYTES = 8_192;
 
 export interface VerificationDockerResult {
   exitCode: number | null;
   timedOut: boolean;
   processError?: boolean;
+  outputTail?: string;
 }
 
 export type VerificationDockerRunner = (
@@ -44,15 +51,39 @@ function defaultRunDocker(
   return new Promise((resolve, reject) => {
     const nameIndex = args.indexOf("--name");
     const containerName = nameIndex >= 0 ? args[nameIndex + 1] : undefined;
-    const child = spawn("docker", [...args], { stdio: "ignore" });
+    const child = spawn("docker", [...args], { stdio: ["ignore", "pipe", "pipe"] });
+    let tailBuffer: Buffer = Buffer.alloc(0);
+    const appendChunk = (chunk: Buffer | string) => {
+      try {
+        const incoming = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+        if (incoming.length === 0) return;
+        const combined = tailBuffer.length > 0 ? Buffer.concat([tailBuffer, incoming]) : incoming;
+        tailBuffer =
+          combined.length > MAX_VERIFICATION_TAIL_BYTES
+            ? combined.subarray(combined.length - MAX_VERIFICATION_TAIL_BYTES)
+            : combined;
+      } catch {
+        /* Best-effort diagnostic tail capture; never fail the runner. */
+      }
+    };
+    child.stdout?.on("data", appendChunk);
+    child.stderr?.on("data", appendChunk);
     let settled = false;
     let timedOut = false;
+    const capturedTail = () => {
+      try {
+        return tailBuffer.length > 0 ? sanitizeVerificationOutputTail(tailBuffer.toString("utf8")) : undefined;
+      } catch {
+        return undefined;
+      }
+    };
     const finish = (result: VerificationDockerResult) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
-      resolve(result);
+      const outputTail = result.outputTail ?? capturedTail();
+      resolve(outputTail ? { ...result, outputTail } : result);
     };
     const stop = () => {
       if (containerName) removeContainer(containerName);
@@ -191,6 +222,7 @@ async function runStep(
     if (signal.aborted || (error instanceof Error && error.message === "VERIFICATION_CANCELLED")) throw error;
     execution = { exitCode: null, timedOut: false, processError: true };
   }
+  const outputTail = sanitizeVerificationOutputTail(execution.outputTail);
   return {
     stepId: step.id,
     type: step.type,
@@ -205,6 +237,7 @@ async function runStep(
         : execution.exitCode === 0
           ? null
           : "VERIFICATION_EXIT_NONZERO",
+    ...(outputTail ? { outputTail } : {}),
   };
 }
 

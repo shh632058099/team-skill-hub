@@ -32,6 +32,7 @@ type ReplanTrigger =
   | "agent_result"
   | "verification_failure"
   | "review_rework"
+  | "node_rework"
   | "failure"
   | "user_update"
   | "new_information"
@@ -82,6 +83,8 @@ function triggerAllowed(policy: readonly WorkDagReplanPolicyEntry[], trigger: Re
       return policy.includes("on_failure");
     case "review_rework":
       return policy.includes("on_review_rework");
+    case "node_rework":
+      return policy.includes("on_review_rework") || policy.includes("on_failure") || policy.includes("manual");
     case "subject_changed":
       return true;
     case "manual":
@@ -451,10 +454,12 @@ export class WorkDagRuntime {
     now: number,
   ): Promise<boolean> {
     if (inFlight) return false;
-    const changed = await this.replan(workItemId, principalId, scope, "manual", now);
+    const isNodeRework = request.reason.startsWith("node_rework@") || request.reason.startsWith("card_rework@");
+    const trigger: ReplanTrigger = isNodeRework ? "node_rework" : "manual";
+    const changed = await this.replan(workItemId, principalId, scope, trigger, now);
     const proposal = this.store
       .listDagProposals(workItemId)
-      .filter((candidate) => candidate.reasonCode === "manual" && candidate.createdAt >= request.createdAt)
+      .filter((candidate) => candidate.reasonCode === trigger && candidate.createdAt >= request.createdAt)
       .at(-1);
     const after = this.store.getWorkInternal(workItemId);
     const terminalPolicyRejection =
@@ -472,6 +477,9 @@ export class WorkDagRuntime {
           consumeReplanRequest: { requestId: request.requestId, proposalId: proposal.proposalId },
         });
       } else {
+        if (after.status === "waiting_review" && proposal.status === "accepted") {
+          this.store.transitionWork(workItemId, principalId, scope, after.stateRevision, "queued", now);
+        }
         if (request.reason.startsWith("rerun@") && proposal.status === "noop") {
           const revision = this.store.getDagRevision(workItemId, after.currentDagRevision);
           const executions = latestCurrentExecutions(revision.graph.nodes, this.store.listDagExecutions(workItemId));

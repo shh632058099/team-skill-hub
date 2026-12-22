@@ -157,10 +157,44 @@ test("DAG card comments are bound to the accepted revision and node", () => {
           dagRevision: 1,
           nodeId: "architecture",
           body: "Untrusted actor kind",
-          actor: { kind: "agent", id: "agent-1", source: "worker" },
+          actor: { kind: "unknown", id: "mystery", source: "worker" },
         }),
       /INVALID_DAG_CARD_COMMENT/,
     );
+    assert.throws(
+      () =>
+        store.addDagCardComment({
+          workItemId: work.workItemId,
+          dagRevision: 1,
+          nodeId: "architecture",
+          body: "External actor kind",
+          actor: { kind: "external", id: "webhook", source: "gitlab" },
+        }),
+      /INVALID_DAG_CARD_COMMENT/,
+    );
+    const agentComment = store.addDagCardComment({
+      workItemId: work.workItemId,
+      dagRevision: 2,
+      nodeId: "architecture",
+      body: "Agent finding recorded on card.",
+      actor: { kind: "agent", id: "qa-expert", source: "dag_agent_tool" },
+      metadata: { kind: "finding", sourceNodeId: "architecture" },
+    });
+    assert.equal(agentComment.actorKind, "agent");
+    assert.equal(agentComment.details?.kind, "finding");
+    const systemComment = store.addDagCardComment({
+      workItemId: work.workItemId,
+      dagRevision: 2,
+      nodeId: "architecture",
+      body: "System diagnostic recorded on card.",
+      actor: { kind: "system", id: "verification-runner", source: "work_dag_runtime" },
+      metadata: { kind: "verification_failure", sourceNodeId: "architecture" },
+    });
+    assert.equal(systemComment.actorKind, "system");
+    assert.equal(systemComment.details?.kind, "verification_failure");
+    const workComments = store.listWorkDagCardComments(work.workItemId, 5);
+    assert.equal(workComments.length, 5);
+    assert.equal(workComments.at(-1)?.details?.body, "System diagnostic recorded on card.");
   } finally {
     store.close();
     rmSync(root, { recursive: true, force: true });

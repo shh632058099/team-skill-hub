@@ -73,7 +73,7 @@ const REPLAN_POLICY_ORDER: readonly WorkDagReplanPolicyEntry[] = [
 
 export const DEFAULT_WORK_DAG_RUNTIME_POLICY: WorkDagRuntimePolicySnapshot = {
   schemaVersion: 1,
-  maxReplans: 12,
+  maxReplans: 24,
   replanPolicy: [...REPLAN_POLICY_ORDER],
 };
 

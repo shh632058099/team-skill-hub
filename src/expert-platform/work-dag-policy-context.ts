@@ -644,8 +644,11 @@ export class WorkDagPolicyContextResolver {
     const plannerFailures = this.workStore
       .listDagDecisions(work.workItemId)
       .filter((decision) => decision.action === "planner.failed").length;
+    const effectiveProposals = this.workStore
+      .listDagProposals(work.workItemId)
+      .filter((proposal) => proposal.status === "accepted" || proposal.status === "noop").length;
     const usage: WorkDagPolicyUsage = {
-      replansUsed: this.workStore.listDagProposals(work.workItemId).length + plannerFailures,
+      replansUsed: effectiveProposals + plannerFailures,
       reworksUsed,
       continuationTurns: 0,
     };

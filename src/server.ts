@@ -1226,7 +1226,10 @@ export async function startServer(
                 "WORK_ALREADY_TERMINAL",
                 "STALE_WORK_REVISION",
                 "STALE_DAG_REVISION",
+                "STALE_DAG_CARD_REVISION",
                 "STALE_WORK_ATTEMPT",
+                "WORK_REWORK_LIMIT_REACHED",
+                "WORK_REPLAN_ALREADY_PENDING",
                 "WORK_RERUN_REQUIRES_DYNAMIC_DAG",
                 "WORK_RERUN_UNSUPPORTED_STATUS",
                 "WORK_RERUN_ACTIVE_ATTEMPT",
@@ -1814,6 +1817,46 @@ export async function startServer(
         actor: adminEventActor(request),
       });
       return { comment };
+    } catch (error) {
+      return adminWorkError(error, reply);
+    }
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: {
+      expectedDagRevision?: number;
+      sourceNodeId?: string;
+      targetNodeId?: string | null;
+      targetCapability?: "repair" | "analysis" | "code_change";
+      reason?: string;
+      evidenceSummary?: string | null;
+    };
+  }>("/admin/api/work-items/:id/dag-card-rework", async (request, reply) => {
+    if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+    try {
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const expectedDagRevision = Number(request.body?.expectedDagRevision);
+      const sourceNodeId = request.body?.sourceNodeId?.trim() ?? "";
+      const reason = request.body?.reason?.trim() ?? "";
+      if (!Number.isSafeInteger(expectedDagRevision) || expectedDagRevision < 1 || !sourceNodeId || !reason) {
+        return reply.code(400).send({ error: "INVALID_DAG_CARD_REWORK" });
+      }
+      const result = runtime.work.requestDagCardRework({
+        workItemId: work.workItemId,
+        expectedDagRevision,
+        sourceNodeId,
+        ...(request.body?.targetNodeId ? { targetNodeId: request.body.targetNodeId.trim() } : {}),
+        ...(request.body?.targetCapability ? { targetCapability: request.body.targetCapability } : {}),
+        reason,
+        ...(request.body?.evidenceSummary ? { evidenceSummary: request.body.evidenceSummary.trim() } : {}),
+        actor: adminEventActor(request),
+      });
+      if (work.orchestrationEngine === "dynamic-dag") {
+        await runtime.dagRuntime.reconcileUntilBoundary(work.workItemId, work.principalId, work.scope);
+      }
+      return { ok: true, ...result };
     } catch (error) {
       return adminWorkError(error, reply);
     }

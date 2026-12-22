@@ -63,6 +63,7 @@ export interface DagPlanValidation {
   accepted: boolean;
   codes: DagPlanValidationCode[];
   routingIssue?: string;
+  details?: string[];
 }
 
 export interface DagPlanValidationOptions {
@@ -345,6 +346,11 @@ export function validateDagProposal(
   options: DagPlanValidationOptions = {},
 ): DagPlanValidation {
   const codes = new Set<DagPlanValidationCode>();
+  const details: string[] = [];
+  const addDetail = (message: string) => {
+    const clean = message.trim().slice(0, 240);
+    if (clean && details.length < 16 && !details.includes(clean)) details.push(clean);
+  };
   const routingIssue =
     Array.isArray(graph?.nodes) &&
     graph.nodes.some(
@@ -460,6 +466,9 @@ export function validateDagProposal(
           if (!declaredEvidenceTypes.has(node.capability)) {
             codes.add("PLAN_EXECUTOR_CAPABILITY_UNAVAILABLE");
             codes.add("PLAN_REPOSITORY_CAPABILITY_UNAVAILABLE");
+            addDetail(
+              `verification node "${node.id}" capability "${node.capability}" is not in declared evidenceTypes [${[...declaredEvidenceTypes].sort().join(", ")}]`,
+            );
           }
         }
       }
@@ -480,7 +489,10 @@ export function validateDagProposal(
     if (policyContext.usage.replansUsed >= policyContext.limits.maxReplans) {
       codes.add("PLAN_REPLAN_LIMIT_REACHED");
     }
-    if (options.reasonCode === "review_rework" && policyContext.usage.reworksUsed >= policyContext.limits.maxReworks) {
+    if (
+      (options.reasonCode === "review_rework" || options.reasonCode === "node_rework") &&
+      policyContext.usage.reworksUsed >= policyContext.limits.maxReworks
+    ) {
       codes.add("PLAN_REWORK_LIMIT_REACHED");
     }
     if (
@@ -522,7 +534,10 @@ export function validateDagProposal(
   }
 
   for (const node of graph.nodes) {
-    if (node.subject !== null && !node.subject.trim()) codes.add("PLAN_INVALID_SUBJECT_BINDING");
+    if (node.subject !== null && !node.subject.trim()) {
+      codes.add("PLAN_INVALID_SUBJECT_BINDING");
+      addDetail(`node "${node.id}" has blank subject binding`);
+    }
   }
 
   const effectiveReplanPolicy = policyContext?.replanPolicy ?? DEFAULT_WORK_DAG_PLANNING_POLICY.replanPolicy;
@@ -772,6 +787,7 @@ export function validateDagProposal(
       !declaredApprovalScopes.has(scope)
     ) {
       codes.add("PLAN_UNREQUESTED_APPROVAL");
+      addDetail(`approval node "${approvalNode.id}" capability "${scope}" is not required by WorkItem obligations`);
     }
   }
 
@@ -823,6 +839,7 @@ export function validateDagProposal(
     accepted: result.length === 0,
     codes: result,
     ...(routingIssue ? { routingIssue } : {}),
+    ...(details.length > 0 ? { details } : {}),
   };
 }
 
@@ -849,6 +866,7 @@ export type ReplanReason =
   | "executor_retry"
   | "pending_plan_change"
   | "review_rework"
+  | "node_rework"
   | "human_rework"
   | "policy_incompatible"
   | "workspace_incompatible";

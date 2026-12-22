@@ -15,6 +15,40 @@ export interface VerificationRunResult {
   exitCode: number | null;
   durationMs: number;
   errorCode: string | null;
+  outputTail?: string;
+}
+
+const DEFAULT_VERIFICATION_OUTPUT_TAIL_CHARS = 4_000;
+
+export function sanitizeVerificationOutputTail(
+  value: unknown,
+  maxChars = DEFAULT_VERIFICATION_OUTPUT_TAIL_CHARS,
+): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const cleaned = Array.from(value, (character) => {
+    const codePoint = character.codePointAt(0) ?? 0;
+    return codePoint <= 8 ||
+      codePoint === 11 ||
+      codePoint === 12 ||
+      (codePoint >= 14 && codePoint <= 31) ||
+      codePoint === 127
+      ? " "
+      : character;
+  })
+    .join("")
+    .replace(/\r\n/g, "\n")
+    .replace(/(["']?authorization["']?\s*[=:]\s*["']?(?:Bearer|Basic)\s+)[^,\s"'}`]+/gi, "$1[REDACTED]")
+    .replace(
+      /(["']?(?:x-api-key|api[_-]?key|authorization|access[_-]?token|token|secret|password)["']?\s*[=:]\s*["']?)[^,\s;"'}`]+/gi,
+      "$1[REDACTED]",
+    )
+    .trim();
+  if (!cleaned) return undefined;
+  const limit = Math.max(64, Math.min(16_000, Math.floor(maxChars)));
+  if (cleaned.length <= limit) return cleaned;
+  const prefix = "…[truncated head]\n";
+  const tailBudget = Math.max(1, limit - prefix.length);
+  return prefix + cleaned.slice(-tailBudget);
 }
 
 export interface ExecutionEnvironmentBinding {
@@ -95,6 +129,10 @@ export function normalizeVerificationEvidenceResults(value: unknown): Verificati
         })
       : null;
     const verifierIdentity = typeof record.verifierIdentity === "string" ? record.verifierIdentity.trim() : "";
+    if (record.outputTail !== undefined && record.outputTail !== null && typeof record.outputTail !== "string") {
+      throw new Error("INVALID_VERIFICATION_RESULTS");
+    }
+    const outputTail = sanitizeVerificationOutputTail(record.outputTail);
     if (
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(stepId) ||
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(type) ||
@@ -133,6 +171,7 @@ export function normalizeVerificationEvidenceResults(value: unknown): Verificati
           }
         : {}),
       verifierIdentity,
+      ...(outputTail ? { outputTail } : {}),
     };
   });
 }

@@ -447,7 +447,12 @@ function normalizeOptionalMcpIdentifier(value: string | undefined): string | und
   return value;
 }
 
-const WORKER_MCP_COLLABORATION_TOOLS = new Set(["consult_expert", "recall_expert"]);
+const WORKER_MCP_COLLABORATION_TOOLS = new Set([
+  "consult_expert",
+  "recall_expert",
+  "comment_dag_card",
+  "request_dag_rework",
+]);
 
 const WORKER_MCP_READ_ONLY_TOOLS = new Set([
   "get_server_info",
@@ -2308,6 +2313,55 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             async (input) => dispatchCollaboration(mode, input),
           );
         }
+
+        registerTool(
+          "comment_dag_card",
+          {
+            description:
+              "Append a bounded comment or finding note to the current active DAG node card (or another node card in the current accepted DAG revision). Comments are visible to downstream nodes, reviewers, and the Planner as untrusted context; they do not bypass gates or mutate permissions.",
+            inputSchema: z.object({
+              body: z.string().trim().min(1).max(4000),
+              targetNodeId: z.string().trim().min(1).max(200).optional(),
+              kind: z.enum(["comment", "finding"]).optional(),
+            }),
+          },
+          async (input) => {
+            if (!readOnlyWorker || !executionToken) throw new Error("COLLABORATION_CONTEXT_REQUIRED");
+            if (!collaborationService) throw new Error("COLLABORATION_RUNTIME_UNAVAILABLE");
+            return toolResult(
+              collaborationService.commentCard({
+                tenantId: principal.tenantId,
+                executionToken,
+                ...input,
+              }),
+            );
+          },
+        );
+
+        registerTool(
+          "request_dag_rework",
+          {
+            description:
+              "Request a bounded rework replan from the current active DAG node when a blocking code defect or unresolved requirement issue requires upstream repair or analysis. The Hub records a comment and rework event, validates budgets/authorization, and triggers replanning after this node finishes its turn.",
+            inputSchema: z.object({
+              reason: z.string().trim().min(1).max(2000),
+              evidenceSummary: z.string().trim().max(4000).optional(),
+              targetNodeId: z.string().trim().min(1).max(200).optional(),
+              targetCapability: z.enum(["repair", "analysis", "code_change"]).optional(),
+            }),
+          },
+          async (input) => {
+            if (!readOnlyWorker || !executionToken) throw new Error("COLLABORATION_CONTEXT_REQUIRED");
+            if (!collaborationService) throw new Error("COLLABORATION_RUNTIME_UNAVAILABLE");
+            return toolResult(
+              collaborationService.requestRework({
+                tenantId: principal.tenantId,
+                executionToken,
+                ...input,
+              }),
+            );
+          },
+        );
 
         registerTool(
           "update_work_source",

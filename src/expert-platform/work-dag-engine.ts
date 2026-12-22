@@ -1,6 +1,11 @@
-import type { WorkItemRecord, WorkOrchestrationStore } from "./work-orchestration-store.js";
+import {
+  parseCardReworkReplanReason,
+  type WorkItemRecord,
+  type WorkOrchestrationStore,
+} from "./work-orchestration-store.js";
 import { sourceEventResourceIdentity, type DagGraph, type DagKind, type DagNode } from "./work-dag.js";
 import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
+import { validateDagProposal } from "./work-dag-policy.js";
 import type { DagNodeResult, WorkDagNodeExecutionRecord, WorkDagProposalRecord } from "./work-dag-runtime.js";
 import { WorkDagSeedPlanner } from "./work-dag-planners.js";
 import { selectRecentPlannerAgentHandoffs, type PlannerAgentHandoff } from "./agent-semantic-handoff.js";
@@ -39,6 +44,24 @@ export interface WorkDagPlannerContext {
   executions: ReturnType<WorkOrchestrationStore["listDagExecutions"]>;
   handoffs?: PlannerAgentHandoff[];
   guidance?: PlannerGuidanceSnapshot;
+  cardComments?: Array<{
+    eventId: number;
+    nodeId: string;
+    cardId: string | null;
+    kind: string;
+    actorKind: string;
+    actorId: string | null;
+    body: string;
+    createdAt: number;
+  }>;
+  pendingReworkRequest?: {
+    kind: "node_rework" | "card_rework";
+    sourceNodeId: string;
+    targetNodeId: string | null;
+    targetCapability: "repair" | "analysis" | "code_change";
+    reason: string;
+    evidenceSummary: string | null;
+  } | null;
   facts: ReturnType<WorkOrchestrationStore["listDagFacts"]>;
   evidence: ReturnType<WorkOrchestrationStore["listDagEvidence"]>;
   artifacts: ReturnType<WorkOrchestrationStore["listDagArtifacts"]>;
@@ -47,6 +70,7 @@ export interface WorkDagPlannerContext {
 export interface WorkDagPlannerRepairFeedback {
   stage: "model_output" | "policy_validation";
   failureCodes: readonly string[];
+  details?: readonly string[];
 }
 
 export interface WorkDagPlanner {
@@ -219,6 +243,40 @@ export class WorkDagPlannerCoordinator {
         },
       };
     });
+    const cardComments = this.store.listWorkDagCardComments(workItemId, 12).map((event) => ({
+      eventId: event.eventId,
+      nodeId: typeof event.details?.nodeId === "string" ? event.details.nodeId : "unknown",
+      cardId: typeof event.details?.cardId === "string" ? event.details.cardId : null,
+      kind: typeof event.details?.kind === "string" ? event.details.kind : "comment",
+      actorKind: event.actorKind,
+      actorId: event.actorId,
+      body: typeof event.details?.body === "string" ? event.details.body.slice(0, 600) : "",
+      createdAt: event.createdAt,
+    }));
+    const pendingReplan = this.store
+      .listDagReplanRequests(workItemId)
+      .filter((req) => req.state === "pending")
+      .at(-1);
+    const parsedPendingRework = pendingReplan ? parseCardReworkReplanReason(pendingReplan.reason) : null;
+    const latestReworkEvent = parsedPendingRework
+      ? this.store.listDagCardReworkRequests(workItemId, 5).at(-1)
+      : undefined;
+    const pendingReworkRequest = parsedPendingRework
+      ? {
+          kind: parsedPendingRework.kind,
+          sourceNodeId: parsedPendingRework.sourceNodeId,
+          targetNodeId:
+            typeof latestReworkEvent?.details?.targetNodeId === "string"
+              ? latestReworkEvent.details.targetNodeId
+              : null,
+          targetCapability: parsedPendingRework.targetCapability,
+          reason: parsedPendingRework.reason.slice(0, 1_000),
+          evidenceSummary:
+            typeof latestReworkEvent?.details?.evidenceSummary === "string"
+              ? latestReworkEvent.details.evidenceSummary.slice(0, 1_000)
+              : null,
+        }
+      : null;
     const context: WorkDagPlannerContext = {
       work: {
         workItemId: work.workItemId,
@@ -243,6 +301,8 @@ export class WorkDagPlannerCoordinator {
       obligations: this.store.getEffectiveDagObligations(workItemId),
       executions: plannerExecutions,
       handoffs,
+      ...(cardComments.length > 0 ? { cardComments } : {}),
+      ...(pendingReworkRequest ? { pendingReworkRequest } : {}),
       facts: this.store.listDagFacts(workItemId),
       evidence: this.store.listDagEvidence(workItemId),
       artifacts: this.store.listDagArtifacts(workItemId),
@@ -359,22 +419,54 @@ export class WorkDagPlannerCoordinator {
     }
 
     if (first) {
-      try {
-        const initialProposal = submit(first);
-        if (initialProposal.status !== "rejected") return initialProposal;
-        if (!canRepairRejectedProposal(initialProposal.decisionCodes)) return initialProposal;
-        repairFeedback = { stage: "policy_validation", failureCodes: initialProposal.decisionCodes.slice(0, 32) };
-      } catch (error) {
-        recordFailure(error);
-        const outputDiagnostics = plannerOutputDiagnostics(error);
-        if (!outputDiagnostics) {
-          persistFailures();
-          return null;
+      const isRedundantAgentLoop =
+        reasonCode === "agent_result" &&
+        !context.pendingReworkRequest &&
+        Boolean(work.currentSubjectRevision) &&
+        first.graph.nodes.length > 0 &&
+        first.graph.nodes.every((node) => node.kind === "agent");
+      if (!isRedundantAgentLoop) {
+        try {
+          const initialProposal = submit(first);
+          const isStuckNoop =
+            initialProposal.status === "noop" &&
+            reasonCode === "agent_result" &&
+            !context.executions.some((e) => e.state === "pending" || e.state === "claimed" || e.state === "running") &&
+            !this.store.evaluateDagCompletion(workItemId).ready;
+          if (initialProposal.status !== "rejected" && !isStuckNoop) return initialProposal;
+          if (initialProposal.status === "rejected") {
+            if (!canRepairRejectedProposal(initialProposal.decisionCodes)) return initialProposal;
+            const validationDetails = validateDagProposal(first.graph, context.obligations, {
+              outstandingOnly: input.frozen.dagRevision > 0,
+              policyContext,
+              reasonCode,
+              runtime: context.runtime,
+              executions: context.executions.map((e) => ({
+                nodeId: e.nodeId,
+                generation: e.generation,
+                state: e.state,
+                fence: e.fence,
+                key: e.idempotencyKey,
+              })),
+            }).details;
+            repairFeedback = {
+              stage: "policy_validation",
+              failureCodes: initialProposal.decisionCodes.slice(0, 32),
+              ...(validationDetails?.length ? { details: validationDetails } : {}),
+            };
+          }
+        } catch (error) {
+          recordFailure(error);
+          const outputDiagnostics = plannerOutputDiagnostics(error);
+          if (!outputDiagnostics) {
+            persistFailures();
+            return null;
+          }
+          repairFeedback = {
+            stage: "model_output",
+            failureCodes: ["PLANNER_OUTPUT_" + outputDiagnostics.stage.toUpperCase()],
+          };
         }
-        repairFeedback = {
-          stage: "model_output",
-          failureCodes: ["PLANNER_OUTPUT_" + outputDiagnostics.stage.toUpperCase()],
-        };
       }
     }
 

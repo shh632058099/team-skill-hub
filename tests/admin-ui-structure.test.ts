@@ -467,6 +467,20 @@ test("Running Tray is a distinct DAG Studio card board, not another WorkItem tab
   assert.match(ADMIN_EXPERTS_HTML, /renderDagCardFlow\(item\.cardFlow,flow,item\.workItemId\)/);
   assert.match(ADMIN_EXPERTS_HTML, /\$\('runningTrayPrev'\)\.disabled=true;\$\('runningTrayNext'\)\.disabled=true/);
   assert.match(ADMIN_EXPERTS_HTML, /stateEl\.textContent='正在加载 DAG 卡片…';\$\('runningTrayPrev'\)\.disabled=true/);
+  for (const token of [
+    'data-view="runningTray">看板<',
+    "dag-card-lane-head",
+    "dag-card-lane-count",
+    "running-work-row-main",
+    "runningTrayBoardWrap",
+    "runningTrayDetail",
+    "runningTrayBack",
+    "openRunningWorkItem",
+    "暂无任务",
+    "提交时间:",
+  ]) {
+    assert.ok(ADMIN_EXPERTS_HTML.includes(token), `ADMIN_EXPERTS_HTML must include ${token}`);
+  }
 
   const scripts = [...ADMIN_EXPERTS_HTML.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]!);
   assert.ok(scripts.length > 0);

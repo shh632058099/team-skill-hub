@@ -1251,3 +1251,41 @@ test("json planner distinguishes graph validation failures from graph shape fail
     },
   );
 });
+
+test("seed planner binds workspace nodes to primary resource subject when work subject is composite", async () => {
+  const planner = new WorkDagSeedPlanner();
+  const input = context({
+    work: {
+      ...context().work,
+      currentSubjectRevision: "resources:composite",
+      activeWorkAttemptId: "attempt-1",
+    },
+    obligations: [
+      {
+        id: "ob:build",
+        condition: { kind: "always" },
+        satisfaction: { kind: "evidence", type: "build" },
+      },
+      {
+        id: "ob:approval",
+        condition: { kind: "always" },
+        satisfaction: { kind: "fact", key: "approval.work_completion.workspace_revision.approved", equals: true },
+      },
+    ],
+    runtime: {
+      ...context().runtime,
+      subject: "resources:composite",
+      primaryResource: "repo:repo-a",
+      resourceSubjects: { "repo:repo-a": "workspace:a1" },
+    },
+  });
+  const graph = await planner.propose(input, "agent_result");
+  const buildNode = graph.nodes.find((n) => n.kind === "verification" && n.capability === "build");
+  const approvalNode = graph.nodes.find((n) => n.kind === "approval" && n.capability === "work_completion");
+  assert.ok(buildNode);
+  assert.equal(buildNode!.resource, "workspace");
+  assert.equal(buildNode!.subject, "workspace:a1");
+  assert.ok(approvalNode);
+  assert.equal(approvalNode!.resource, null);
+  assert.equal(approvalNode!.subject, "resources:composite");
+});

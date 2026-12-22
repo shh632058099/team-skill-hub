@@ -41,12 +41,13 @@ export class AgentCollaborationService {
     private readonly work: Pick<
       WorkOrchestrationStore,
       "getWorkInternal" | "listDagExecutions" | "getDagRevision" | "addDagCardMessage"
-    >,
+    > &
+      Partial<Pick<WorkOrchestrationStore, "addDagCardComment" | "requestDagCardRework">>,
     private readonly workers: Pick<PersistentWorkerRegistry, "list">,
   ) {}
 
-  execute(input: AgentCollaborationRequest): AgentCollaborationResult {
-    const source = this.tasks.getCollaborationContext(input.executionToken, input.tenantId);
+  private resolveActiveSource(executionToken: string, tenantId: string) {
+    const source = this.tasks.getCollaborationContext(executionToken, tenantId);
     const sourceTask = source.task;
     const workItemId = sourceTask.workItemId;
     const workAttemptId = sourceTask.workAttemptId;
@@ -75,6 +76,85 @@ export class AgentCollaborationService {
     const revision = this.work.getDagRevision(workItemId, execution.createdDagRevision);
     const sourceNode = revision.graph.nodes.find((node) => node.id === execution.nodeId);
     if (!sourceNode) throw new Error("COLLABORATION_SOURCE_NODE_NOT_FOUND");
+    return { source, sourceTask, workItemId, workAttemptId, work, execution, sourceNode };
+  }
+
+  commentCard(input: {
+    tenantId: string;
+    executionToken: string;
+    body: string;
+    targetNodeId?: string;
+    kind?: "comment" | "finding";
+  }) {
+    if (!this.work.addDagCardComment) throw new Error("COLLABORATION_RUNTIME_UNAVAILABLE");
+    const { sourceTask, workItemId, execution, sourceNode } = this.resolveActiveSource(
+      input.executionToken,
+      input.tenantId,
+    );
+    const targetNodeId = input.targetNodeId?.trim() || sourceNode.id;
+    const comment = this.work.addDagCardComment({
+      workItemId,
+      dagRevision: execution.createdDagRevision,
+      nodeId: targetNodeId,
+      body: input.body,
+      actor: { kind: "agent", id: sourceTask.expertId, source: "dag_agent_tool" },
+      metadata: {
+        kind: input.kind ?? "comment",
+        nodeExecutionId: execution.nodeExecutionId,
+        sourceNodeId: sourceNode.id,
+        ...(targetNodeId !== sourceNode.id ? { targetNodeId } : {}),
+      },
+    });
+    return {
+      commentId: comment.eventId,
+      workItemId,
+      dagRevision: execution.createdDagRevision,
+      nodeId: targetNodeId,
+      actorId: sourceTask.expertId,
+      kind: input.kind ?? "comment",
+    };
+  }
+
+  requestRework(input: {
+    tenantId: string;
+    executionToken: string;
+    reason: string;
+    evidenceSummary?: string;
+    targetNodeId?: string;
+    targetCapability?: "repair" | "analysis" | "code_change";
+  }) {
+    if (!this.work.requestDagCardRework) throw new Error("COLLABORATION_RUNTIME_UNAVAILABLE");
+    const { sourceTask, workItemId, execution, sourceNode } = this.resolveActiveSource(
+      input.executionToken,
+      input.tenantId,
+    );
+    const result = this.work.requestDagCardRework({
+      workItemId,
+      expectedDagRevision: execution.createdDagRevision,
+      sourceNodeId: sourceNode.id,
+      ...(input.targetNodeId?.trim() ? { targetNodeId: input.targetNodeId.trim() } : {}),
+      targetCapability: input.targetCapability ?? "repair",
+      reason: input.reason,
+      ...(input.evidenceSummary?.trim() ? { evidenceSummary: input.evidenceSummary.trim() } : {}),
+      actor: { kind: "agent", id: sourceTask.expertId, source: "dag_agent_tool" },
+    });
+    return {
+      workItemId,
+      dagRevision: execution.createdDagRevision,
+      sourceNodeId: sourceNode.id,
+      targetNodeId: input.targetNodeId?.trim() || null,
+      targetCapability: input.targetCapability ?? "repair",
+      commentId: result.comment.eventId,
+      replanRequestId: result.replanRequest.requestId,
+      status: "queued_for_replan",
+    };
+  }
+
+  execute(input: AgentCollaborationRequest): AgentCollaborationResult {
+    const { source, sourceTask, workItemId, workAttemptId, work, execution, sourceNode } = this.resolveActiveSource(
+      input.executionToken,
+      input.tenantId,
+    );
 
     const targetExpertId = input.expertId.trim();
     const question = input.question.trim();

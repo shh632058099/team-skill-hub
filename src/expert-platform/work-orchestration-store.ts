@@ -1,3 +1,31 @@
+export interface ParsedCardReworkReplanReason {
+  kind: "node_rework" | "card_rework";
+  dagRevision: number;
+  targetCapability: "repair" | "analysis" | "code_change";
+  sourceNodeId: string;
+  reason: string;
+}
+
+export function parseCardReworkReplanReason(reason: string): ParsedCardReworkReplanReason | null {
+  const match = /^(node_rework|card_rework)@(\d+)\|(repair|analysis|code_change)\|([^:\s]+):\s*([\s\S]*)$/.exec(reason);
+  if (!match) return null;
+  let sourceNodeId: string;
+  try {
+    sourceNodeId = decodeURIComponent(match[4]!);
+  } catch {
+    return null;
+  }
+  const dagRevision = Number(match[2]);
+  if (!sourceNodeId || !Number.isSafeInteger(dagRevision) || dagRevision < 1) return null;
+  return {
+    kind: match[1] as "node_rework" | "card_rework",
+    dagRevision,
+    targetCapability: match[3] as "repair" | "analysis" | "code_change",
+    sourceNodeId,
+    reason: match[5] ?? "",
+  };
+}
+
 import { createHash, randomUUID } from "node:crypto";
 import { validatePlannerGuidanceSelection, type PlannerGuidanceMetadata } from "./work-dag-playbooks.js";
 import { mkdirSync } from "node:fs";
@@ -4301,7 +4329,10 @@ export class WorkOrchestrationStore {
     const hasPublicationTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_publications'").get(),
     );
+    const hasPendingReplanRequest =
+      "EXISTS (SELECT 1 FROM work_dag_replan_requests r WHERE r.work_item_id=work_items.work_item_id AND r.state='pending')";
     const waitingReviewProgress = [
+      hasPendingReplanRequest,
       "work_items.active_work_attempt_id IS NOT NULL",
       "(work_items.orchestration_engine='dynamic-dag' AND EXISTS (" +
         "SELECT 1 FROM work_review_decisions review " +
@@ -4333,7 +4364,9 @@ export class WorkOrchestrationStore {
             "AND (",
             "status IN ('queued','rework')",
             "OR (status='running' AND (next_action_at IS NULL OR next_action_at<=?))",
-            "OR (status='blocked' AND next_action_at IS NOT NULL AND next_action_at<=?)",
+            "OR (status='blocked' AND ((next_action_at IS NOT NULL AND next_action_at<=?) OR " +
+              hasPendingReplanRequest +
+              "))",
             "OR (status='waiting_review' AND (" + waitingReviewProgress.join(" OR ") + "))",
             ")",
             "ORDER BY CASE WHEN next_action_at IS NULL THEN 0 ELSE 1 END, COALESCE(next_action_at,updated_at), updated_at",
@@ -5302,6 +5335,15 @@ export class WorkOrchestrationStore {
     nodeId: string;
     body: string;
     actor: WorkEventActor;
+    metadata?: {
+      kind?: "comment" | "finding" | "rework_request" | "rework_link" | "verification_failure" | "review_rework";
+      targetNodeId?: string | null;
+      targetCapability?: string | null;
+      sourceNodeId?: string | null;
+      sourceCardId?: string | null;
+      causeFindingRef?: string | null;
+      nodeExecutionId?: string | null;
+    };
     now?: number;
   }): WorkEventRecord {
     const workItemId = requiredText(input.workItemId, 100);
@@ -5310,13 +5352,14 @@ export class WorkOrchestrationStore {
     const actorId = requiredText(input.actor.id ?? "", 200);
     const actorSource = requiredText(input.actor.source ?? "", 100);
     const now = input.now ?? Date.now();
+    const allowedActorKinds = new Set<WorkActorKind>(["human", "agent", "system"]);
     if (
       !workItemId ||
       !nodeId ||
       !body ||
       !actorId ||
       !actorSource ||
-      input.actor.kind !== "human" ||
+      !allowedActorKinds.has(input.actor.kind) ||
       !Number.isSafeInteger(input.dagRevision) ||
       input.dagRevision < 1 ||
       !Number.isFinite(now)
@@ -5327,31 +5370,38 @@ export class WorkOrchestrationStore {
     if (work.currentDagRevision !== input.dagRevision) throw new Error("STALE_DAG_CARD_REVISION");
     const revision = this.getDagRevision(workItemId, input.dagRevision);
     if (!revision.graph.nodes.some((node) => node.id === nodeId)) throw new Error("DAG_CARD_NODE_NOT_FOUND");
+    const originRevision =
+      this.listDagRevisions(workItemId).find(
+        (item) => item.revision <= input.dagRevision && item.graph.nodes.some((node) => node.id === nodeId),
+      )?.revision ?? input.dagRevision;
+    const cardId = `${workItemId}/${originRevision}/${nodeId}`;
+    const metadata = input.metadata
+      ? {
+          ...(input.metadata.kind ? { kind: input.metadata.kind } : {}),
+          ...(input.metadata.targetNodeId ? { targetNodeId: input.metadata.targetNodeId.slice(0, 200) } : {}),
+          ...(input.metadata.targetCapability
+            ? { targetCapability: input.metadata.targetCapability.slice(0, 100) }
+            : {}),
+          ...(input.metadata.sourceNodeId ? { sourceNodeId: input.metadata.sourceNodeId.slice(0, 200) } : {}),
+          ...(input.metadata.sourceCardId ? { sourceCardId: input.metadata.sourceCardId.slice(0, 400) } : {}),
+          ...(input.metadata.causeFindingRef ? { causeFindingRef: input.metadata.causeFindingRef.slice(0, 400) } : {}),
+          ...(input.metadata.nodeExecutionId ? { nodeExecutionId: input.metadata.nodeExecutionId.slice(0, 200) } : {}),
+        }
+      : {};
     const eventId = this.event(
       workItemId,
       work.activeWorkAttemptId,
       "dag.card_comment_added",
       JSON.stringify({
         dagRevision: input.dagRevision,
-        cardOriginRevision:
-          this.listDagRevisions(workItemId).find(
-            (revision) =>
-              revision.revision <= input.dagRevision && revision.graph.nodes.some((node) => node.id === nodeId),
-          )?.revision ?? input.dagRevision,
+        cardOriginRevision: originRevision,
         nodeId,
-        cardId:
-          workItemId +
-          "/" +
-          (this.listDagRevisions(workItemId).find(
-            (revision) =>
-              revision.revision <= input.dagRevision && revision.graph.nodes.some((node) => node.id === nodeId),
-          )?.revision ?? input.dagRevision) +
-          "/" +
-          nodeId,
+        cardId,
         body,
+        ...metadata,
       }),
       now,
-      { kind: "human", id: actorId, source: actorSource },
+      { kind: input.actor.kind, id: actorId, source: actorSource },
     );
     const row = this.db
       .prepare(
@@ -5359,6 +5409,10 @@ export class WorkOrchestrationStore {
       )
       .get(eventId) as Row | undefined;
     if (!row) throw new Error("DAG_CARD_COMMENT_WRITE_FAILED");
+    return this.fromWorkEventRow(row);
+  }
+
+  private fromWorkEventRow(row: Row): WorkEventRecord {
     return {
       eventId: Number(row.event_id),
       workItemId: String(row.work_item_id),
@@ -5372,6 +5426,220 @@ export class WorkOrchestrationStore {
       interventionRef: row.intervention_ref == null ? null : String(row.intervention_ref),
       createdAt: Number(row.created_at),
     };
+  }
+
+  listWorkDagCardComments(workItemId: string, limit = 50): WorkEventRecord[] {
+    const normalizedWorkItemId = requiredText(workItemId, 100);
+    if (!normalizedWorkItemId) throw new Error("INVALID_DAG_CARD_COMMENT_QUERY");
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        "SELECT event_id,work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at FROM work_events WHERE work_item_id=? AND event_type='dag.card_comment_added' ORDER BY event_id DESC LIMIT ?",
+      )
+      .all(normalizedWorkItemId, safeLimit) as Row[];
+    return rows.map((row) => this.fromWorkEventRow(row)).reverse();
+  }
+
+  listDagCardReworkRequests(workItemId: string, limit = 20): WorkEventRecord[] {
+    const normalizedWorkItemId = requiredText(workItemId, 100);
+    if (!normalizedWorkItemId) throw new Error("INVALID_DAG_CARD_REWORK");
+    const safeLimit = Math.max(1, Math.min(100, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        "SELECT event_id,work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at FROM work_events WHERE work_item_id=? AND event_type='dag.card_rework_requested' ORDER BY event_id DESC LIMIT ?",
+      )
+      .all(normalizedWorkItemId, safeLimit) as Row[];
+    return rows.map((row) => this.fromWorkEventRow(row)).reverse();
+  }
+
+  requestDagCardRework(input: {
+    workItemId: string;
+    expectedDagRevision: number;
+    sourceNodeId: string;
+    targetNodeId?: string | null;
+    targetCapability?: "repair" | "analysis" | "code_change";
+    reason: string;
+    evidenceSummary?: string | null;
+    actor: WorkEventActor;
+    now?: number;
+  }): {
+    comment: WorkEventRecord;
+    reworkEvent: WorkEventRecord;
+    replanRequest: WorkDagReplanRequestRecord;
+  } {
+    const workItemId = requiredText(input.workItemId, 100);
+    const sourceNodeId = requiredText(input.sourceNodeId, 200);
+    const targetNodeId = input.targetNodeId ? requiredText(input.targetNodeId, 200) : null;
+    const targetCapability = input.targetCapability ?? "repair";
+    const reason = requiredText(input.reason, 2_000);
+    const evidenceSummary =
+      input.evidenceSummary == null || input.evidenceSummary.trim() === ""
+        ? null
+        : requiredText(input.evidenceSummary, 4_000);
+    const actorId = requiredText(input.actor.id ?? "", 200);
+    const actorSource = requiredText(input.actor.source ?? "", 100);
+    const now = input.now ?? Date.now();
+    if (
+      !workItemId ||
+      !sourceNodeId ||
+      (input.targetNodeId !== undefined && input.targetNodeId !== null && input.targetNodeId !== "" && !targetNodeId) ||
+      !["repair", "analysis", "code_change"].includes(targetCapability) ||
+      !reason ||
+      (input.evidenceSummary !== undefined &&
+        input.evidenceSummary !== null &&
+        input.evidenceSummary.trim() !== "" &&
+        !evidenceSummary) ||
+      !actorId ||
+      !actorSource ||
+      (input.actor.kind !== "human" && input.actor.kind !== "agent") ||
+      !Number.isSafeInteger(input.expectedDagRevision) ||
+      input.expectedDagRevision < 1 ||
+      !Number.isFinite(now)
+    ) {
+      throw new Error("INVALID_DAG_CARD_REWORK");
+    }
+
+    const work = this.getWorkInternal(workItemId);
+    if (TERMINAL_WORK_STATUSES.has(work.status)) throw new Error("WORK_ALREADY_TERMINAL");
+    if (work.orchestrationEngine !== "dynamic-dag") throw new Error("WORK_REPLAN_REQUIRES_DYNAMIC_DAG");
+    if (work.currentDagRevision !== input.expectedDagRevision) throw new Error("STALE_DAG_REVISION");
+
+    const revisions = this.listDagRevisions(workItemId);
+    const currentRevision = revisions.find((rev) => rev.revision === input.expectedDagRevision);
+    if (!currentRevision || !currentRevision.graph.nodes.some((node) => node.id === sourceNodeId)) {
+      throw new Error("DAG_CARD_NODE_NOT_FOUND");
+    }
+    if (targetNodeId && !revisions.some((rev) => rev.graph.nodes.some((node) => node.id === targetNodeId))) {
+      throw new Error("DAG_CARD_NODE_NOT_FOUND");
+    }
+
+    const sourceOriginRevision =
+      revisions.find(
+        (rev) => rev.revision <= input.expectedDagRevision && rev.graph.nodes.some((node) => node.id === sourceNodeId),
+      )?.revision ?? input.expectedDagRevision;
+    const sourceCardId = `${workItemId}/${sourceOriginRevision}/${sourceNodeId}`;
+
+    const attemptReworks = (
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM work_attempts WHERE work_item_id=? AND reason IN ('human_rework','review_rework')",
+        )
+        .get(workItemId) as { n?: number }
+    ).n;
+    const cardReworks = (
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM work_events WHERE work_item_id=? AND event_type='dag.card_rework_requested'",
+        )
+        .get(workItemId) as { n?: number }
+    ).n;
+    const totalReworks = Number(attemptReworks ?? 0) + Number(cardReworks ?? 0);
+    if (totalReworks >= work.policyContextSeed.limits.maxReworks) {
+      throw new Error("WORK_REWORK_LIMIT_REACHED");
+    }
+
+    const prefix = input.actor.kind === "agent" ? "node_rework" : "card_rework";
+    const replanReason =
+      `${prefix}@${input.expectedDagRevision}|${targetCapability}|${encodeURIComponent(sourceNodeId)}: ${reason}`.slice(
+        0,
+        2_000,
+      );
+    const commentLines = [
+      `请求返工（${targetCapability}${targetNodeId ? ` → ${targetNodeId}` : ""}）：${reason}`,
+      ...(evidenceSummary ? [`证据摘要：${evidenceSummary}`] : []),
+    ];
+    const commentBody = commentLines.join("\n").slice(0, 4_000);
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const pending = this.db
+        .prepare("SELECT request_id FROM work_dag_replan_requests WHERE work_item_id=? AND state='pending' LIMIT 1")
+        .get(workItemId) as Row | undefined;
+      if (pending) throw new Error("WORK_REPLAN_ALREADY_PENDING");
+
+      const commentEventId = this.event(
+        workItemId,
+        work.activeWorkAttemptId,
+        "dag.card_comment_added",
+        JSON.stringify({
+          dagRevision: input.expectedDagRevision,
+          cardOriginRevision: sourceOriginRevision,
+          nodeId: sourceNodeId,
+          cardId: sourceCardId,
+          body: commentBody,
+          kind: "rework_request",
+          sourceNodeId,
+          sourceCardId,
+          targetCapability,
+          ...(targetNodeId ? { targetNodeId } : {}),
+        }),
+        now,
+        { kind: input.actor.kind, id: actorId, source: actorSource },
+      );
+
+      const reworkEventId = this.event(
+        workItemId,
+        work.activeWorkAttemptId,
+        "dag.card_rework_requested",
+        JSON.stringify({
+          dagRevision: input.expectedDagRevision,
+          sourceNodeId,
+          sourceCardId,
+          ...(targetNodeId ? { targetNodeId } : {}),
+          targetCapability,
+          reason,
+          ...(evidenceSummary ? { evidenceSummary } : {}),
+          requestedByKind: input.actor.kind,
+        }),
+        now,
+        { kind: input.actor.kind, id: actorId, source: actorSource },
+        input.actor.kind === "human" ? { kind: "rework", ref: sourceCardId } : undefined,
+      );
+
+      const requestId = randomUUID();
+      this.db
+        .prepare(
+          "INSERT INTO work_dag_replan_requests(request_id,work_item_id,requested_by,reason,deployment_id,state,proposal_id,created_at,consumed_at) VALUES(?,?,?,?,?,'pending',NULL,?,NULL)",
+        )
+        .run(requestId, workItemId, actorId, replanReason, null, now);
+      this.event(
+        workItemId,
+        work.activeWorkAttemptId,
+        "dag.replan_requested",
+        JSON.stringify({ requestId, requestedBy: actorId, reason: replanReason }),
+        now,
+        { kind: input.actor.kind, id: actorId, source: actorSource },
+      );
+      this.db
+        .prepare(
+          "UPDATE work_items SET next_action_at=?,state_revision=state_revision+1,updated_at=? WHERE work_item_id=?",
+        )
+        .run(now, now, workItemId);
+
+      const commentRow = this.db
+        .prepare(
+          "SELECT event_id,work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at FROM work_events WHERE event_id=?",
+        )
+        .get(commentEventId) as Row;
+      const reworkRow = this.db
+        .prepare(
+          "SELECT event_id,work_item_id,work_attempt_id,event_type,details,actor_kind,actor_id,actor_source,intervention_kind,intervention_ref,created_at FROM work_events WHERE event_id=?",
+        )
+        .get(reworkEventId) as Row;
+      const requestRow = this.db
+        .prepare("SELECT * FROM work_dag_replan_requests WHERE request_id=?")
+        .get(requestId) as Row;
+
+      this.db.exec("COMMIT");
+      return {
+        comment: this.fromWorkEventRow(commentRow),
+        reworkEvent: this.fromWorkEventRow(reworkRow),
+        replanRequest: this.fromDagReplanRequestRow(requestRow),
+      };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   listDagCardComments(workItemId: string, dagRevision: number, nodeId: string): WorkEventRecord[] {
@@ -6761,16 +7029,29 @@ export class WorkOrchestrationStore {
       });
       const validationCodes: string[] = [];
       if (current.orchestrationEngine !== "dynamic-dag") validationCodes.push("PLAN_DYNAMIC_DAG_NOT_ENABLED");
-      const isReworkPlan = reasonCode === "review_rework" || current.status === "rework";
-      const requiresWorkspaceRepair = obligations.some(
-        (obligation) =>
-          (obligation.condition.kind === "fact" &&
-            obligation.condition.key === "workspace.changed" &&
-            obligation.condition.equals === true) ||
-          (obligation.satisfaction.kind === "fact" &&
-            obligation.satisfaction.key === "workspace.changed" &&
-            obligation.satisfaction.equals === true),
-      );
+      const pendingReplanRow = this.db
+        .prepare(
+          "SELECT reason FROM work_dag_replan_requests WHERE work_item_id=? AND state='pending' ORDER BY created_at DESC LIMIT 1",
+        )
+        .get(input.workItemId) as { reason?: string } | undefined;
+      const pendingCardRework = pendingReplanRow?.reason ? parseCardReworkReplanReason(pendingReplanRow.reason) : null;
+      const isReworkPlan =
+        reasonCode === "review_rework" ||
+        reasonCode === "node_rework" ||
+        current.status === "rework" ||
+        Boolean(pendingCardRework);
+      const allowsNonMutatingReworkAgent = pendingCardRework?.targetCapability === "analysis";
+      const requiresWorkspaceRepair =
+        !allowsNonMutatingReworkAgent &&
+        obligations.some(
+          (obligation) =>
+            (obligation.condition.kind === "fact" &&
+              obligation.condition.key === "workspace.changed" &&
+              obligation.condition.equals === true) ||
+            (obligation.satisfaction.kind === "fact" &&
+              obligation.satisfaction.key === "workspace.changed" &&
+              obligation.satisfaction.equals === true),
+        );
       // A review-rework Attempt must own a fresh Agent execution/result before its
       // verification/review/publication nodes can bind to that Attempt's workspace.
       if (
@@ -6846,6 +7127,39 @@ export class WorkOrchestrationStore {
         ) {
           validationCodes.push("PLAN_RUNNING_NODE_SUPERSESSION");
         }
+      }
+      const newMutatingAgentNodes = input.graph.nodes.filter(
+        (node) => node.kind === "agent" && node.mutates && !previousNodes.has(node.id),
+      );
+      if (isReworkPlan && newMutatingAgentNodes.length > 0) {
+        const adjacency = new Map<string, string[]>();
+        for (const edge of input.graph.edges) {
+          const list = adjacency.get(edge.from) ?? [];
+          list.push(edge.to);
+          adjacency.set(edge.from, list);
+        }
+        const startIds = newMutatingAgentNodes.map((node) => node.id);
+        const reachable = new Set<string>(startIds);
+        const queue = [...startIds];
+        while (queue.length > 0) {
+          const from = queue.shift()!;
+          for (const next of adjacency.get(from) ?? []) {
+            if (!reachable.has(next)) {
+              reachable.add(next);
+              queue.push(next);
+            }
+          }
+        }
+        const staleDownstreamKinds = new Set(["publication", "change_request", "approval"]);
+        const mutatingResources = new Set(newMutatingAgentNodes.map((node) => node.resource ?? "workspace"));
+        const hasStaleDownstream = input.graph.nodes.some((node) => {
+          if (!staleDownstreamKinds.has(node.kind)) return false;
+          if (node.resource !== null && !mutatingResources.has(node.resource)) return false;
+          if (reachable.has(node.id)) return false;
+          const execution = latestExecution.get(node.id);
+          return !execution || (execution.state as string) === "pending";
+        });
+        if (hasStaleDownstream) validationCodes.push("PLAN_STALE_DOWNSTREAM_AFTER_REWORK");
       }
       const uniqueCodes = [...new Set(validationCodes)];
       if (uniqueCodes.length > 0) return finish("rejected", uniqueCodes, null);
@@ -6948,17 +7262,45 @@ export class WorkOrchestrationStore {
         .prepare("SELECT * FROM work_dag_card_lineage WHERE work_item_id=? AND status IN ('active','retained')")
         .all(input.workItemId) as Row[];
       const priorLineageByNode = new Map(priorLineageRows.map((row) => [String(row.node_id), row]));
-      const reworkOriginCardId =
-        reasonCode === "review_rework"
-          ? ((priorLineageRows.find((row) => previousNodes.get(String(row.node_id))?.kind === "review")?.card_id as
-              string | undefined) ??
-            (priorLineageRows.find((row) => !proposedNodes.has(String(row.node_id)))?.card_id as string | undefined) ??
-            null)
-          : null;
-      const reworkCauseRef =
-        reasonCode === "review_rework" && current.currentDagRevision > 0
-          ? `review_rework:r${current.currentDagRevision}`
-          : null;
+      let reworkOriginRow: Row | undefined;
+      let reworkCauseRef: string | null = null;
+      if (reasonCode === "review_rework") {
+        reworkOriginRow =
+          priorLineageRows.find((row) => previousNodes.get(String(row.node_id))?.kind === "review") ??
+          priorLineageRows.find((row) => !proposedNodes.has(String(row.node_id)));
+        reworkCauseRef = current.currentDagRevision > 0 ? `review_rework:r${current.currentDagRevision}` : null;
+      } else if (reasonCode === "verification_failure") {
+        const failedVerificationRow = this.db
+          .prepare(
+            "SELECT node_id FROM work_dag_executions WHERE work_item_id=? AND created_dag_revision=? AND state='failed' ORDER BY updated_at DESC, generation DESC",
+          )
+          .all(input.workItemId, current.currentDagRevision)
+          .find((execRow) => previousNodes.get(String((execRow as Row).node_id))?.kind === "verification") as
+          Row | undefined;
+        const failedNodeId = failedVerificationRow ? String(failedVerificationRow.node_id) : undefined;
+        reworkOriginRow =
+          (failedNodeId ? priorLineageByNode.get(failedNodeId) : undefined) ??
+          priorLineageRows.find((row) => previousNodes.get(String(row.node_id))?.kind === "verification");
+        if (reworkOriginRow && current.currentDagRevision > 0) {
+          reworkCauseRef = `verification_failure:r${current.currentDagRevision}:${String(reworkOriginRow.node_id)}`;
+        }
+      } else if ((reasonCode === "node_rework" || reasonCode === "manual") && pendingCardRework) {
+        const reworkKind = pendingCardRework.kind;
+        const sourceNodeId = pendingCardRework.sourceNodeId;
+        reworkOriginRow =
+          priorLineageByNode.get(sourceNodeId) ??
+          (this.db
+            .prepare(
+              "SELECT * FROM work_dag_card_lineage WHERE work_item_id=? AND node_id=? ORDER BY latest_dag_revision DESC LIMIT 1",
+            )
+            .get(input.workItemId, sourceNodeId) as Row | undefined);
+        if (reworkOriginRow && current.currentDagRevision > 0) {
+          reworkCauseRef = `${reworkKind}:r${current.currentDagRevision}:${sourceNodeId}`;
+        }
+      }
+      const reworkOriginCardId = reworkOriginRow ? String(reworkOriginRow.card_id) : null;
+      const reworkOriginNodeId = reworkOriginRow ? String(reworkOriginRow.node_id) : null;
+      const reworkOriginRevision = reworkOriginRow ? Number(reworkOriginRow.origin_dag_revision) : null;
 
       for (const [priorNodeId, priorRow] of priorLineageByNode) {
         if (proposedNodes.has(priorNodeId)) {
@@ -6993,6 +7335,59 @@ export class WorkOrchestrationStore {
             now,
             now,
           );
+        if (
+          node.kind === "agent" &&
+          reworkOriginCardId &&
+          reworkOriginNodeId &&
+          reworkOriginRevision !== null &&
+          reworkCauseRef
+        ) {
+          const reworkActor: WorkEventActor = {
+            kind: "system",
+            id: "dag-rework",
+            source: "work_dag_runtime",
+          };
+          this.event(
+            input.workItemId,
+            current.activeWorkAttemptId,
+            "dag.card_comment_added",
+            JSON.stringify({
+              dagRevision: nextRevision,
+              cardOriginRevision: reworkOriginRevision,
+              nodeId: reworkOriginNodeId,
+              cardId: reworkOriginCardId,
+              body: `已生成返工节点 ${node.id}（${node.capability} · r${nextRevision}），来源：${reworkCauseRef}`,
+              kind: "rework_link",
+              sourceNodeId: reworkOriginNodeId,
+              sourceCardId: reworkOriginCardId,
+              targetNodeId: node.id,
+              targetCapability: node.capability,
+              causeFindingRef: reworkCauseRef,
+            }),
+            now,
+            reworkActor,
+          );
+          this.event(
+            input.workItemId,
+            current.activeWorkAttemptId,
+            "dag.card_comment_added",
+            JSON.stringify({
+              dagRevision: nextRevision,
+              cardOriginRevision: nextRevision,
+              nodeId: node.id,
+              cardId,
+              body: `本返工节点由 ${reworkOriginNodeId}（r${reworkOriginRevision}）触发，原因：${reworkCauseRef}`,
+              kind: "rework_link",
+              sourceNodeId: reworkOriginNodeId,
+              sourceCardId: reworkOriginCardId,
+              targetNodeId: node.id,
+              targetCapability: node.capability,
+              causeFindingRef: reworkCauseRef,
+            }),
+            now,
+            reworkActor,
+          );
+        }
       }
 
       const changed = this.db
