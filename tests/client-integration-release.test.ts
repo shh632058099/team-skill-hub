@@ -14,10 +14,18 @@ test("loads canonical client integration release metadata", async () => {
   assert.ok(release.hookSchemaVersion > 0);
 });
 
-test("client integration v26 includes broader explicit expert delegation intent", async () => {
+test("client integration v27 documents platform requirement predicates and retry guidance", async () => {
   const release = await loadClientIntegrationRelease();
-  assert.equal(release.version, 26);
+  assert.equal(release.version, 27);
   assert.equal(release.hookRuntimeVersion, "1.5.7");
+  for (const relative of [
+    "../client-integration/templates/claude-guidance.md",
+    "../client-integration/templates/codex-guidance.md",
+  ]) {
+    const guidance = await readFile(new URL(relative, import.meta.url), "utf8");
+    assert.match(guidance, /WORK_REQUIREMENT_UNPRODUCIBLE_PREDICATE/);
+    assert.match(guidance, /supportedPredicates/);
+  }
 });
 test("Windows Work hooks force UTF-8 stdin and stdout before parsing JSON", async () => {
   for (const relative of ["../scripts/claude/expert-session-hook.ps1", "../scripts/codex/expert-session-hook.ps1"]) {
