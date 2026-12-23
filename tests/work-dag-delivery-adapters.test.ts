@@ -723,6 +723,7 @@ test("repo-b change-request retry never reuses repo-a publication or MR", async 
     const result = await adapter.reconcile!(context);
     assert.equal(result?.status, "succeeded");
     assert.equal(result?.artifacts?.[0]?.artifactId, "change-request:github:22");
+    assert.equal(result?.artifacts?.[0]?.subjectRevision, subjectB);
     assert.equal(result?.artifacts?.[0]?.resourceIdentity, "repo:repo-b");
     assert.deepEqual(requestLookups, ["pub-b"]);
   } finally {

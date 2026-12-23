@@ -470,6 +470,58 @@ test("127f7e47: MCP rejects noncanonical lifecycle aliases with WORK_REQUIREMENT
       );
     }
 
+    await assert.rejects(
+      () =>
+        callMcp(mcpUrl, apiKey, 2000, "submit_work", {
+          title: "Unproducible custom predicates",
+          description: "Should return repair suggestions instead of creating a blocked WorkItem",
+          idempotencyKey: "dag-control-unproducible-predicates",
+          routingMode: "explicit",
+          expertId: "noop",
+          repositoryId: "repo",
+          deploymentId: "dep",
+          requirements: [
+            {
+              id: "tests.unit",
+              strength: "required",
+              condition: { kind: "always" },
+              satisfaction: { kind: "fact", key: "tests.unit.completed", equals: true },
+            },
+            {
+              id: "review.cpp",
+              strength: "required",
+              condition: { kind: "always" },
+              satisfaction: { kind: "fact", key: "review.cpp_compatibility.complete", equals: true },
+            },
+            {
+              id: "mr",
+              strength: "required",
+              condition: { kind: "always" },
+              satisfaction: { kind: "artifact", type: "merge-request" },
+            },
+            {
+              id: "unit-ev",
+              strength: "required",
+              condition: { kind: "always" },
+              satisfaction: { kind: "evidence", type: "unit-test-results" },
+            },
+          ],
+        }),
+      (err: Error) => {
+        assert.match(err.message, /WORK_REQUIREMENT_UNPRODUCIBLE_PREDICATE/);
+        const payload = JSON.parse(err.message.replace(/^WORK_REQUIREMENT_UNPRODUCIBLE_PREDICATE:\s*/, ""));
+        assert.equal(payload.invalidRequirements.length, 4);
+        assert.ok(payload.supportedPredicates.facts.includes("review.accepted"));
+        assert.ok(payload.supportedPredicates.facts.includes("change_request.created"));
+        assert.ok(payload.supportedPredicates.evidence.includes("unit_test"));
+        assert.match(payload.invalidRequirements[0].suggestion, /unit_test/);
+        assert.match(payload.invalidRequirements[1].suggestion, /review\.accepted/);
+        assert.match(payload.invalidRequirements[2].suggestion, /change_request\.created/);
+        assert.match(payload.invalidRequirements[3].suggestion, /unit_test/);
+        return true;
+      },
+    );
+
     const initialRequirements = [
       {
         id: "user:ctest",

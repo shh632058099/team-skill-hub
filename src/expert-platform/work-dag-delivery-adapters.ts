@@ -381,7 +381,7 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
           artifactId: "change-request:" + request.provider + ":" + request.externalId,
           type: "change_request",
           ref: request.url!,
-          subjectRevision: "publication:" + publication.publicationId + ":" + publication.commitSha,
+          subjectRevision: publication.sourceSubjectRevision,
           resourceIdentity: target.resourceKey,
         },
       ],
