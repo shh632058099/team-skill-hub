@@ -339,3 +339,47 @@ test("planner HTTP client aborts promptly during retry backoff", async () => {
   await assert.rejects(() => model.complete({ system: "system", payload: {} }, controller.signal), /CANCELLED_BY_TEST/);
   assert.equal(attempts, 1);
 });
+
+test("planner factory applies EXPERT_WORK_DAG_PLANNER_MODEL_OVERRIDE_JSON over Deployment modelConfig", async () => {
+  let seenModel = "";
+  const factory = createWorkDagPlannerFactory(
+    {
+      EXPERT_MODEL_ENV_NAMES: "ANTHROPIC_AUTH_TOKEN",
+      EXPERT_MODEL_CREDENTIAL_REFS_JSON: '{"bst-router":"ANTHROPIC_AUTH_TOKEN"}',
+      ANTHROPIC_AUTH_TOKEN: "override-secret",
+      EXPERT_WORK_DAG_PLANNER_MODEL_OVERRIDE_JSON: JSON.stringify({
+        providerId: "bst",
+        model: "gpt-6.1-terra",
+        baseUrl: "https://route.briancs.shop/v1",
+        wireApi: "anthropic-messages",
+        credentialRef: "bst-router",
+        allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"],
+      }),
+    },
+    () => ({
+      deploymentId: "ota-claude-write-acceptance",
+      deploymentConfigVersion: 4,
+      modelConfig: {
+        providerId: "bst",
+        model: "gpt-6-luna",
+        baseUrl: "https://route.briancs.shop/v1",
+        wireApi: "anthropic-messages",
+        credentialRef: "bst-router",
+        allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"],
+      },
+    }),
+    async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      seenModel = body.model;
+      return new Response(JSON.stringify({ content: [{ type: "text", text: '{"nodes":[],"edges":[]}' }] }), {
+        status: 200,
+      });
+    },
+  );
+  const planner = factory.create({ work: { workItemId: "w-override" } as never, policyContext: {} as never });
+  assert.equal(planner.identity, "llm:bst:gpt-6.1-terra");
+  assert.match(planner.version, /^ota-claude-write-acceptance@4:/);
+  const model = (planner as unknown as { model: HttpWorkDagPlannerModel }).model;
+  await model.complete({ system: "system", payload: {} });
+  assert.equal(seenModel, "gpt-6.1-terra");
+});

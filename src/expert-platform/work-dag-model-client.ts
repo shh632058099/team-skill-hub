@@ -313,6 +313,20 @@ export function createWorkDagPlannerFactory(
 ): WorkDagPlannerFactory & { timeoutMs: number } {
   const allowedEnvNames = parseExpertModelEnvNames(env.EXPERT_MODEL_ENV_NAMES);
   const credentialEnvNames = parseExpertModelCredentialEnvNames(env.EXPERT_MODEL_CREDENTIAL_REFS_JSON, allowedEnvNames);
+  const rawOverride = env.EXPERT_WORK_DAG_PLANNER_MODEL_OVERRIDE_JSON?.trim();
+  let overrideModelConfig: ExpertModelConfig | null = null;
+  if (rawOverride) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawOverride);
+    } catch {
+      throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
+    }
+    if (!validModelConfig(parsed as ExpertModelConfig)) {
+      throw new Error("INVALID_WORK_DAG_PLANNER_CONFIG");
+    }
+    overrideModelConfig = parsed as ExpertModelConfig;
+  }
   const rawTimeout = env.EXPERT_WORK_DAG_PLANNER_TIMEOUT_MS?.trim();
   const timeoutMs = rawTimeout ? Number(rawTimeout) : 30_000;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 10 * 60_000) {
@@ -322,11 +336,12 @@ export function createWorkDagPlannerFactory(
     timeoutMs,
     create(input) {
       const selected = resolveModelConfig(input);
+      const effectiveModelConfig = overrideModelConfig ?? selected.modelConfig;
       if (
         !selected.deploymentId ||
         !Number.isSafeInteger(selected.deploymentConfigVersion) ||
         selected.deploymentConfigVersion < 1 ||
-        !validModelConfig(selected.modelConfig)
+        !validModelConfig(effectiveModelConfig)
       ) {
         throw new Error("PLANNER_MODEL_CONFIG_MISSING");
       }
@@ -335,25 +350,25 @@ export function createWorkDagPlannerFactory(
           JSON.stringify({
             deploymentId: selected.deploymentId,
             deploymentConfigVersion: selected.deploymentConfigVersion,
-            providerId: selected.modelConfig.providerId,
-            model: selected.modelConfig.model,
-            baseUrl: selected.modelConfig.baseUrl,
-            wireApi: selected.modelConfig.wireApi,
-            credentialRef: selected.modelConfig.credentialRef ?? null,
-            allowedEnvNames: selected.modelConfig.allowedEnvNames,
+            providerId: effectiveModelConfig.providerId,
+            model: effectiveModelConfig.model,
+            baseUrl: effectiveModelConfig.baseUrl,
+            wireApi: effectiveModelConfig.wireApi,
+            credentialRef: effectiveModelConfig.credentialRef ?? null,
+            allowedEnvNames: effectiveModelConfig.allowedEnvNames,
           }),
         )
         .digest("hex")
         .slice(0, 16);
       return new WorkDagJsonPlanner(
         new HttpWorkDagPlannerModel({
-          config: selected.modelConfig,
+          config: effectiveModelConfig,
           credentialEnvNames,
           allowedEnvNames,
           env,
           fetchImpl,
         }),
-        "llm:" + selected.modelConfig.providerId + ":" + selected.modelConfig.model,
+        "llm:" + effectiveModelConfig.providerId + ":" + effectiveModelConfig.model,
         selected.deploymentId + "@" + selected.deploymentConfigVersion + ":" + fingerprint,
       );
     },
