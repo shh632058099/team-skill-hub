@@ -2,6 +2,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { normalizeVerificationPolicy, type VerificationPolicyStep } from "./verification-policy.js";
+import { resolveRuntimeProfilePolicy } from "./runtime-profile-policy.js";
 
 export interface ExpertModelConfig {
   providerId: string;
@@ -359,7 +360,9 @@ export class ExpertStore {
     if (
       !deployment.id.trim() ||
       !deployment.expertId.trim() ||
-      ((deployment.repositories ?? []).length === 0 && deployment.repositoryIds.length === 0) ||
+      ((deployment.repositories ?? []).length === 0 &&
+        deployment.repositoryIds.length === 0 &&
+        resolveRuntimeProfilePolicy(deployment.runtimeProfile)?.workspaceAccess !== "read-only") ||
       deployment.repositoryIds.some((item) => !item.trim()) ||
       (deployment.repositories ?? []).some(
         (repo) =>

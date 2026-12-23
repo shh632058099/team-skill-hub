@@ -882,7 +882,9 @@ export class ExpertTaskStore {
       const row = expertId
         ? (this.db
             .prepare(
-              `SELECT * FROM expert_tasks AS t WHERE expert_id=? AND (status='queued' OR (status='running' AND lease_until < ?))
+              `SELECT * FROM expert_tasks AS t
+                WHERE (expert_id=? OR (t.source_client IN ('work_dag_shared_review','work_orchestrator_shared_review') AND t.required_worker_id=?))
+                AND (status='queued' OR (status='running' AND lease_until < ?))
                 AND (t.required_worker_id IS NULL OR t.required_worker_id=?)
                 AND (t.excluded_worker_id IS NULL OR t.excluded_worker_id<>?)
                 ${compatibilitySql}
@@ -893,7 +895,7 @@ export class ExpertTaskStore {
                     AND earlier.expert_id=t.expert_id AND earlier.status IN ('queued','running'))
                 ORDER BY t.rowid LIMIT 1`,
             )
-            .get(expertId, now, workerId, workerId, ...compatibilityArgs) as Row | undefined)
+            .get(expertId, workerId, now, workerId, workerId, ...compatibilityArgs) as Row | undefined)
         : (this.db
             .prepare(
               `SELECT * FROM expert_tasks AS t WHERE (status='queued' OR (status='running' AND lease_until < ?))

@@ -1330,3 +1330,108 @@ test("review rework creates a new review_rework WorkAttempt on the next Agent no
     rmSync(f.dir, { recursive: true, force: true });
   }
 });
+
+test("global shared Reviewer inherits WorkItem principal, repository, and read-only workspace without per-user/repo allowlists", async () => {
+  const f = fixture();
+  try {
+    f.experts.putDefinition({
+      id: "global-reviewer",
+      displayName: "Global Reviewer",
+      capabilities: ["review"],
+      keywords: ["review"],
+      active: true,
+    });
+    const modelConfig = {
+      providerId: "test-router",
+      model: "reviewer-model",
+      baseUrl: "https://example.com/v1",
+      wireApi: "responses" as const,
+      allowedEnvNames: ["OPENAI_API_KEY"],
+    };
+    f.experts.putDeployment({
+      id: "global-auto-reviewer",
+      expertId: "global-reviewer",
+      principals: [],
+      repositoryIds: [],
+      runtimeProfile: "codex-readonly",
+      executor: { backend: "codex", modelConfig },
+      active: true,
+    });
+    f.works.putSharedReviewerConfig({
+      enabled: true,
+      deploymentId: "global-auto-reviewer",
+      maxReworkAttempts: 3,
+    });
+    installReview(f.works, f.workId);
+    const scheduler = new WorkDagScheduler(f.works, createExpertTaskDagAdapters(f.works, f.tasks, f.dispatch));
+    assert.equal(await scheduler.runOne(f.workId, "alice", "team", "hub", 30), true);
+    const execution = f.works.listDagExecutions(f.workId).find((item) => item.nodeId === "review")!;
+    const reviewTask = f.tasks.getByIdempotency("alice", "team", "dag:" + execution.idempotencyKey)!;
+    assert.equal(reviewTask.expertId, "global-reviewer");
+    assert.equal(reviewTask.deploymentId, "global-auto-reviewer");
+    assert.equal(reviewTask.repositoryId, "repo");
+    assert.equal(reviewTask.sourceClient, "work_dag_shared_review");
+    const ws = f.works.getWorkspaceForResource(f.attemptId, "workspace")!;
+    assert.equal(reviewTask.workspaceKey, ws.workspaceKey);
+    assert.equal(reviewTask.deploymentSnapshot?.runtimeProfile, "codex-readonly");
+    assert.equal(reviewTask.deploymentSnapshot?.repository?.id, "repo");
+
+    // Non-read-only shared Reviewer deployment fails closed.
+    f.experts.putDeployment({
+      id: "global-write-reviewer",
+      expertId: "global-reviewer",
+      principals: [],
+      repositoryIds: ["other-repo"],
+      runtimeProfile: "codex-write",
+      executor: { backend: "codex", modelConfig },
+      active: true,
+    });
+    assert.throws(
+      () =>
+        f.dispatch.resolveForSharedReviewer(
+          { principalId: "alice", scope: "team", problem: "review", repositoryId: "repo" },
+          "global-write-reviewer",
+          { id: "repo", url: "https://example.com/repo.git", branch: "main" },
+        ),
+      /RUNTIME_PROFILE_MISMATCH/,
+    );
+    // Inactive shared Reviewer deployment fails closed.
+    f.experts.putDeployment({
+      id: "global-inactive-reviewer",
+      expertId: "global-reviewer",
+      principals: [],
+      repositoryIds: [],
+      runtimeProfile: "codex-readonly",
+      executor: { backend: "codex", modelConfig },
+      active: false,
+    });
+    assert.throws(
+      () =>
+        f.dispatch.resolveForSharedReviewer(
+          { principalId: "alice", scope: "team", problem: "review", repositoryId: "repo" },
+          "global-inactive-reviewer",
+          { id: "repo", url: "https://example.com/repo.git", branch: "main" },
+        ),
+      /DEPLOYMENT_FORBIDDEN/,
+    );
+
+    // Pinned shared Reviewer task can be claimed by its owner Worker regardless of Worker EXPERT_ID.
+    f.tasks.requireWorker(reviewTask.taskId, "worker-owner-1");
+    const wrongWorker = f.tasks.claim("worker-other-2", Date.now(), 60_000, "thread_pool", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    });
+    assert.equal(wrongWorker, null);
+    const ownerWorker = f.tasks.claim("worker-owner-1", Date.now(), 60_000, "thread_pool", {
+      backend: "codex",
+      runtimeProfiles: ["codex-readonly"],
+    });
+    assert.equal(ownerWorker?.taskId, reviewTask.taskId);
+    assert.equal(ownerWorker?.workerId, "worker-owner-1");
+  } finally {
+    f.works.close();
+    f.tasks.close();
+    f.experts.close();
+    rmSync(f.dir, { recursive: true, force: true });
+  }
+});

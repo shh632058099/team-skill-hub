@@ -129,6 +129,98 @@ export class ExpertDispatchService {
     }
   }
 
+  resolveForSharedReviewer(
+    input: Omit<
+      DispatchInput,
+      "idempotencyKey" | "expertId" | "deploymentId" | "selectionMode" | "requiredWorkspaceAccess"
+    >,
+    deploymentId: string,
+    inheritedRepository?: DeploymentTaskSnapshot["repository"],
+  ): ResolvedDispatch {
+    const normalizedDeploymentId = deploymentId.trim();
+    const deployment = this.experts.listDeployments().find((item) => item.id === normalizedDeploymentId && item.active);
+    if (!deployment) throw new Error("DEPLOYMENT_FORBIDDEN");
+    const definition = this.experts.getDefinition(deployment.expertId);
+    if (!definition.active) throw new Error("EXPERT_UNAVAILABLE");
+    const runtimePolicy = deploymentRuntimePolicy(deployment.runtimeProfile);
+    if (!runtimePolicy || runtimePolicy.workspaceAccess !== "read-only") {
+      throw new Error("RUNTIME_PROFILE_MISMATCH");
+    }
+    const effectiveMcp = this.resolveEffectiveMcp(deployment);
+    const repositoryId = input.repositoryId ?? inheritedRepository?.id;
+    const inheritedSource = inheritedRepository
+      ? { ...inheritedRepository }
+      : repositoryId
+        ? (deployment.repositories ?? []).find((repository) => repository.id === repositoryId)
+        : undefined;
+    if (deployment.executor && !inheritedSource) throw new Error("SOURCE_REPOSITORY_UNAVAILABLE");
+    const deploymentSnapshot: DeploymentTaskSnapshot | undefined =
+      deployment.executor && inheritedSource
+        ? {
+            deploymentId: deployment.id,
+            configVersion: deployment.configVersion ?? 1,
+            runtimeProfile: deployment.runtimeProfile,
+            repository: { ...inheritedSource },
+            executor: structuredClone(deployment.executor),
+            ...(effectiveMcp ? { mcp: effectiveMcp } : {}),
+          }
+        : undefined;
+    return {
+      expertId: definition.id,
+      selectionMode: "explicit",
+      ...(repositoryId ? { repositoryId } : {}),
+      deploymentId: deployment.id,
+      deploymentConfigVersion: deployment.configVersion ?? 1,
+      runtimeProfile: deployment.runtimeProfile,
+      ...(deploymentSnapshot ? { deploymentSnapshot } : {}),
+    };
+  }
+
+  private resolveEffectiveMcp(
+    selected: ReturnType<ExpertStore["listDeployments"]>[number],
+  ): DeploymentTaskSnapshot["mcp"] {
+    const configuredMcp = selected.mcp;
+    const profileId = configuredMcp?.profileRef ?? "default";
+    let profile;
+    try {
+      profile = this.experts.getMcpProfile(profileId);
+    } catch (error) {
+      if (configuredMcp || (error instanceof Error && error.message !== "EXPERT_MCP_PROFILE_NOT_FOUND")) throw error;
+    }
+    let effectiveMcp: DeploymentTaskSnapshot["mcp"];
+    if (profile) {
+      if (
+        configuredMcp?.allowedTools &&
+        configuredMcp.allowedTools.some((tool) => !profile!.allowedTools.includes(tool))
+      ) {
+        throw new Error("MCP_PROFILE_TOOL_NOT_ALLOWED");
+      }
+      effectiveMcp = {
+        profileRef: profile.id,
+        urlOverride: configuredMcp?.urlOverride ?? profile.url,
+        credentialRef: configuredMcp?.credentialRef ?? profile.credentialRef,
+        allowedTools: configuredMcp?.allowedTools ?? profile.allowedTools,
+        required: configuredMcp?.required ?? profile.required,
+      };
+    } else if (configuredMcp?.credentialRef && configuredMcp.allowedTools) {
+      effectiveMcp = {
+        ...configuredMcp,
+        credentialRef: configuredMcp.credentialRef,
+        allowedTools: configuredMcp.allowedTools,
+        required: configuredMcp.required ?? false,
+      };
+    }
+    if (effectiveMcp?.required) {
+      const endpoint = effectiveMcp.urlOverride;
+      if (!endpoint) throw new Error("WORKER_MCP_URL_NOT_CONFIGURED");
+      const host = new URL(endpoint).hostname.toLowerCase();
+      if (this.allowedMcpHosts && !this.allowedMcpHosts.has(host)) {
+        throw new Error(`WORKER_MCP_HOST_NOT_ALLOWED:${host}`);
+      }
+    }
+    return effectiveMcp;
+  }
+
   resolveForDeployment(
     input: Omit<
       DispatchInput,
@@ -257,45 +349,7 @@ export class ExpertDispatchService {
     if (!selected) throw new Error(input.deploymentId ? "DEPLOYMENT_FORBIDDEN" : "DEPLOYMENT_REQUIRED");
     const source = (selected.repositories ?? []).find((repository) => repository.id === configuredRepositoryId);
     if (selected.executor && !source) throw new Error("SOURCE_REPOSITORY_UNAVAILABLE");
-    const configuredMcp = selected.mcp;
-    const profileId = configuredMcp?.profileRef ?? "default";
-    let profile;
-    try {
-      profile = this.experts.getMcpProfile(profileId);
-    } catch (error) {
-      if (configuredMcp || (error instanceof Error && error.message !== "EXPERT_MCP_PROFILE_NOT_FOUND")) throw error;
-    }
-    let effectiveMcp: DeploymentTaskSnapshot["mcp"];
-    if (profile) {
-      if (
-        configuredMcp?.allowedTools &&
-        configuredMcp.allowedTools.some((tool) => !profile!.allowedTools.includes(tool))
-      ) {
-        throw new Error("MCP_PROFILE_TOOL_NOT_ALLOWED");
-      }
-      effectiveMcp = {
-        profileRef: profile.id,
-        urlOverride: configuredMcp?.urlOverride ?? profile.url,
-        credentialRef: configuredMcp?.credentialRef ?? profile.credentialRef,
-        allowedTools: configuredMcp?.allowedTools ?? profile.allowedTools,
-        required: configuredMcp?.required ?? profile.required,
-      };
-    } else if (configuredMcp?.credentialRef && configuredMcp.allowedTools) {
-      effectiveMcp = {
-        ...configuredMcp,
-        credentialRef: configuredMcp.credentialRef,
-        allowedTools: configuredMcp.allowedTools,
-        required: configuredMcp.required ?? false,
-      };
-    }
-    if (effectiveMcp?.required) {
-      const endpoint = effectiveMcp.urlOverride;
-      if (!endpoint) throw new Error("WORKER_MCP_URL_NOT_CONFIGURED");
-      const host = new URL(endpoint).hostname.toLowerCase();
-      if (this.allowedMcpHosts && !this.allowedMcpHosts.has(host)) {
-        throw new Error(`WORKER_MCP_HOST_NOT_ALLOWED:${host}`);
-      }
-    }
+    const effectiveMcp = this.resolveEffectiveMcp(selected);
     const deploymentSnapshot: DeploymentTaskSnapshot | undefined =
       selected.executor && source
         ? {

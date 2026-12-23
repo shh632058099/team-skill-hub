@@ -1442,7 +1442,23 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       repositoryId: resource.repositoryId,
     };
     const resolved = reviewerDeploymentId
-      ? this.dispatch.resolveForDeployment(reviewDispatchInput, reviewerDeploymentId)
+      ? (() => {
+          const workDispatch = this.resolve(current, attempt, resource.repositoryId, requirementRevision, "read-only");
+          const inheritedRepository =
+            workDispatch.deploymentSnapshot?.repository ??
+            (workspace.repositoryId && workspace.repositoryUrl && workspace.branch
+              ? {
+                  id: workspace.repositoryId,
+                  url: workspace.repositoryUrl,
+                  branch: workspace.branch,
+                }
+              : undefined);
+          return this.dispatch.resolveForSharedReviewer(
+            { ...reviewDispatchInput, repositoryId: inheritedRepository?.id ?? reviewDispatchInput.repositoryId },
+            reviewerDeploymentId,
+            inheritedRepository,
+          );
+        })()
       : this.dispatch.resolve({
           ...reviewDispatchInput,
           expertId: effectiveReviewerExpertId!,

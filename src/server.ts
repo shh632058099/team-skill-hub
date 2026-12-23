@@ -1770,9 +1770,6 @@ export async function startServer(
         if (policy.workspaceAccess !== "read-only") {
           return reply.code(400).send({ error: "SHARED_REVIEWER_REQUIRES_READONLY_RUNTIME" });
         }
-        if (deployment.repositoryIds.length === 0 && (deployment.repositories?.length ?? 0) === 0) {
-          return reply.code(400).send({ error: "SHARED_REVIEWER_REPOSITORY_REQUIRED" });
-        }
       }
       const config = runtime.work.putSharedReviewerConfig(body);
       return { config };
@@ -2579,7 +2576,11 @@ export async function startServer(
       active: z.boolean(),
     })
     .superRefine((value, context) => {
-      if (value.repositoryIds.length === 0 && value.repositories.length === 0) {
+      if (
+        value.repositoryIds.length === 0 &&
+        value.repositories.length === 0 &&
+        resolveRuntimeProfilePolicy(value.runtimeProfile)?.workspaceAccess !== "read-only"
+      ) {
         context.addIssue({
           code: z.ZodIssueCode.custom,
           message: "At least one source repository is required",

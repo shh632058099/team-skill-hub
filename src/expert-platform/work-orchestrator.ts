@@ -1809,7 +1809,28 @@ export class WorkOrchestrator {
       repositoryId: work.repositoryId ?? undefined,
     };
     if (!reviewerDeploymentId) throw new Error("SHARED_REVIEWER_NOT_CONFIGURED");
-    const resolved = this.dispatch.resolveForDeployment(dispatchInput, reviewerDeploymentId);
+    const workRepository =
+      this.dispatch.resolve({
+        principalId: work.principalId,
+        scope: work.scope,
+        problem: work.description,
+        expertId: attempt.expertId,
+        deploymentId: attempt.deploymentId,
+        selectionMode: "explicit",
+        repositoryId: work.repositoryId ?? undefined,
+      }).deploymentSnapshot?.repository ??
+      (workspace.repositoryId && workspace.repositoryUrl && workspace.branch
+        ? {
+            id: workspace.repositoryId,
+            url: workspace.repositoryUrl,
+            branch: workspace.branch,
+          }
+        : undefined);
+    const resolved = this.dispatch.resolveForSharedReviewer(
+      { ...dispatchInput, repositoryId: workRepository?.id ?? dispatchInput.repositoryId },
+      reviewerDeploymentId,
+      workRepository,
+    );
     const subjectRevision = work.currentSubjectRevision;
     if (!subjectRevision) throw new Error("WORK_SUBJECT_REQUIRED");
     const requirementSnapshot =
