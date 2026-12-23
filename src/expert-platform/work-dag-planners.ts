@@ -199,8 +199,10 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
           break;
         case "artifact":
           if (predicate.type === "git_commit") needsPublication = true;
-          else if (predicate.type === "change_request") needsChangeRequest = true;
-          else needsOpenWorldAgent = true;
+          else if (predicate.type === "change_request") {
+            needsChangeRequest = true;
+            needsPublication = true;
+          } else needsOpenWorldAgent = true;
           break;
         case "always":
         case "subject":
@@ -225,9 +227,11 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
       const hasUserDeliveryObligation = input.obligations.some(
         (obligation) =>
           obligation.id.startsWith("user:") &&
-          obligation.satisfaction.kind === "fact" &&
-          (obligation.satisfaction.key === "publication.succeeded" ||
-            obligation.satisfaction.key === "change_request.created"),
+          ((obligation.satisfaction.kind === "fact" &&
+            (obligation.satisfaction.key === "publication.succeeded" ||
+              obligation.satisfaction.key === "change_request.created")) ||
+            (obligation.satisfaction.kind === "artifact" &&
+              (obligation.satisfaction.type === "git_commit" || obligation.satisfaction.type === "change_request"))),
       );
       const mutates =
         !requestedAnalysisOnly &&

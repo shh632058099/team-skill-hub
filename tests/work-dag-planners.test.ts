@@ -1289,3 +1289,37 @@ test("seed planner binds workspace nodes to primary resource subject when work s
   assert.equal(approvalNode!.resource, null);
   assert.equal(approvalNode!.subject, "resources:composite");
 });
+
+test("WorkDagSeedPlanner adds publication prepare and push before change_request artifact", async () => {
+  const planner = new WorkDagSeedPlanner();
+  const input = context({
+    work: {
+      ...context().work,
+      currentSubjectRevision: "workspace:c1",
+      activeWorkAttemptId: "attempt-1",
+      workspaceMutationAuthorization: "allowed",
+    },
+    obligations: [
+      {
+        id: "ob:mr",
+        condition: { kind: "always" },
+        satisfaction: { kind: "artifact", type: "change_request" },
+      },
+    ],
+    runtime: {
+      ...context().runtime,
+      subject: "workspace:c1",
+      primaryResource: "repo:repo-a",
+      resourceSubjects: { "repo:repo-a": "workspace:c1" },
+    },
+  });
+  const graph = await planner.propose(input, "agent_result");
+  const prepare = graph.nodes.find((n) => n.kind === "publication" && n.capability === "prepare");
+  const push = graph.nodes.find((n) => n.kind === "publication" && n.capability === "push");
+  const cr = graph.nodes.find((n) => n.kind === "change_request" && n.capability === "create");
+  assert.ok(prepare, "expected publication prepare node");
+  assert.ok(push, "expected publication push node");
+  assert.ok(cr, "expected change_request create node");
+  assert.ok(graph.edges.some((e) => e.from === prepare!.id && e.to === push!.id));
+  assert.ok(graph.edges.some((e) => e.from === push!.id && e.to === cr!.id));
+});

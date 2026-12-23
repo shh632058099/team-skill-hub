@@ -899,6 +899,11 @@ test("AdminUI card detail drawer includes comment composer and rework controls",
   assert.ok(ADMIN_EXPERTS_HTML.includes("/dag-card-rework"));
   assert.ok(ADMIN_EXPERTS_HTML.includes("评论并请求返工"));
   assert.ok(ADMIN_EXPERTS_HTML.includes("在此卡片发表评论"));
+  assert.ok(ADMIN_EXPERTS_HTML.includes("renderDagCardFlow(data.dagCardProjection,null,work.workItemId)"));
+  assert.ok(ADMIN_EXPERTS_HTML.includes("review_rework:'评审打回'"));
+  assert.ok(ADMIN_EXPERTS_HTML.includes("rework_link:'返工关联'"));
+  assert.ok(ADMIN_EXPERTS_HTML.includes("-webkit-line-clamp:3"));
+  assert.ok(ADMIN_EXPERTS_HTML.includes("dag-card-comment-more"));
 });
 
 test("submitDagProposal rejects stale pending downstream nodes after rework mutating agent", () => {

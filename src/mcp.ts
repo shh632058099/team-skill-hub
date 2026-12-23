@@ -36,7 +36,6 @@ import { projectWorkActivityPage, type WorkActivityCursor } from "./expert-platf
 import { createExpertTaskDagAdapters } from "./expert-platform/work-dag-expert-adapters.js";
 import { createControlDagAdapters } from "./expert-platform/work-dag-control-adapters.js";
 import { createDeliveryDagAdapters } from "./expert-platform/work-dag-delivery-adapters.js";
-import { createWorkDagOutputContractSnapshot } from "./expert-platform/work-dag-output-contracts.js";
 
 export interface McpExpertRuntime {
   expertTaskStore: ExpertTaskStore | null;
@@ -173,351 +172,6 @@ const filterSchema = {
   maturity: z.enum(["experimental", "beta", "stable", "deprecated"]).optional(),
   client: z.string().min(1).optional(),
 };
-
-const workDagScalarSchema = z.union([z.string().max(2000), z.number().finite(), z.boolean(), z.null()]);
-
-const workDagPredicateSchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("always") }).strict(),
-  z.object({ kind: z.literal("fact"), key: z.string().trim().min(1).max(200), equals: workDagScalarSchema }).strict(),
-  z.object({ kind: z.literal("evidence"), type: z.string().trim().min(1).max(200) }).strict(),
-  z.object({ kind: z.literal("artifact"), type: z.string().trim().min(1).max(200) }).strict(),
-  z.object({ kind: z.literal("subject"), revision: z.string().trim().min(1).max(500) }).strict(),
-  z.object({ kind: z.literal("no_blocker") }).strict(),
-]);
-
-const workRequirementInputSchema = z
-  .object({
-    id: z
-      .string()
-      .trim()
-      .regex(/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/),
-    strength: z.enum(["required", "preferred"]).default("required"),
-    condition: workDagPredicateSchema,
-    satisfaction: workDagPredicateSchema,
-  })
-  .strict();
-
-type McpWorkRequirementInput = z.infer<typeof workRequirementInputSchema>;
-
-const UNSUPPORTED_MCP_LIFECYCLE_EVIDENCE = new Set(["review", "verification", "review_findings", "test_results"]);
-const UNSUPPORTED_MCP_LIFECYCLE_ARTIFACTS = new Set(["merge_request"]);
-const UNSUPPORTED_MCP_POLICY_FACTS = new Set([
-  "publication_required",
-  "review_required",
-  "verification_required",
-  "change_request_required",
-]);
-
-const CANONICAL_MCP_OUTPUT_CONTRACT_SNAPSHOT = createWorkDagOutputContractSnapshot({
-  graph: {
-    nodes: [
-      {
-        id: "agent",
-        kind: "agent",
-        capability: "analysis",
-        subject: null,
-        resource: "workspace",
-        mutates: true,
-        requirements: [],
-      },
-      {
-        id: "verify-build",
-        kind: "verification",
-        capability: "build",
-        subject: null,
-        resource: "workspace",
-        mutates: false,
-        requirements: [],
-      },
-      {
-        id: "verify-unit",
-        kind: "verification",
-        capability: "unit_test",
-        subject: null,
-        resource: "workspace",
-        mutates: false,
-        requirements: [],
-      },
-      {
-        id: "verify-integration",
-        kind: "verification",
-        capability: "integration_test",
-        subject: null,
-        resource: "workspace",
-        mutates: false,
-        requirements: [],
-      },
-      {
-        id: "review",
-        kind: "review",
-        capability: "review",
-        subject: null,
-        resource: "workspace",
-        mutates: false,
-        requirements: [],
-      },
-      {
-        id: "approval-complete",
-        kind: "approval",
-        capability: "work_completion",
-        subject: null,
-        resource: null,
-        mutates: false,
-        requirements: [],
-      },
-      {
-        id: "approval-publish",
-        kind: "approval",
-        capability: "publish_work_branch",
-        subject: null,
-        resource: null,
-        mutates: false,
-        requirements: [],
-      },
-      {
-        id: "pub-prepare",
-        kind: "publication",
-        capability: "prepare",
-        subject: null,
-        resource: "workspace",
-        mutates: false,
-        requirements: [],
-      },
-      {
-        id: "pub-push",
-        kind: "publication",
-        capability: "push",
-        subject: null,
-        resource: "workspace",
-        mutates: false,
-        requirements: [],
-      },
-      {
-        id: "cr-create",
-        kind: "change_request",
-        capability: "create",
-        subject: null,
-        resource: "workspace",
-        mutates: false,
-        requirements: [],
-      },
-    ],
-    edges: [],
-  },
-  policyRequiredEvidence: ["build", "unit_test", "integration_test"],
-});
-
-const SUPPORTED_MCP_PREDICATES = {
-  facts: Object.entries(CANONICAL_MCP_OUTPUT_CONTRACT_SNAPSHOT.facts)
-    .filter(([, contract]) => contract.maySatisfyRequirement)
-    .map(([key]) => key)
-    .sort(),
-  evidence: Object.entries(CANONICAL_MCP_OUTPUT_CONTRACT_SNAPSHOT.evidence)
-    .filter(([, contract]) => contract.maySatisfyRequirement)
-    .map(([type]) => type)
-    .sort(),
-  artifacts: Object.entries(CANONICAL_MCP_OUTPUT_CONTRACT_SNAPSHOT.artifacts)
-    .filter(([, contract]) => contract.maySatisfyRequirement)
-    .map(([type]) => type)
-    .sort(),
-};
-
-const SUPPORTED_MCP_FACT_SET = new Set(SUPPORTED_MCP_PREDICATES.facts);
-const SUPPORTED_MCP_ARTIFACT_SET = new Set(SUPPORTED_MCP_PREDICATES.artifacts);
-const APPROVAL_FACT_PATTERN =
-  /^approval\.(work_completion|publish_work_branch)\.(workspace_revision|publication_artifact)\.approved$/;
-const REQUIREMENT_RESOLVED_PATTERN = /^requirement\.resolved\.[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/;
-const NONCANONICAL_EVIDENCE_PATTERN =
-  /^(unit[-_ ]?tests?[-_ ]?results?|unit-test|integration[-_ ]?tests?[-_ ]?results?|integration-test|build[-_ ]?results?)$/i;
-
-function isSupportedMcpFact(key: string): boolean {
-  return SUPPORTED_MCP_FACT_SET.has(key) || APPROVAL_FACT_PATTERN.test(key) || REQUIREMENT_RESOLVED_PATTERN.test(key);
-}
-
-function suggestMcpRequirementReplacement(satisfaction: McpWorkRequirementInput["satisfaction"]): string {
-  const name = (
-    satisfaction.kind === "fact"
-      ? satisfaction.key
-      : satisfaction.kind === "evidence" || satisfaction.kind === "artifact"
-        ? satisfaction.type
-        : ""
-  ).toLowerCase();
-  if (name.includes("unit") && name.includes("test")) {
-    return 'Use { "kind": "evidence", "type": "unit_test" } instead.';
-  }
-  if (name.includes("integration") && name.includes("test")) {
-    return 'Use { "kind": "evidence", "type": "integration_test" } instead.';
-  }
-  if (name.includes("build")) {
-    return 'Use { "kind": "evidence", "type": "build" } instead.';
-  }
-  if (
-    name.includes("merge-request") ||
-    name.includes("merge_request") ||
-    name.includes("pull-request") ||
-    name.includes("pull_request") ||
-    name.includes("change-request") ||
-    name.includes("change_request") ||
-    name === "mr" ||
-    name === "pr"
-  ) {
-    return 'Use { "kind": "fact", "key": "change_request.created", "equals": true } (or { "kind": "artifact", "type": "change_request" }) instead.';
-  }
-  if (name.includes("review") || name.includes("confirmed_issue") || name.includes("fix.")) {
-    return 'Move domain-specific review/fix checklists into description, and use { "kind": "fact", "key": "review.accepted", "equals": true }.';
-  }
-  if (name.includes("publish") || name.includes("push")) {
-    return 'Use { "kind": "fact", "key": "publication.succeeded", "equals": true } instead.';
-  }
-  if (name.includes("commit")) {
-    return 'Use { "kind": "artifact", "type": "git_commit" } instead.';
-  }
-  return "Use a predicate from supportedPredicates or move domain-specific acceptance criteria into description, then retry.";
-}
-
-function validateMcpWorkRequirements(requirements: readonly McpWorkRequirementInput[]): void {
-  const invalidRequirements: Array<{ id: string; kind: string; value: string; suggestion: string }> = [];
-  for (const requirement of requirements) {
-    const satisfaction = requirement.satisfaction;
-    if (satisfaction.kind === "evidence" && UNSUPPORTED_MCP_LIFECYCLE_EVIDENCE.has(satisfaction.type)) {
-      throw new Error("WORK_REQUIREMENT_UNSUPPORTED_LIFECYCLE_ALIAS:" + satisfaction.type);
-    }
-    if (satisfaction.kind === "artifact" && UNSUPPORTED_MCP_LIFECYCLE_ARTIFACTS.has(satisfaction.type)) {
-      throw new Error("WORK_REQUIREMENT_UNSUPPORTED_LIFECYCLE_ALIAS:" + satisfaction.type);
-    }
-    if (satisfaction.kind === "fact" && UNSUPPORTED_MCP_POLICY_FACTS.has(satisfaction.key)) {
-      throw new Error("WORK_REQUIREMENT_UNSUPPORTED_LIFECYCLE_ALIAS:" + satisfaction.key);
-    }
-    if (satisfaction.kind === "fact" && !isSupportedMcpFact(satisfaction.key)) {
-      invalidRequirements.push({
-        id: requirement.id,
-        kind: "fact",
-        value: satisfaction.key,
-        suggestion: suggestMcpRequirementReplacement(satisfaction),
-      });
-    } else if (satisfaction.kind === "evidence" && NONCANONICAL_EVIDENCE_PATTERN.test(satisfaction.type)) {
-      invalidRequirements.push({
-        id: requirement.id,
-        kind: "evidence",
-        value: satisfaction.type,
-        suggestion: suggestMcpRequirementReplacement(satisfaction),
-      });
-    } else if (satisfaction.kind === "artifact" && !SUPPORTED_MCP_ARTIFACT_SET.has(satisfaction.type)) {
-      invalidRequirements.push({
-        id: requirement.id,
-        kind: "artifact",
-        value: satisfaction.type,
-        suggestion: suggestMcpRequirementReplacement(satisfaction),
-      });
-    }
-  }
-  if (invalidRequirements.length > 0) {
-    throw new Error(
-      "WORK_REQUIREMENT_UNPRODUCIBLE_PREDICATE: " +
-        JSON.stringify({
-          invalidRequirements,
-          supportedPredicates: SUPPORTED_MCP_PREDICATES,
-          hint: "Replace unsupported predicates using supportedPredicates or move domain-specific acceptance criteria into description, then retry.",
-        }),
-    );
-  }
-}
-
-function canonicalMcpRequirements(requirements: readonly McpWorkRequirementInput[]) {
-  const ids = new Set<string>();
-  const normalized = requirements.map((item) => {
-    if (ids.has(item.id)) throw new Error("DUPLICATE_WORK_REQUIREMENT");
-    ids.add(item.id);
-    return {
-      id: item.id,
-      source: "user" as const,
-      strength: item.strength,
-      condition: structuredClone(item.condition),
-      satisfaction: structuredClone(item.satisfaction),
-    };
-  });
-  return normalized.sort((a, b) => a.id.localeCompare(b.id));
-}
-
-function mcpRequirementsDigest(requirements: readonly McpWorkRequirementInput[]): string {
-  return createHash("sha256")
-    .update(JSON.stringify(canonicalMcpRequirements(requirements)))
-    .digest("hex");
-}
-
-function applyMcpWorkRequirements(
-  store: WorkOrchestrationStore,
-  orchestrator: WorkOrchestrator,
-  workItemId: string,
-  principalId: string,
-  scope: string,
-  requirements: readonly McpWorkRequirementInput[],
-  expectedWorkRevision?: number,
-  expectedRequirementRevision?: number,
-  unresolvedResolutions: readonly {
-    unresolvedId: string;
-    replacementRequirementIds: readonly string[];
-  }[] = [],
-) {
-  validateMcpWorkRequirements(requirements);
-  const work = store.getWork(workItemId, principalId, scope);
-  if (expectedWorkRevision !== undefined && work.stateRevision !== expectedWorkRevision) {
-    throw new Error("STALE_WORK_REVISION");
-  }
-  if (expectedRequirementRevision !== undefined && work.currentRequirementRevision !== expectedRequirementRevision) {
-    throw new Error("STALE_REQUIREMENT_REVISION");
-  }
-  if (work.orchestrationEngine !== "dynamic-dag") {
-    throw new Error("WORK_REQUIREMENTS_REQUIRE_DYNAMIC_DAG");
-  }
-  const current = store.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
-  const canonicalRequirements = canonicalMcpRequirements(requirements);
-  const canonicalRequirementsById = new Map(canonicalRequirements.map((item) => [item.id, item] as const));
-  const resolvedIds = new Set<string>();
-  for (const resolution of unresolvedResolutions) {
-    if (resolvedIds.has(resolution.unresolvedId)) throw new Error("DUPLICATE_UNRESOLVED_REQUIREMENT_ID");
-    const unresolved = current.unresolved.find((item) => item.id === resolution.unresolvedId);
-    if (!unresolved || unresolved.source !== "user") {
-      throw new Error("WORK_REQUIREMENT_UNRESOLVED_NOT_RESOLVABLE:" + resolution.unresolvedId);
-    }
-    if (
-      resolution.replacementRequirementIds.length === 0 ||
-      resolution.replacementRequirementIds.some((id) => {
-        const replacement = canonicalRequirementsById.get(id);
-        return !replacement || replacement.strength !== "required";
-      })
-    ) {
-      throw new Error("WORK_REQUIREMENT_RESOLUTION_REPLACEMENT_REQUIRED:" + resolution.unresolvedId);
-    }
-    resolvedIds.add(resolution.unresolvedId);
-  }
-  const desiredUnresolved = current.unresolved.filter((item) => !resolvedIds.has(item.id));
-  const desired = [
-    ...current.requirements.filter(
-      (item) => item.source === "source" || (item.source === "user" && item.id.startsWith("user:intent:")),
-    ),
-    ...canonicalRequirements,
-  ].sort((a, b) => a.id.localeCompare(b.id));
-  const currentCanonical = [...current.requirements].sort((a, b) => a.id.localeCompare(b.id));
-  if (
-    JSON.stringify(currentCanonical) !== JSON.stringify(desired) ||
-    JSON.stringify(current.unresolved) !== JSON.stringify(desiredUnresolved)
-  ) {
-    store.updateRequirementSnapshot(
-      workItemId,
-      principalId,
-      scope,
-      work.stateRevision,
-      current.revision,
-      desired,
-      "mcp-typed-v2",
-      Date.now(),
-      desiredUnresolved,
-      { kind: "unknown", id: principalId, source: "mcp" },
-    );
-  }
-  return orchestrator.getWork(workItemId, principalId, scope);
-}
 function compactSkill(skill: ReturnType<SkillHubApplicationService["listSkills"]>[number]) {
   return {
     name: skill.name,
@@ -2295,13 +1949,6 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                   "Explicit user authorization for repository/workspace changes. Omit or set forbidden unless the user clearly authorizes modifications; Planner node intent cannot grant this permission.",
                 ),
               idempotencyKey: z.string().trim().min(1).max(200),
-              requirements: z
-                .array(workRequirementInputSchema)
-                .max(200)
-                .optional()
-                .describe(
-                  "Typed user requirements to preserve explicit obligations. Do not encode commands or arbitrary expressions.",
-                ),
               routingMode: z
                 .enum(["auto", "explicit"])
                 .default("auto")
@@ -2342,7 +1989,6 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             description,
             workspaceMutationAuthorization,
             idempotencyKey,
-            requirements,
             routingMode,
             expertId,
             repositoryId,
@@ -2356,16 +2002,12 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
             const normalizedRepositoryId = normalizeOptionalMcpIdentifier(repositoryId);
             const normalizedDeploymentId = normalizeOptionalMcpIdentifier(deploymentId);
             const explicitRouting = routingMode === "explicit";
-            const requestedRequirements = requirements ?? [];
-            if (requirements !== undefined) validateMcpWorkRequirements(requestedRequirements);
-            const requirementsDigest =
-              requirements === undefined ? undefined : mcpRequirementsDigest(requestedRequirements);
             const sourceRequestSlot = workSourceRequestSlot(
               routingMode,
               normalizedExpertId,
               explicitRouting ? normalizedRepositoryId : undefined,
               explicitRouting ? normalizedDeploymentId : undefined,
-              requirementsDigest,
+              undefined,
               workspaceMutationAuthorization,
             );
             const trustedClientSession = verifyClientSessionProof(
@@ -2394,16 +2036,12 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               expertDispatchService.assertExpertAvailable(principal.id, normalizedExpertId);
             }
             const adapter = mcpWorkAdapter!;
-            let submitted = adapter.submit(
+            const submitted = adapter.submit(
               {
                 idempotencyKey,
                 title,
                 description,
                 ...(workspaceMutationAuthorization === undefined ? {} : { workspaceMutationAuthorization }),
-                ...(requirementsDigest === undefined ? {} : { requirementsDigest }),
-                ...(requirements === undefined
-                  ? {}
-                  : { requirements: canonicalMcpRequirements(requestedRequirements) }),
                 ...(normalizedExpertId === undefined ? {} : { expertId: normalizedExpertId }),
                 ...(explicitRouting && normalizedRepositoryId !== undefined
                   ? { repositoryId: normalizedRepositoryId }
@@ -2423,17 +2061,6 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 ...(trustedSourceRequest && sourceRequestId ? { sourceRequestId, sourceRequestSlot } : {}),
               },
             );
-            if (requirements !== undefined && !["completed", "failed", "cancelled"].includes(submitted.work.status)) {
-              const updated = applyMcpWorkRequirements(
-                workOrchestrationStore!,
-                workOrchestrator!,
-                submitted.work.workItemId,
-                principal.id,
-                principal.tenantId,
-                requestedRequirements,
-              );
-              submitted = { ...updated, sourceControlToken: submitted.sourceControlToken };
-            }
 
             const submittedHumanActionRequired = workWaitRequiresHumanAction({
               status: submitted.work.status,
@@ -3119,43 +2746,6 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 ...(verifierIdentity === undefined ? {} : { verifierIdentity }),
                 actor: { kind: "unknown", id: principal.id, source: "mcp" },
               }),
-            ),
-        );
-
-        registerTool(
-          "update_work_requirements",
-          {
-            description:
-              "Replace the authenticated user's typed requirements for a Dynamic DAG WorkItem while preserving source-derived and mandatory policy obligations. unresolvedResolutions must explicitly map each user-origin unresolved hard requirement to one or more typed replacement requirement IDs supplied in the same update. Requires current Work and Requirement revisions; semantic changes create an immutable RequirementSnapshot and cause re-plan.",
-            inputSchema: z.object({
-              workItemId: z.string().uuid(),
-              expectedRevision: z.number().int().min(1),
-              expectedRequirementRevision: z.number().int().min(1),
-              requirements: z.array(workRequirementInputSchema).max(200),
-              unresolvedResolutions: z
-                .array(
-                  z.object({
-                    unresolvedId: z.string().trim().min(1).max(200),
-                    replacementRequirementIds: z.array(z.string().trim().min(1).max(200)).min(1).max(200),
-                  }),
-                )
-                .max(200)
-                .optional(),
-            }),
-          },
-          async ({ workItemId, expectedRevision, expectedRequirementRevision, requirements, unresolvedResolutions }) =>
-            toolResult(
-              applyMcpWorkRequirements(
-                workOrchestrationStore!,
-                workOrchestrator!,
-                workItemId,
-                principal.id,
-                principal.tenantId,
-                requirements,
-                expectedRevision,
-                expectedRequirementRevision,
-                unresolvedResolutions ?? [],
-              ),
             ),
         );
 

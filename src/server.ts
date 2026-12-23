@@ -1166,6 +1166,43 @@ export async function startServer(
       });
     });
   };
+  const attachDagCardComments = (
+    runtime: ReturnType<typeof requireWorkRuntime>,
+    workItemId: string,
+    currentDagRevision: number,
+    flow: ReturnType<typeof projectWorkDagCards>,
+  ) => {
+    if (!flow) return;
+    const cache = new Map<string, ReturnType<typeof runtime.work.listDagCardComments>>();
+    const loadComments = (dagRevision: number, nodeId: string) => {
+      if (dagRevision < 1) return [];
+      const key = `${dagRevision}:${nodeId}`;
+      const cached = cache.get(key);
+      if (cached) return cached;
+      try {
+        const loaded = runtime.work.listDagCardComments(workItemId, dagRevision, nodeId);
+        cache.set(key, loaded);
+        return loaded;
+      } catch {
+        cache.set(key, []);
+        return [];
+      }
+    };
+    for (const column of flow.columns) {
+      for (const card of column.cards) {
+        card.comments = loadComments(currentDagRevision, card.nodeId);
+      }
+    }
+    for (const lane of flow.lanes) {
+      for (const card of lane.nodes) {
+        card.comments = loadComments(currentDagRevision, card.nodeId);
+      }
+    }
+    for (const oldCard of flow.supersededCards) {
+      const rev = oldCard.plannedDagRevision || oldCard.executionDagRevision || currentDagRevision;
+      oldCard.comments = loadComments(rev, oldCard.nodeId);
+    }
+  };
   const adminWorkDetail = (workItemId: string) => {
     const runtime = requireWorkRuntime();
     const owner = runtime.work.getWorkInternal(workItemId);
@@ -1188,6 +1225,9 @@ export async function startServer(
         messages: syncedMessages,
       },
     );
+    if (dagCardProjection) {
+      attachDagCardComments(runtime, workItemId, detail.dag?.currentRevision ?? 0, dagCardProjection);
+    }
     const workspaces = runtime.work.listWorkspaces(workItemId);
     const reviews = runtime.work.listReviewDecisions(workItemId);
     const approvals = runtime.work.listApprovals(workItemId);
@@ -1431,13 +1471,11 @@ export async function startServer(
             };
             for (const column of flow.columns) {
               column.cards = column.cards.filter(cardMatches);
-              for (const card of column.cards) {
-                card.comments = runtime.work.listDagCardComments(work.workItemId, work.currentDagRevision, card.nodeId);
-              }
             }
             for (const lane of flow.lanes) {
               lane.nodes = lane.nodes.filter(cardMatches);
             }
+            attachDagCardComments(runtime, work.workItemId, work.currentDagRevision, flow);
           }
           return {
             workItemId: work.workItemId,
