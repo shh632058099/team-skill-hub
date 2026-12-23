@@ -111,6 +111,16 @@ function updateDagSubject(store: WorkOrchestrationStore, context: WorkDagExecuti
     return;
   }
   const current = store.getWorkInternal(context.work.workItemId);
+  const repoSubjects = store.listDagResourceSubjects(context.work.workItemId);
+  const primaryRepo =
+    (current.repositoryId ? "repo:" + current.repositoryId : null) ??
+    (Object.keys(repoSubjects).length === 1 ? Object.keys(repoSubjects)[0]! : null);
+  // Keep primary repo resource subject synchronized when a subsequent node writes
+  // via the "workspace" alias so verification/review never observe a stale base subject.
+  if (primaryRepo && Object.hasOwn(repoSubjects, primaryRepo)) {
+    store.setDagResourceSubject(context.work.workItemId, primaryRepo, subject);
+    return;
+  }
   if (current.currentSubjectRevision !== subject) {
     store.setCurrentSubjectRevision(
       current.workItemId,

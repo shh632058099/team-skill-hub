@@ -2297,3 +2297,136 @@ test("Dynamic DAG final review resolves the inherited workspace on a policy repl
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("mutating workspace node synchronizes existing primary repo resource subject to prevent split-brain", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-subject-sync-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const workStore = new WorkOrchestrationStore(file);
+  try {
+    const modelConfig = {
+      providerId: "router",
+      model: "test",
+      baseUrl: "https://router.example/v1",
+      wireApi: "responses" as const,
+      allowedEnvNames: ["OPENAI_API_KEY"],
+    };
+    experts.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: ["ota"], active: true });
+    experts.putDeployment({
+      id: "ota-rw",
+      expertId: "ota",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-workspace-write",
+      active: true,
+      executor: { backend: "codex", modelConfig },
+    });
+    const work = workStore.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "subject-sync",
+      sourceType: "mcp",
+      title: "Fix repo",
+      description: "Inspect then edit via workspace alias",
+      workspaceMutationAuthorization: "allowed",
+      policy: {
+        requiredEvidence: [],
+        reviewRequired: false,
+        publication: { required: false, approvalRequired: false },
+      },
+      expertId: "ota",
+      deploymentId: "ota-rw",
+      repositoryId: "repo",
+    });
+    workStore.ensureRequirementSnapshot(work.workItemId);
+    const input = workStore.getDagPlannerInput(work.workItemId);
+    const proposal = workStore.submitDagProposal(
+      {
+        workItemId: work.workItemId,
+        principalId: "alice",
+        scope: "team",
+        expectedWorkRevision: input.frozen.workRevision,
+        expectedDagRevision: 0,
+        expectedRequirementRevision: input.frozen.requirementRevision,
+        plannerIdentity: "test",
+        plannerVersion: "1",
+        plannerInputDigest: input.digest,
+        reasonCode: "initial",
+        graph: {
+          nodes: [
+            {
+              id: "inspect",
+              kind: "agent",
+              capability: "analysis",
+              subject: null,
+              resource: "repo:repo",
+              mutates: false,
+              requirements: [],
+            },
+            {
+              id: "edit",
+              kind: "agent",
+              capability: "code_change",
+              subject: null,
+              resource: "workspace",
+              mutates: true,
+              requirements: [],
+            },
+          ],
+          edges: [{ from: "inspect", to: "edit" }],
+        },
+      },
+      10,
+    );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+
+    const dispatch = new ExpertDispatchService(experts, tasks);
+    const scheduler = new WorkDagScheduler(workStore, createExpertTaskDagAdapters(workStore, tasks, dispatch));
+    const baseCommit = "a".repeat(40);
+    const contentRev = "b".repeat(64);
+
+    assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 11), true);
+    const inspectClaim = tasks.claim("worker", 12, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-workspace-write"],
+    })!;
+    tasks.complete(inspectClaim, "inspected", 13, {
+      repositoryUrl: "https://example.test/repo.git",
+      repositoryBranch: "main",
+      commitSha: baseCommit,
+    });
+    assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 14), true);
+    assert.equal(workStore.listDagResourceSubjects(work.workItemId)["repo:repo"], baseCommit);
+
+    assert.equal(await scheduler.runOne(work.workItemId, "alice", "team", "hub", 15), true);
+    const editClaim = tasks.claim("worker", 16, 30_000, "ota", {
+      backend: "codex",
+      runtimeProfiles: ["codex-workspace-write"],
+    })!;
+    tasks.complete(
+      editClaim,
+      "edited",
+      17,
+      { repositoryUrl: "https://example.test/repo.git", repositoryBranch: "main", commitSha: baseCommit },
+      [],
+      {
+        baseCommit,
+        changedFiles: ["src/a.c"],
+        addedFiles: [],
+        deletedFiles: [],
+        diffStat: { filesChanged: 1, insertions: 2, deletions: 0 },
+        contentRevision: contentRev,
+      },
+    );
+    assert.equal(await scheduler.reconcileOne(work.workItemId, "alice", "team", "hub", 18), true);
+    assert.equal(workStore.listDagResourceSubjects(work.workItemId)["repo:repo"], "workspace:" + contentRev);
+    assert.equal(workStore.getDagContext(work.workItemId).resourceSubjects?.["repo:repo"], "workspace:" + contentRev);
+  } finally {
+    workStore.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
