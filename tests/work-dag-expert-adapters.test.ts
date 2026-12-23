@@ -16,6 +16,7 @@ import {
   resolveReviewWorkspace,
 } from "../src/expert-platform/work-dag-expert-adapters.js";
 import { genericDagPolicyContext, workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
+import { executorFailureDisposition, safeExecutorFailureCode } from "../src/expert-platform/executor-failure.js";
 
 const TRUSTED_VERIFIER_IDENTITY = "team-skill-hub-worker@1|policy:0123456789abcdef";
 
@@ -2428,5 +2429,12 @@ test("mutating workspace node synchronizes existing primary repo resource subjec
     tasks.close();
     experts.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("INVALID_CLAUDE_REQUEST is preserved as a non-retryable executor failure code", () => {
+  for (const code of ["INVALID_CLAUDE_REQUEST", "INVALID_CLAUDE_MAX_TURNS", "INVALID_CODEX_REQUEST"]) {
+    assert.equal(safeExecutorFailureCode(code), code);
+    assert.equal(executorFailureDisposition(code), "non_retryable");
   }
 });
