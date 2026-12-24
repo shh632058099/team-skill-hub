@@ -87,6 +87,7 @@ function createMcpExpertRuntime(): McpExpertRuntime {
     ? new GitLabChangeRequestExecutor(workChangeRequestStore, {
         instanceOrigin: gitLabChangeRequestConfig.instanceOrigin,
         apiToken: gitLabChangeRequestConfig.apiToken,
+        explicitGitLabRepositoryUrls: gitLabChangeRequestConfig.explicitGitLabRepositoryUrls,
       })
     : undefined;
   const workerRegistryDb =

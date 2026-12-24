@@ -46,6 +46,7 @@ export type DeploymentTaskSnapshot = {
     id: string;
     url: string;
     branch: string;
+    provider?: "github" | "gitlab";
     credentialRef?: string;
     gitProxyUrl?: string;
     publicationPolicy?: RepositoryPublicationPolicy;

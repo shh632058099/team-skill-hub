@@ -8,6 +8,7 @@ export interface GitLabChangeRequestConfig {
   enabled: boolean;
   instanceOrigin: string;
   apiToken: string;
+  explicitGitLabRepositoryUrls: string[];
   warnings: string[];
 }
 
@@ -52,6 +53,7 @@ export function loadGitLabChangeRequestConfig(
   if (!experts) warnings.push("expert_store_unavailable");
 
   const origins = new Set<string>();
+  const explicitGitLabRepositoryUrls = new Set<string>();
   let configurationValid = Boolean(experts);
 
   if (experts) {
@@ -76,7 +78,7 @@ export function loadGitLabChangeRequestConfig(
         const repository = matches[0]!;
         let provider: "github" | "gitlab";
         try {
-          provider = changeRequestProviderIdForRepositoryUrl(repository.url);
+          provider = changeRequestProviderIdForRepositoryUrl(repository.url, repository.provider);
         } catch (error) {
           const code = error instanceof Error ? error.message : "";
           if (code === "CHANGE_REQUEST_PROVIDER_UNSUPPORTED") {
@@ -88,6 +90,9 @@ export function loadGitLabChangeRequestConfig(
           continue;
         }
         if (provider !== "gitlab") continue;
+        if (repository.provider === "gitlab") {
+          explicitGitLabRepositoryUrls.add(repository.url.trim());
+        }
 
         try {
           const origin = normalizeOrigin(changeRequestRepositoryOriginForUrl(repository.url));
@@ -120,6 +125,7 @@ export function loadGitLabChangeRequestConfig(
     enabled: Boolean(apiToken) && Boolean(instanceOrigin) && configurationValid,
     instanceOrigin,
     apiToken,
+    explicitGitLabRepositoryUrls: [...explicitGitLabRepositoryUrls],
     warnings: uniqueWarnings,
   };
 }

@@ -18,6 +18,7 @@ export interface WorkChangeRequestRecord {
   ownerWorkerId: string;
   repositoryIdentity: string;
   repositoryUrl: string;
+  targetProvider?: "github" | "gitlab" | null;
   headBranch: string;
   headCommit: string;
   baseBranch: string;
@@ -59,6 +60,7 @@ export interface ChangeRequestOperationLease {
   fencing: number;
   repositoryIdentity: string;
   repositoryUrl: string;
+  targetProvider?: "github" | "gitlab" | null;
   headBranch: string;
   headCommit: string;
   baseBranch: string;
@@ -118,6 +120,7 @@ export class WorkChangeRequestStore {
         "  owner_worker_id TEXT NOT NULL,",
         "  repository_identity TEXT NOT NULL,",
         "  repository_url TEXT NOT NULL,",
+        "  target_provider TEXT CHECK(target_provider IS NULL OR target_provider IN ('github','gitlab')),",
         "  head_branch TEXT NOT NULL,",
         "  head_commit TEXT NOT NULL,",
         "  base_branch TEXT NOT NULL,",
@@ -142,6 +145,12 @@ export class WorkChangeRequestStore {
         "CREATE INDEX IF NOT EXISTS idx_work_change_request_claim ON work_change_requests(owner_worker_id, state, next_attempt_at, created_at);",
       ].join("\n"),
     );
+    const cols = this.db.prepare("PRAGMA table_info(work_change_requests)").all() as Array<{ name: string }>;
+    if (!cols.some((col) => col.name === "target_provider")) {
+      this.db.exec(
+        "ALTER TABLE work_change_requests ADD COLUMN target_provider TEXT CHECK(target_provider IS NULL OR target_provider IN ('github','gitlab'))",
+      );
+    }
   }
 
   close(): void {
@@ -157,6 +166,7 @@ export class WorkChangeRequestStore {
       ownerWorkerId: requiredText(input.ownerWorkerId, 200),
       repositoryIdentity: requiredText(input.repositoryIdentity, 500),
       repositoryUrl: requiredText(input.repositoryUrl, 2000),
+      targetProvider: input.targetProvider ?? null,
       headBranch: requiredText(input.headBranch, 300),
       headCommit: requiredText(input.headCommit, 128).toLowerCase(),
       baseBranch: requiredText(input.baseBranch, 300),
@@ -165,6 +175,13 @@ export class WorkChangeRequestStore {
       idempotencyKey: requiredText(input.idempotencyKey, 500),
       credentialGrantRef: requiredText(input.credentialGrantRef, 200),
     };
+    if (
+      normalized.targetProvider !== null &&
+      normalized.targetProvider !== "github" &&
+      normalized.targetProvider !== "gitlab"
+    ) {
+      throw new Error("INVALID_CHANGE_REQUEST");
+    }
     if (!/^[a-f0-9]{40,64}$/.test(normalized.headCommit)) throw new Error("INVALID_CHANGE_REQUEST");
 
     const existing = this.db
@@ -178,6 +195,7 @@ export class WorkChangeRequestStore {
         current.ownerWorkerId === normalized.ownerWorkerId &&
         current.repositoryIdentity === normalized.repositoryIdentity &&
         current.repositoryUrl === normalized.repositoryUrl &&
+        (current.targetProvider ?? null) === normalized.targetProvider &&
         current.headBranch === normalized.headBranch &&
         current.headCommit === normalized.headCommit &&
         current.baseBranch === normalized.baseBranch &&
@@ -193,10 +211,10 @@ export class WorkChangeRequestStore {
     this.db
       .prepare(
         "INSERT INTO work_change_requests(" +
-          "change_request_id,work_item_id,work_attempt_id,publication_id,owner_worker_id,repository_identity,repository_url," +
+          "change_request_id,work_item_id,work_attempt_id,publication_id,owner_worker_id,repository_identity,repository_url,target_provider," +
           "head_branch,head_commit,base_branch,title,body,idempotency_key,credential_grant_ref,state,provider,external_id,url," +
           "retry_count,next_attempt_at,last_error_code,operation_fencing,operation_lease_until,operation_claimed_worker_id,created_at,updated_at" +
-          ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+          ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
       )
       .run(
         changeRequestId,
@@ -206,6 +224,7 @@ export class WorkChangeRequestStore {
         normalized.ownerWorkerId,
         normalized.repositoryIdentity,
         normalized.repositoryUrl,
+        normalized.targetProvider,
         normalized.headBranch,
         normalized.headCommit,
         normalized.baseBranch,
@@ -308,7 +327,10 @@ export class WorkChangeRequestStore {
       leaseMs,
       (record) => {
         try {
-          return changeRequestProviderIdForRepositoryUrl(record.repositoryUrl) === "github";
+          return (
+            changeRequestProviderIdForRepositoryUrl(record.repositoryUrl, record.targetProvider ?? undefined) ===
+            "github"
+          );
         } catch {
           return false;
         }
@@ -322,13 +344,17 @@ export class WorkChangeRequestStore {
     claimantId: string,
     now = Date.now(),
     leaseMs = 30_000,
+    explicitGitLabRepositoryUrls?: ReadonlySet<string>,
   ): ChangeRequestOperationLease | null {
     const origin = new URL(requiredText(instanceOrigin, 500)).origin;
     const claimant = requiredText(claimantId, 200);
     return this.claimMatching(claimant, now, leaseMs, (record) => {
       try {
+        const fallbackProvider =
+          record.targetProvider ??
+          (explicitGitLabRepositoryUrls?.has(record.repositoryUrl.trim()) ? "gitlab" : undefined);
         return (
-          changeRequestProviderIdForRepositoryUrl(record.repositoryUrl) === "gitlab" &&
+          changeRequestProviderIdForRepositoryUrl(record.repositoryUrl, fallbackProvider) === "gitlab" &&
           changeRequestRepositoryOriginForUrl(record.repositoryUrl) === origin
         );
       } catch {
@@ -386,6 +412,7 @@ export class WorkChangeRequestStore {
         fencing,
         repositoryIdentity: claimed.repositoryIdentity,
         repositoryUrl: claimed.repositoryUrl,
+        targetProvider: claimed.targetProvider ?? null,
         headBranch: claimed.headBranch,
         headCommit: claimed.headCommit,
         baseBranch: claimed.baseBranch,
@@ -404,6 +431,7 @@ export class WorkChangeRequestStore {
     claim: ChangeRequestOperationLease,
     result: ChangeRequestOperationResult,
     now = Date.now(),
+    explicitProvider?: "github" | "gitlab",
   ): WorkChangeRequestRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -438,7 +466,11 @@ export class WorkChangeRequestStore {
         provider = requiredText(result.provider, 100);
         externalId = requiredText(result.externalId, 200);
         url = requiredText(result.url, 2000);
-        assertChangeRequestResultMatchesRepository(current.repositoryUrl, { provider, externalId, url });
+        assertChangeRequestResultMatchesRepository(
+          current.repositoryUrl,
+          { provider, externalId, url },
+          current.targetProvider ?? explicitProvider,
+        );
         state = "created";
       } else {
         lastErrorCode = requiredText(result.errorCode, 100);
@@ -487,6 +519,7 @@ export class WorkChangeRequestStore {
     changeRequestId: string,
     result: ChangeRequestReconciliationResult,
     now = Date.now(),
+    explicitProvider?: "github" | "gitlab",
   ): WorkChangeRequestRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -521,7 +554,11 @@ export class WorkChangeRequestStore {
         provider = requiredText(result.provider, 100);
         externalId = requiredText(result.externalId, 200);
         url = requiredText(result.url, 2000);
-        assertChangeRequestResultMatchesRepository(current.repositoryUrl, { provider, externalId, url });
+        assertChangeRequestResultMatchesRepository(
+          current.repositoryUrl,
+          { provider, externalId, url },
+          current.targetProvider ?? explicitProvider,
+        );
         state = "created";
       } else if (current.lastErrorCode === "WORK_CANCELLED_OUTCOME_UNKNOWN") {
         state = "blocked";
@@ -566,6 +603,8 @@ export class WorkChangeRequestStore {
       ownerWorkerId: String(row.owner_worker_id),
       repositoryIdentity: String(row.repository_identity),
       repositoryUrl: String(row.repository_url),
+      targetProvider:
+        row.target_provider == null ? null : (String(row.target_provider) as "github" | "gitlab"),
       headBranch: String(row.head_branch),
       headCommit: String(row.head_commit),
       baseBranch: String(row.base_branch),

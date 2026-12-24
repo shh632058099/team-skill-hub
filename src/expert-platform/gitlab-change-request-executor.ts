@@ -14,6 +14,7 @@ type ChangeRequestStore = Pick<WorkChangeRequestStore, "claimForHubGitLab" | "co
 export interface GitLabChangeRequestExecutorOptions {
   instanceOrigin: string;
   apiToken: string;
+  explicitGitLabRepositoryUrls?: string[];
   claimantId?: string;
   fetchImpl?: FetchLike;
   requestTimeoutMs?: number;
@@ -28,6 +29,7 @@ function required(value: string, code: string): string {
 export class GitLabChangeRequestExecutor {
   private readonly instanceOrigin: string;
   private readonly apiToken: string;
+  private readonly explicitGitLabRepositoryUrls: Set<string>;
   private readonly claimantId: string;
   private readonly fetchImpl: FetchLike;
   private readonly requestTimeoutMs: number;
@@ -38,6 +40,9 @@ export class GitLabChangeRequestExecutor {
   ) {
     this.instanceOrigin = new URL(required(options.instanceOrigin, "GITLAB_INSTANCE_ORIGIN_INVALID")).origin;
     this.apiToken = required(options.apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
+    this.explicitGitLabRepositoryUrls = new Set(
+      (options.explicitGitLabRepositoryUrls ?? []).map((url) => url.trim()).filter(Boolean),
+    );
     this.claimantId = required(options.claimantId ?? "hub:gitlab-change-request", "INVALID_CHANGE_REQUEST_CLAIMANT");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
@@ -46,9 +51,25 @@ export class GitLabChangeRequestExecutor {
     }
   }
 
+  private explicitProviderFor(
+    repositoryUrl: string,
+    recordProvider?: "github" | "gitlab" | null,
+  ): "github" | "gitlab" | undefined {
+    if (recordProvider) return recordProvider;
+    if (this.explicitGitLabRepositoryUrls.has(repositoryUrl.trim())) return "gitlab";
+    return undefined;
+  }
+
   async runOnce(): Promise<boolean> {
-    const claim = this.store.claimForHubGitLab(this.instanceOrigin, this.claimantId);
+    const claim = this.store.claimForHubGitLab(
+      this.instanceOrigin,
+      this.claimantId,
+      undefined,
+      undefined,
+      this.explicitGitLabRepositoryUrls,
+    );
     if (!claim) return false;
+    const explicitProvider = this.explicitProviderFor(claim.repositoryUrl, claim.targetProvider);
 
     let result: ChangeRequestResult;
     try {
@@ -57,6 +78,8 @@ export class GitLabChangeRequestExecutor {
         this.instanceOrigin,
         this.apiToken,
         this.fetchImpl,
+        this.requestTimeoutMs,
+        explicitProvider,
       );
       result = await provider.create({
         repositoryIdentity: claim.repositoryIdentity,
@@ -71,11 +94,11 @@ export class GitLabChangeRequestExecutor {
     } catch (error) {
       const raw = error instanceof Error ? error.message : "CHANGE_REQUEST_CREATE_FAILED";
       const errorCode = /^[A-Z][A-Z0-9_]{0,79}$/.test(raw) ? raw : "CHANGE_REQUEST_CREATE_FAILED";
-      this.store.complete(claim, { success: false, errorCode });
+      this.store.complete(claim, { success: false, errorCode }, undefined, explicitProvider);
       return true;
     }
 
-    this.store.complete(claim, { success: true, ...result });
+    this.store.complete(claim, { success: true, ...result }, undefined, explicitProvider);
     return true;
   }
   async getStatus(record: WorkChangeRequestRecord): Promise<{ state: string; mergedAt: string | null }> {
@@ -83,17 +106,23 @@ export class GitLabChangeRequestExecutor {
       throw new Error("CHANGE_REQUEST_NOT_CREATED");
     }
     if (record.provider !== "gitlab") throw new Error("CHANGE_REQUEST_PROVIDER_MISMATCH");
-    assertChangeRequestResultMatchesRepository(record.repositoryUrl, {
-      provider: "gitlab",
-      externalId: record.externalId,
-      url: record.url,
-    });
+    const explicitProvider = this.explicitProviderFor(record.repositoryUrl, record.targetProvider);
+    assertChangeRequestResultMatchesRepository(
+      record.repositoryUrl,
+      {
+        provider: "gitlab",
+        externalId: record.externalId,
+        url: record.url,
+      },
+      explicitProvider,
+    );
     const provider = createHubGitLabChangeRequestProvider(
       record.repositoryUrl,
       this.instanceOrigin,
       this.apiToken,
       this.fetchImpl,
       this.requestTimeoutMs,
+      explicitProvider,
     );
     return provider.getStatus(record.externalId);
   }
@@ -102,12 +131,14 @@ export class GitLabChangeRequestExecutor {
     if (publication.state !== "pushed" || !publication.commitSha || !publication.executionSnapshot) {
       throw new Error("PUBLICATION_NOT_PUSHED");
     }
+    const repositoryUrl = publication.executionSnapshot.repositoryUrl;
     const provider = createHubGitLabPipelineStatusProvider(
-      publication.executionSnapshot.repositoryUrl,
+      repositoryUrl,
       this.instanceOrigin,
       this.apiToken,
       this.fetchImpl,
       this.requestTimeoutMs,
+      this.explicitProviderFor(repositoryUrl),
     );
     return provider.getLatestForCommit(publication.commitSha, publication.branchName);
   }

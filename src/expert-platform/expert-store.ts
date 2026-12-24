@@ -54,10 +54,13 @@ export interface RepositoryVerificationPolicy {
   required: VerificationPolicyStep[];
 }
 
+export type GitRepositoryProvider = "github" | "gitlab";
+
 export interface ExpertSourceRepository {
   id: string;
   url: string;
   branch: string;
+  provider?: GitRepositoryProvider;
   credentialRef?: string;
   gitProxyUrl?: string;
   publicationPolicy?: RepositoryPublicationPolicy;
@@ -369,6 +372,7 @@ export class ExpertStore {
           !repo.id.trim() ||
           !repo.url.trim() ||
           !repo.branch.trim() ||
+          (repo.provider !== undefined && repo.provider !== "github" && repo.provider !== "gitlab") ||
           !this.validPublicationPolicy(repo.publicationPolicy) ||
           !this.validVerificationPolicy(repo.verificationPolicy),
       ) ||

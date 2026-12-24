@@ -1421,6 +1421,7 @@ export class WorkOrchestrator {
           "@" +
           (publication.repositoryIdentityRevision ?? publication.publicationPolicyRevision),
         repositoryUrl: snapshot.repositoryUrl,
+        ...(repository.provider ? { targetProvider: repository.provider } : {}),
         headBranch: publication.branchName,
         headCommit: publication.commitSha,
         baseBranch: snapshot.defaultBranch,
@@ -2280,6 +2281,7 @@ export class WorkOrchestrator {
                 "@" +
                 (publication.repositoryIdentityRevision ?? publication.publicationPolicyRevision),
               repositoryUrl: snapshot.repositoryUrl,
+              ...(repository?.provider ? { targetProvider: repository.provider } : {}),
               headBranch: publication.branchName,
               headCommit: publication.commitSha,
               baseBranch: snapshot.defaultBranch,

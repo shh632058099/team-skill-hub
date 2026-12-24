@@ -43,7 +43,7 @@ import { GitLabIssueInbox } from "./expert-platform/gitlab-issue-inbox.js";
 import { registerGitLabIssueWebhookRoute } from "./expert-platform/gitlab-issue-webhook.js";
 import {
   loadGitLabIssueIntegrationConfig,
-  resolveGitLabIssueRepositoryUrl,
+  resolveGitLabIssueRepository,
 } from "./expert-platform/gitlab-issue-config.js";
 import { GitLabIssueIngestion } from "./expert-platform/gitlab-issue-ingestion.js";
 import { GitLabIssueEventProcessor } from "./expert-platform/gitlab-issue-processor.js";
@@ -204,7 +204,7 @@ export async function startServer(
   const workRuntimeDb = process.env.EXPERT_RUNTIME_DB?.trim();
   const expertStore = workRuntimeDb ? new ExpertStore(workRuntimeDb) : undefined;
   const gitLabIssueConfig = loadGitLabIssueIntegrationConfig(process.env, (mapping) =>
-    resolveGitLabIssueRepositoryUrl(expertStore, mapping),
+    resolveGitLabIssueRepository(expertStore, mapping),
   );
   const gitLabChangeRequestConfig = loadGitLabChangeRequestConfig(
     expertStore,
@@ -313,6 +313,7 @@ export async function startServer(
       gitLabChangeRequestExecutor = new GitLabChangeRequestExecutor(changeRequests, {
         instanceOrigin: gitLabChangeRequestConfig.instanceOrigin,
         apiToken: gitLabChangeRequestConfig.apiToken,
+        explicitGitLabRepositoryUrls: gitLabChangeRequestConfig.explicitGitLabRepositoryUrls,
       });
     }
     const tasks = new ExpertTaskStore(workRuntimeDb);

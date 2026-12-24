@@ -357,3 +357,44 @@ test("transient change request failures use durable bounded backoff", () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("change request routes explicit targetProvider=gitlab on custom host to Hub only", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "work-change-request-explicit-provider-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const record = store.createOrReuse(
+      {
+        ...fixture(),
+        publicationId: "pub-custom-gitlab",
+        idempotencyKey: "publication:pub-custom-gitlab",
+        repositoryUrl: "git@bstcd.stuffs.biz:middleware/ota/libota.git",
+        targetProvider: "gitlab",
+      },
+      1000,
+    );
+    assert.equal(record.targetProvider, "gitlab");
+    assert.equal(store.claim("worker-1", 1100, 30_000), null);
+
+    const hubClaim = store.claimForHubGitLab("https://bstcd.stuffs.biz", "hub:gitlab-mr", 1200, 30_000)!;
+    assert.equal(hubClaim.changeRequestId, record.changeRequestId);
+    assert.equal(hubClaim.targetProvider, "gitlab");
+
+    const created = store.complete(
+      hubClaim,
+      {
+        success: true,
+        provider: "gitlab",
+        externalId: "42",
+        url: "https://bstcd.stuffs.biz/middleware/ota/libota/-/merge_requests/42",
+        headCommit: "c".repeat(40),
+        baseBranch: "main",
+      },
+      1300,
+    );
+    assert.equal(created.state, "created");
+    assert.equal(created.provider, "gitlab");
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

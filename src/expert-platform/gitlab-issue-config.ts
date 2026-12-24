@@ -1,16 +1,17 @@
 import type { GitLabIssueProjectMapping } from "./gitlab-issue-types.js";
-import type { ExpertStore } from "./expert-store.js";
+import type { ExpertStore, GitRepositoryProvider } from "./expert-store.js";
 import {
   changeRequestProviderIdForRepositoryUrl,
   changeRequestRepositoryOriginForUrl,
 } from "./git-change-request-provider.js";
 
-export type GitLabIssueRepositoryResolver = (mapping: GitLabIssueProjectMapping) => string;
+export type GitLabIssueRepositoryTarget = { url: string; provider?: GitRepositoryProvider };
+export type GitLabIssueRepositoryResolver = (mapping: GitLabIssueProjectMapping) => string | GitLabIssueRepositoryTarget;
 
-export function resolveGitLabIssueRepositoryUrl(
+export function resolveGitLabIssueRepository(
   experts: Pick<ExpertStore, "getDeployment"> | undefined,
   mapping: GitLabIssueProjectMapping,
-): string {
+): GitLabIssueRepositoryTarget {
   if (!mapping.deploymentId || !mapping.repositoryId) throw new Error("repository_mapping_missing");
   if (!experts) throw new Error("repository_deployment_missing");
   let deployment: ReturnType<ExpertStore["getDeployment"]>;
@@ -28,7 +29,18 @@ export function resolveGitLabIssueRepositoryUrl(
     (repository) => repository.id === mapping.repositoryId && Boolean(repository.url.trim()),
   );
   if (matches.length !== 1) throw new Error("repository_mapping_repository_missing");
-  return matches[0]!.url;
+  const repo = matches[0]!;
+  return {
+    url: repo.url,
+    ...(repo.provider ? { provider: repo.provider } : {}),
+  };
+}
+
+export function resolveGitLabIssueRepositoryUrl(
+  experts: Pick<ExpertStore, "getDeployment"> | undefined,
+  mapping: GitLabIssueProjectMapping,
+): string {
+  return resolveGitLabIssueRepository(experts, mapping).url;
 }
 
 export interface GitLabIssueConfiguredProject {
@@ -175,8 +187,15 @@ export function loadGitLabIssueIntegrationConfig(
         continue;
       }
       let repositoryUrl: string;
+      let repositoryProvider: GitRepositoryProvider | undefined;
       try {
-        repositoryUrl = resolveRepositoryUrl(parsed.mapping);
+        const resolved = resolveRepositoryUrl(parsed.mapping);
+        if (typeof resolved === "string") {
+          repositoryUrl = resolved;
+        } else {
+          repositoryUrl = resolved.url;
+          repositoryProvider = resolved.provider;
+        }
       } catch (error) {
         const code = error instanceof Error ? error.message : "";
         const knownCodes = new Set([
@@ -191,7 +210,7 @@ export function loadGitLabIssueIntegrationConfig(
       }
       let instanceUrl: string;
       try {
-        if (changeRequestProviderIdForRepositoryUrl(repositoryUrl) !== "gitlab") {
+        if (changeRequestProviderIdForRepositoryUrl(repositoryUrl, repositoryProvider) !== "gitlab") {
           throw new Error("repository_url_not_gitlab");
         }
         const origin = changeRequestRepositoryOriginForUrl(repositoryUrl);

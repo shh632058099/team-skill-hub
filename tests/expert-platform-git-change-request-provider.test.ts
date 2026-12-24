@@ -461,3 +461,77 @@ test("GitLab status reader enforces its bounded request timeout", async () => {
   );
   await assert.rejects(() => provider.getStatus("23"), /CHANGE_REQUEST_STATUS_TIMEOUT/);
 });
+
+test("explicit provider enables self-hosted GitLab hosts without gitlab in hostname", async () => {
+  const urls = [
+    "git@bstcd.stuffs.biz:middleware/ota/libota.git",
+    "ssh://git@bstcd.stuffs.biz/middleware/ota/libota.git",
+    "https://bstcd.stuffs.biz/middleware/ota/libota.git",
+  ];
+
+  for (const repoUrl of urls) {
+    const provider = createHubGitLabChangeRequestProvider(
+      repoUrl,
+      "https://bstcd.stuffs.biz",
+      "hub-api-token",
+      async (url) => {
+        assert.match(String(url), /^https:\/\/bstcd\.stuffs\.biz\/api\/v4\/projects\/middleware%2Fota%2Flibota\/merge_requests/);
+        return new Response(
+          JSON.stringify({
+            iid: 99,
+            web_url: "https://bstcd.stuffs.biz/middleware/ota/libota/-/merge_requests/99",
+            state: "opened",
+            sha: "c".repeat(40),
+            source_branch: "tsh/work-a1",
+            target_branch: "main",
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+      10_000,
+      "gitlab",
+    );
+
+    const created = await provider.create({ ...input(), credentialGrantRef: "gh-cred" });
+    assert.equal(created.provider, "gitlab");
+    assert.equal(created.externalId, "99");
+    assert.equal(created.url, "https://bstcd.stuffs.biz/middleware/ota/libota/-/merge_requests/99");
+
+    assert.throws(
+      () => createHubGitLabChangeRequestProvider(repoUrl, "https://bstcd.stuffs.biz", "hub-api-token"),
+      /CHANGE_REQUEST_TARGET_MISMATCH/,
+    );
+  }
+});
+
+test("createGitChangeRequestProvider passes explicitProvider=github to GitHubChangeRequestProvider", async () => {
+  const previous = process.env.TEST_CHANGE_REQUEST_TOKEN;
+  process.env.TEST_CHANGE_REQUEST_TOKEN = "gh-secret";
+  try {
+    const provider = createGitChangeRequestProvider(
+      "https://git.internal.corp/team/project.git",
+      { "gh-cred": { type: "https-token", tokenEnv: "TEST_CHANGE_REQUEST_TOKEN" } },
+      async (url) => {
+        assert.match(String(url), /^https:\/\/git\.internal\.corp\/api\/v3\/repos\/team\/project\/pulls/);
+        return new Response(
+          JSON.stringify({
+            number: 55,
+            html_url: "https://git.internal.corp/team/project/pull/55",
+            head: { sha: "c".repeat(40) },
+            base: { ref: "main" },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      },
+      "github",
+    );
+
+    const created = await provider.create({ ...input(), credentialGrantRef: "gh-cred" });
+    assert.equal(created.provider, "github");
+    assert.equal(created.externalId, "55");
+    assert.equal(created.url, "https://git.internal.corp/team/project/pull/55");
+  } finally {
+    if (previous === undefined) delete process.env.TEST_CHANGE_REQUEST_TOKEN;
+    else process.env.TEST_CHANGE_REQUEST_TOKEN = previous;
+  }
+});

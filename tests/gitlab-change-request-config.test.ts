@@ -43,7 +43,7 @@ function putDeployment(
   input: {
     id: string;
     active?: boolean;
-    repositories: Array<{ id: string; url: string; publication?: boolean }>;
+    repositories: Array<{ id: string; url: string; provider?: "github" | "gitlab"; publication?: boolean }>;
   },
 ) {
   store.putDeployment({
@@ -54,6 +54,7 @@ function putDeployment(
       id: repository.id,
       url: repository.url,
       branch: "main",
+      ...(repository.provider ? { provider: repository.provider } : {}),
       ...(repository.publication === false ? {} : { publicationPolicy }),
     })),
     principals: ["alice"],
@@ -245,6 +246,181 @@ test("GitLab MR config permits the shared token when enabled Issue and MR integr
 
     assert.equal(config.enabled, true);
     assert.equal(config.instanceOrigin, "https://gitlab.example.test");
+  } finally {
+    f.close();
+  }
+});
+
+test("GitLab MR config enables self-hosted hosts when repository declares explicit provider=gitlab", async () => {
+  const f = fixture();
+  try {
+    putDeployment(f.store, {
+      id: "ota-custom-host",
+      repositories: [
+        {
+          id: "libota",
+          url: "git@bstcd.stuffs.biz:middleware/ota/libota.git",
+          provider: "gitlab",
+        },
+      ],
+    });
+
+    const config = loadGitLabChangeRequestConfig(f.store, { GITLAB_TOKEN: "shared-hub-api-token" });
+    assert.equal(config.enabled, true);
+    assert.equal(config.instanceOrigin, "https://bstcd.stuffs.biz");
+
+    const changeRequests = new WorkChangeRequestStore(path.join(f.dir, "cr.sqlite"));
+    try {
+      changeRequests.createOrReuse(
+        {
+          workItemId: "work-custom-1",
+          workAttemptId: "attempt-1",
+          publicationId: "pub-custom-1",
+          ownerWorkerId: "worker-1",
+          repositoryIdentity: "libota@1",
+          repositoryUrl: "git@bstcd.stuffs.biz:middleware/ota/libota.git",
+          targetProvider: "gitlab",
+          headBranch: "tsh/work-custom-1",
+          headCommit: "c".repeat(40),
+          baseBranch: "main",
+          title: "Custom GitLab host MR",
+          body: "Body",
+          idempotencyKey: "publication:pub-custom-1",
+          credentialGrantRef: "gitlab-cred",
+        },
+        1000,
+      );
+
+      const executor = new GitLabChangeRequestExecutor(changeRequests, {
+        instanceOrigin: config.instanceOrigin,
+        apiToken: config.apiToken,
+        fetchImpl: async () =>
+          new Response(
+            JSON.stringify({
+              iid: 101,
+              web_url: "https://bstcd.stuffs.biz/middleware/ota/libota/-/merge_requests/101",
+              state: "opened",
+              sha: "c".repeat(40),
+              source_branch: "tsh/work-custom-1",
+              target_branch: "main",
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          ),
+      });
+
+      const handled = await executor.runOnce();
+      assert.equal(handled, true);
+      const created = changeRequests.getByPublication("pub-custom-1")!;
+      assert.equal(created.state, "created");
+      assert.equal(created.provider, "gitlab");
+      assert.equal(created.externalId, "101");
+      assert.equal(created.url, "https://bstcd.stuffs.biz/middleware/ota/libota/-/merge_requests/101");
+    } finally {
+      changeRequests.close();
+    }
+  } finally {
+    f.close();
+  }
+});
+
+test("GitLab MR executor claims legacy null target_provider CRs and reads pipeline status on custom host", async () => {
+  const f = fixture();
+  try {
+    const repoUrl = "git@bstcd.stuffs.biz:middleware/ota/libota.git";
+    putDeployment(f.store, {
+      id: "ota-custom-legacy",
+      repositories: [{ id: "libota", url: repoUrl, provider: "gitlab" }],
+    });
+
+    const config = loadGitLabChangeRequestConfig(f.store, { GITLAB_TOKEN: "shared-hub-api-token" });
+    assert.equal(config.enabled, true);
+    assert.deepEqual(config.explicitGitLabRepositoryUrls, [repoUrl]);
+
+    const changeRequests = new WorkChangeRequestStore(path.join(f.dir, "cr-legacy.sqlite"));
+    try {
+      // Simulate a pre-upgrade pending CR row where target_provider is NULL.
+      changeRequests.createOrReuse(
+        {
+          workItemId: "work-legacy-1",
+          workAttemptId: "attempt-1",
+          publicationId: "pub-legacy-1",
+          ownerWorkerId: "worker-1",
+          repositoryIdentity: "libota@1",
+          repositoryUrl: repoUrl,
+          headBranch: "tsh/work-legacy-1",
+          headCommit: "c".repeat(40),
+          baseBranch: "main",
+          title: "Legacy custom GitLab host MR",
+          body: "Body",
+          idempotencyKey: "publication:pub-legacy-1",
+          credentialGrantRef: "gitlab-cred",
+        },
+        1000,
+      );
+
+      const executor = new GitLabChangeRequestExecutor(changeRequests, {
+        instanceOrigin: config.instanceOrigin,
+        apiToken: config.apiToken,
+        explicitGitLabRepositoryUrls: config.explicitGitLabRepositoryUrls,
+        fetchImpl: async (url) => {
+          const target = String(url);
+          if (target.includes("/pipelines?")) {
+            return new Response(
+              JSON.stringify([
+                {
+                  id: 77,
+                  sha: "c".repeat(40),
+                  ref: "tsh/work-legacy-1",
+                  status: "success",
+                  created_at: "2026-12-24T10:00:00Z",
+                },
+              ]),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              iid: 102,
+              web_url: "https://bstcd.stuffs.biz/middleware/ota/libota/-/merge_requests/102",
+              state: "opened",
+              sha: "c".repeat(40),
+              source_branch: "tsh/work-legacy-1",
+              target_branch: "main",
+            }),
+            { status: 201, headers: { "content-type": "application/json" } },
+          );
+        },
+      });
+
+      const handled = await executor.runOnce();
+      assert.equal(handled, true);
+      const created = changeRequests.getByPublication("pub-legacy-1")!;
+      assert.equal(created.state, "created");
+      assert.equal(created.provider, "gitlab");
+      assert.equal(created.externalId, "102");
+
+      const pipeline = await executor.getPipelineStatus({
+        publicationId: "pub-legacy-1",
+        workItemId: "work-legacy-1",
+        workAttemptId: "attempt-1",
+        ownerWorkerId: "worker-1",
+        repositoryId: "libota",
+        repositoryIdentityRevision: 1,
+        publicationPolicyRevision: 1,
+        branchName: "tsh/work-legacy-1",
+        commitSha: "c".repeat(40),
+        state: "pushed",
+        executionSnapshot: {
+          repositoryUrl: repoUrl,
+          defaultBranch: "main",
+          credentialRef: "gitlab-cred",
+        },
+      } as never);
+      assert.equal(pipeline?.id, 77);
+      assert.equal(pipeline?.status, "success");
+    } finally {
+      changeRequests.close();
+    }
   } finally {
     f.close();
   }
