@@ -18,6 +18,8 @@ const APT_UPDATE_TIMEOUT_SECONDS = 60;
 const APT_INSTALL_TIMEOUT_SECONDS = 300;
 const APT_NETWORK_OPTIONS = [
   "-o",
+  "Acquire::Check-Valid-Until=false",
+  "-o",
   "Acquire::Retries=2",
   "-o",
   "Acquire::http::Timeout=20",

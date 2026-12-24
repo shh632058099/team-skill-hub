@@ -146,6 +146,8 @@ test("installer mutates the live container, snapshots it, and advances only afte
     "60s",
     "apt-get",
     "-o",
+    "Acquire::Check-Valid-Until=false",
+    "-o",
     "Acquire::Retries=2",
     "-o",
     "Acquire::http::Timeout=20",
@@ -164,6 +166,8 @@ test("installer mutates the live container, snapshots it, and advances only afte
     "--kill-after=5s",
     "300s",
     "apt-get",
+    "-o",
+    "Acquire::Check-Valid-Until=false",
     "-o",
     "Acquire::Retries=2",
     "-o",
@@ -275,6 +279,7 @@ test("installer retries a bounded apt update for both live task and clean builde
   assert.equal(updateCalls.length, 4);
   for (const args of updateCalls) {
     assert.deepEqual(args.slice(4, 8), ["timeout", "--signal=TERM", "--kill-after=5s", "60s"]);
+    assert.ok(args.includes("Acquire::Check-Valid-Until=false"));
     assert.ok(args.includes("Acquire::Retries=2"));
     assert.ok(args.includes("Acquire::http::Timeout=20"));
     assert.ok(args.includes("Acquire::https::Timeout=20"));
