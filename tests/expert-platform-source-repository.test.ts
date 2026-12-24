@@ -151,6 +151,24 @@ test("CMake and CTest template emits isolated build/unit steps and never hides m
     /CONFLICTING_VERIFICATION_CONFIG/,
   );
 });
+
+test("normalizeSourceRepository preserves explicit provider and rejects invalid values", () => {
+  const custom = normalizeSourceRepository({
+    url: "git@bstcd.stuffs.biz:middleware/ota/libota.git",
+    branch: "main",
+    provider: "gitlab",
+  });
+  assert.equal(custom.provider, "gitlab");
+  assert.throws(
+    () =>
+      normalizeSourceRepository({
+        url: "git@bstcd.stuffs.biz:middleware/ota/libota.git",
+        branch: "main",
+        provider: "bitbucket" as never,
+      }),
+    /INVALID_SOURCE_REPOSITORY_PROVIDER/,
+  );
+});
 test("repository preparation skips automatic Git LFS smudge for code checkouts", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "expert-repository-lfs-skip-"));
   let observed: NodeJS.ProcessEnv | undefined;

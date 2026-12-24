@@ -489,13 +489,14 @@ export class WorkChangeRequestStore {
 
       const changed = this.db
         .prepare(
-          "UPDATE work_change_requests SET state=?,provider=?,external_id=?,url=?,retry_count=?,next_attempt_at=?,last_error_code=?," +
+          "UPDATE work_change_requests SET state=?,provider=?,target_provider=COALESCE(target_provider,?),external_id=?,url=?,retry_count=?,next_attempt_at=?,last_error_code=?," +
             "operation_lease_until=NULL,operation_claimed_worker_id=NULL,updated_at=? " +
             "WHERE change_request_id=? AND operation_fencing=? AND operation_claimed_worker_id=?",
         )
         .run(
           state,
           provider,
+          state === "created" ? (current.targetProvider ?? explicitProvider ?? null) : null,
           externalId,
           url,
           retryCount,
@@ -570,13 +571,14 @@ export class WorkChangeRequestStore {
 
       const changed = this.db
         .prepare(
-          "UPDATE work_change_requests SET state=?,provider=?,external_id=?,url=?,next_attempt_at=?,last_error_code=?," +
+          "UPDATE work_change_requests SET state=?,provider=?,target_provider=COALESCE(target_provider,?),external_id=?,url=?,next_attempt_at=?,last_error_code=?," +
             "operation_lease_until=NULL,operation_claimed_worker_id=NULL,updated_at=? " +
             "WHERE change_request_id=? AND state='blocked' AND operation_fencing=?",
         )
         .run(
           state,
           provider,
+          state === "created" ? (current.targetProvider ?? explicitProvider ?? null) : null,
           externalId,
           url,
           nextAttemptAt,

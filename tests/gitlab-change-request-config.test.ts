@@ -397,6 +397,7 @@ test("GitLab MR executor claims legacy null target_provider CRs and reads pipeli
       const created = changeRequests.getByPublication("pub-legacy-1")!;
       assert.equal(created.state, "created");
       assert.equal(created.provider, "gitlab");
+      assert.equal(created.targetProvider, "gitlab");
       assert.equal(created.externalId, "102");
 
       const pipeline = await executor.getPipelineStatus({

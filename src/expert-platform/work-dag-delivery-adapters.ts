@@ -147,11 +147,15 @@ export function currentChangeRequestForContext(
     if (!request.provider || !request.externalId || !request.url) {
       throw new Error("CHANGE_REQUEST_ARTIFACT_IDENTITY_MISMATCH");
     }
-    assertChangeRequestResultMatchesRepository(request.repositoryUrl, {
-      provider: request.provider,
-      externalId: request.externalId,
-      url: request.url,
-    });
+    assertChangeRequestResultMatchesRepository(
+      request.repositoryUrl,
+      {
+        provider: request.provider,
+        externalId: request.externalId,
+        url: request.url,
+      },
+      request.targetProvider ?? undefined,
+    );
   }
   return request;
 }

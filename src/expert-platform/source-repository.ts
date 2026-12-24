@@ -5,6 +5,7 @@ import type { ExpertSourceRepository } from "./expert-store.js";
 export type SourceRepositoryInput = {
   url: string;
   branch: string;
+  provider?: ExpertSourceRepository["provider"];
   credentialRef?: string;
   gitProxyUrl?: string;
   publicationPolicy?: ExpertSourceRepository["publicationPolicy"];
@@ -68,6 +69,10 @@ export function normalizeSourceRepository(input: SourceRepositoryInput): ExpertS
     branch.endsWith(".lock")
   ) {
     throw new Error("INVALID_SOURCE_REPOSITORY_BRANCH");
+  }
+  const provider = input.provider;
+  if (provider !== undefined && provider !== "github" && provider !== "gitlab") {
+    throw new Error("INVALID_SOURCE_REPOSITORY_PROVIDER");
   }
   const credentialRef = input.credentialRef?.trim() || undefined;
   if (credentialRef && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(credentialRef)) {
@@ -164,6 +169,7 @@ export function normalizeSourceRepository(input: SourceRepositoryInput): ExpertS
     id: sourceRepositoryId(url, branch),
     url,
     branch,
+    ...(provider ? { provider } : {}),
     ...(credentialRef ? { credentialRef } : {}),
     ...(gitProxyUrl ? { gitProxyUrl } : {}),
     ...(publicationPolicy ? { publicationPolicy } : {}),

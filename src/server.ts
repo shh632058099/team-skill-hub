@@ -2568,6 +2568,7 @@ export async function startServer(
           z.object({
             url: z.string().trim().min(1).max(2048),
             branch: z.string().trim().min(1).max(250),
+            provider: z.enum(["github", "gitlab"]).optional(),
             credentialRef: z.string().trim().max(100).optional(),
             gitProxyUrl: z.string().trim().max(2048).optional(),
             publicationPolicy: repositoryPublicationPolicySchema.optional(),
