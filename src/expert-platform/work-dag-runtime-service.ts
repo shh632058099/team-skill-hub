@@ -129,6 +129,14 @@ function semanticAgentBlocker(execution: WorkDagNodeExecutionRecord): { code: st
 const RECONCILE_FAILURE_BACKOFF_BASE_MS = 2_000;
 const RECONCILE_FAILURE_BACKOFF_MAX_MS = 30_000;
 const RECONCILE_FAILURE_CIRCUIT_BREAKER_THRESHOLD = 5;
+const DETERMINISTIC_RECONCILE_ERROR_CODES = new Set([
+  "INVALID_WORK_REQUEST",
+  "INVALID_REVIEW_DECISION",
+  "INVALID_REWORK_REQUEST",
+  "WORK_SUBJECT_REQUIRED",
+  "WORK_ATTEMPT_NOT_FOUND",
+  "WORK_REWORK_NOT_ALLOWED",
+]);
 
 export class WorkDagRuntime {
   private readonly ownerId = "work-dag-runtime:" + randomUUID();
@@ -936,18 +944,13 @@ export class WorkDagRuntime {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const code = /^[A-Z0-9_]{1,100}$/.test(message) ? message : "DAG_RECONCILE_FAILED";
+        const deterministic = DETERMINISTIC_RECONCILE_ERROR_CODES.has(code);
         const count = (failureState?.count ?? 0) + 1;
-        if (count >= RECONCILE_FAILURE_CIRCUIT_BREAKER_THRESHOLD) {
+        if (deterministic || count >= RECONCILE_FAILURE_CIRCUIT_BREAKER_THRESHOLD) {
+          const reason = deterministic ? "DAG_RECONCILE_DETERMINISTIC_FAILURE" : "DAG_RECONCILE_REPEATED_FAILURE";
           this.reconcileFailures.delete(workItemId);
           try {
-            this.block(
-              workItemId,
-              work.principalId,
-              work.scope,
-              "DAG_RECONCILE_REPEATED_FAILURE",
-              JSON.stringify({ code, count }),
-              now,
-            );
+            this.block(workItemId, work.principalId, work.scope, reason, JSON.stringify({ code, count }), now);
           } catch (blockError) {
             console.warn(
               JSON.stringify({
@@ -967,6 +970,7 @@ export class WorkDagRuntime {
               workItemId,
               dagRevision: work.currentDagRevision,
               code,
+              reason,
               consecutiveFailures: count,
             }),
           );

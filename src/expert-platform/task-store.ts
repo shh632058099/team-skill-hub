@@ -168,6 +168,7 @@ export type TaskRecord = {
   executionReservationRef: string | null;
   runtimeSessionId: string | null;
   runId: string | null;
+  structuredSubmission: TaskStructuredSubmission | null;
   /** True when this submission reused a task created by an earlier submission. */
   reusedExistingTask?: boolean;
   deduplicationReason?: "idempotency_key" | "same_source_request" | "same_active_session_task";
@@ -176,6 +177,13 @@ export type TaskRecord = {
   activeSessionTaskStatus?: TaskStatus;
 };
 export type TaskSourceMetadata = { repositoryUrl?: string; repositoryBranch?: string; commitSha?: string };
+
+export interface TaskStructuredSubmission {
+  kind: "review_result" | "agent_outcome";
+  runId: string;
+  payload: Record<string, unknown>;
+  submittedAt: number;
+}
 
 export type TaskRunTurnRecord = {
   taskId: string;
@@ -373,6 +381,9 @@ export class ExpertTaskStore {
     this.ensureTaskColumn("created_at", "INTEGER");
     this.ensureTaskColumn("work_item_id", "TEXT");
     this.ensureTaskColumn("work_attempt_id", "TEXT");
+    this.ensureTaskColumn("structured_submission_json", "TEXT");
+    this.ensureTaskColumn("structured_submission_run_id", "TEXT");
+    this.ensureTaskColumn("structured_submission_at", "INTEGER");
     this.dropTaskColumnIfExists("workflow_id");
     this.dropTaskColumnIfExists("workflow_version");
     this.ensureTaskColumn("workspace_key", "TEXT");
@@ -839,6 +850,7 @@ export class ExpertTaskStore {
         executionReservationRef: null,
         runtimeSessionId: null,
         runId: null,
+        structuredSubmission: null,
         ...sessionTask,
       };
     } catch (error) {
@@ -944,8 +956,8 @@ export class ExpertTaskStore {
         )
         .run(now, taskId);
       const collaborationToken =
-        row.source_client === "work_dag" &&
-        row.execution_kind === "agent" &&
+        ["work_dag", "work_dag_review", "work_dag_shared_review"].includes(String(row.source_client ?? "")) &&
+        ["agent", "review"].includes(String(row.execution_kind ?? "")) &&
         row.work_item_id != null &&
         row.work_attempt_id != null &&
         String(row.idempotency_key).startsWith("dag:")
@@ -1747,6 +1759,67 @@ export class ExpertTaskStore {
       fencing: Number(row.collaboration_fencing),
       callCount: Number(row.collaboration_call_count),
     };
+  }
+
+  getExecutionSubmissionContext(token: string, now = Date.now()): ExpertTaskCollaborationContext {
+    if (!/^shc_[A-Za-z0-9_-]{43}$/.test(token) || !Number.isFinite(now)) {
+      throw new Error("EXECUTION_CONTEXT_INVALID");
+    }
+    const tokenHash = createHash("sha256").update(token).digest("hex");
+    const row = this.db
+      .prepare(
+        "SELECT t.*, c.run_id AS collaboration_run_id, c.worker_id AS collaboration_worker_id, c.fencing AS collaboration_fencing, c.call_count AS collaboration_call_count FROM expert_task_collaboration_capabilities c JOIN expert_tasks t ON t.task_id=c.task_id WHERE c.token_hash=? AND t.status='running' AND t.run_id=c.run_id AND t.worker_id=c.worker_id AND t.fencing=c.fencing AND t.lease_until>=? AND t.cancellation_requested=0 AND t.source_client IN ('work_dag','work_dag_review','work_dag_shared_review') AND t.execution_kind IN ('agent','review') AND t.work_item_id IS NOT NULL AND t.work_attempt_id IS NOT NULL AND t.idempotency_key LIKE 'dag:%' AND c.revoked_at IS NULL",
+      )
+      .get(tokenHash, now) as Row | undefined;
+    if (!row) throw new Error("EXECUTION_CONTEXT_INVALID");
+    return {
+      task: this.fromRow(row),
+      principalId: String(row.principal_id),
+      scope: String(row.scope),
+      workerId: String(row.collaboration_worker_id),
+      runId: String(row.collaboration_run_id),
+      fencing: Number(row.collaboration_fencing),
+      callCount: Number(row.collaboration_call_count),
+    };
+  }
+
+  recordStructuredSubmission(
+    context: ExpertTaskCollaborationContext,
+    submission: { kind: "review_result" | "agent_outcome"; payload: Record<string, unknown> },
+    now = Date.now(),
+  ): TaskStructuredSubmission {
+    const record: TaskStructuredSubmission = {
+      kind: submission.kind,
+      runId: context.runId,
+      payload: submission.payload,
+      submittedAt: now,
+    };
+    const serialized = JSON.stringify(record);
+    const updated = this.db
+      .prepare(
+        "UPDATE expert_tasks SET structured_submission_json=?,structured_submission_run_id=?,structured_submission_at=? WHERE task_id=? AND run_id=? AND worker_id=? AND fencing=? AND status='running'",
+      )
+      .run(
+        serialized,
+        context.runId,
+        now,
+        context.task.taskId,
+        context.runId,
+        context.workerId,
+        context.fencing,
+      );
+    if (Number(updated.changes) !== 1) throw new Error("STALE_ATTEMPT");
+    return record;
+  }
+
+  hasProtocolWarning(taskId: string, runId: string | null, code = "AGENT_OUTCOME_PROTOCOL_MISSING"): boolean {
+    if (!runId) return false;
+    const row = this.db
+      .prepare(
+        "SELECT 1 FROM expert_events WHERE task_id=? AND run_id=? AND event_type='agent.protocol_warning' AND details=? LIMIT 1",
+      )
+      .get(taskId, runId, code);
+    return Boolean(row);
   }
 
   reserveCollaborationContext(
@@ -2694,6 +2767,10 @@ export class ExpertTaskStore {
       executionReservationRef: row.execution_reservation_ref == null ? null : String(row.execution_reservation_ref),
       runtimeSessionId: row.runtime_session_id == null ? null : String(row.runtime_session_id),
       runId: row.run_id == null ? null : String(row.run_id),
+      structuredSubmission:
+        row.structured_submission_json == null
+          ? null
+          : (JSON.parse(String(row.structured_submission_json)) as TaskStructuredSubmission),
     };
   }
 }

@@ -420,6 +420,7 @@ export interface ReviewDecisionRecord {
   decision: ReviewDecision;
   reason: string | null;
   actorPrincipalId: string;
+  nodeExecutionId: string | null;
   createdAt: number;
 }
 
@@ -832,6 +833,7 @@ export class WorkOrchestrationStore {
         "  decision TEXT NOT NULL CHECK(decision IN ('accepted','rework','rejected')),",
         "  reason TEXT,",
         "  actor_principal_id TEXT NOT NULL,",
+        "  node_execution_id TEXT,",
         "  created_at INTEGER NOT NULL",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_work_review_item ON work_review_decisions(work_item_id,created_at);",
@@ -1100,6 +1102,17 @@ export class WorkOrchestrationStore {
     );
     if (!dagWaitColumns.has("condition_json"))
       this.db.exec("ALTER TABLE work_dag_waits ADD COLUMN condition_json TEXT");
+    const reviewDecisionColumns = new Set(
+      (this.db.prepare("PRAGMA table_info(work_review_decisions)").all() as Array<{ name: string }>).map(
+        (column) => column.name,
+      ),
+    );
+    if (!reviewDecisionColumns.has("node_execution_id")) {
+      this.db.exec("ALTER TABLE work_review_decisions ADD COLUMN node_execution_id TEXT");
+    }
+    this.db.exec(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_review_node_exec ON work_review_decisions(work_item_id,node_execution_id) WHERE node_execution_id IS NOT NULL;",
+    );
     this.db.exec("DROP TABLE IF EXISTS work_repository_workflow_defaults;");
     this.db.exec("DROP TABLE IF EXISTS work_workflows;");
     this.db.exec(
@@ -3678,6 +3691,189 @@ export class WorkOrchestrationStore {
         .get(reviewDecisionId) as Row;
       this.db.exec("COMMIT");
       return this.fromReviewRow(row);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Atomically record a DAG review decision (idempotent by `(work_item_id, node_execution_id)`)
+   * and apply its lifecycle transition in a single SQLite transaction.
+   */
+  applyDagReviewDecisionAtomically(
+    workItemId: string,
+    principalId: string,
+    scope: string,
+    input: {
+      nodeExecutionId: string;
+      subjectRevision: string;
+      decision: ReviewDecision;
+      reason?: string | null;
+      actorPrincipalId: string;
+      actorKind?: WorkActorKind;
+      actorSource?: string;
+      reworkContext?: string;
+      whatShouldChange?: string;
+      reworkLimit?: number | null;
+    },
+    now = Date.now(),
+  ): { record: ReviewDecisionRecord; alreadyRecorded: boolean; blockedForReworkLimit: boolean } {
+    const nodeExecutionId = requiredText(input.nodeExecutionId, 200);
+    const subjectRevision = requiredText(input.subjectRevision, 500);
+    const actorPrincipalId = requiredText(input.actorPrincipalId, 200) || principalId;
+    if (!nodeExecutionId || !subjectRevision || !["accepted", "rework", "rejected"].includes(input.decision)) {
+      throw new Error("INVALID_REVIEW_DECISION");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existingRow = this.db
+        .prepare("SELECT * FROM work_review_decisions WHERE work_item_id=? AND node_execution_id=?")
+        .get(workItemId, nodeExecutionId) as Row | undefined;
+      if (existingRow) {
+        this.db.exec("COMMIT");
+        return {
+          record: this.fromReviewRow(existingRow),
+          alreadyRecorded: true,
+          blockedForReworkLimit: false,
+        };
+      }
+
+      let workRow = this.db
+        .prepare("SELECT * FROM work_items WHERE work_item_id=? AND principal_id=? AND scope=?")
+        .get(workItemId, principalId, scope) as Row | undefined;
+      if (!workRow) throw new Error("WORK_NOT_FOUND");
+      let status = String(workRow.status) as WorkStatus;
+      let revision = Number(workRow.state_revision);
+      const activeAttemptRow = this.db
+        .prepare(
+          "SELECT * FROM work_attempts WHERE work_item_id=? AND status='active' ORDER BY sequence DESC LIMIT 1",
+        )
+        .get(workItemId) as Row | undefined;
+
+      if (activeAttemptRow) {
+        const attemptId = String(activeAttemptRow.work_attempt_id);
+        this.db
+          .prepare("UPDATE work_attempts SET status='succeeded',finished_at=? WHERE work_attempt_id=?")
+          .run(now, attemptId);
+        this.db
+          .prepare(
+            "UPDATE work_items SET status='waiting_review',active_work_attempt_id=NULL,state_revision=state_revision+1,updated_at=? WHERE work_item_id=? AND state_revision=?",
+          )
+          .run(now, workItemId, revision);
+        revision += 1;
+        status = "waiting_review";
+      } else if (status !== "waiting_review" && status !== "rework") {
+        this.db
+          .prepare(
+            "UPDATE work_items SET status='waiting_review',state_revision=state_revision+1,updated_at=? WHERE work_item_id=? AND state_revision=?",
+          )
+          .run(now, workItemId, revision);
+        revision += 1;
+        status = "waiting_review";
+      }
+
+      const trimmedReason = input.reason?.trim() || null;
+      const reviewDecisionId = randomUUID();
+      this.db
+        .prepare(
+          "INSERT INTO work_review_decisions(review_decision_id,work_item_id,subject_revision,decision,reason,actor_principal_id,node_execution_id,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        )
+        .run(
+          reviewDecisionId,
+          workItemId,
+          subjectRevision,
+          input.decision,
+          trimmedReason,
+          actorPrincipalId,
+          nodeExecutionId,
+          now,
+        );
+      this.db
+        .prepare("UPDATE work_items SET state_revision=state_revision+1,updated_at=? WHERE work_item_id=?")
+        .run(now, workItemId);
+      revision += 1;
+      this.event(
+        workItemId,
+        activeAttemptRow ? String(activeAttemptRow.work_attempt_id) : null,
+        "review.decided",
+        JSON.stringify({ reviewDecisionId, decision: input.decision, nodeExecutionId }),
+        now,
+        {
+          kind: input.actorKind ?? "unknown",
+          id: actorPrincipalId,
+          source: optionalText(input.actorSource, 100),
+        },
+        { kind: "review_decision", ref: reviewDecisionId },
+      );
+
+      let blockedForReworkLimit = false;
+      if (input.decision === "accepted") {
+        if (status === "waiting_review") {
+          this.db
+            .prepare("UPDATE work_items SET status='running',state_revision=state_revision+1,updated_at=? WHERE work_item_id=?")
+            .run(now, workItemId);
+        }
+      } else if (input.decision === "rework") {
+        if (typeof input.reworkLimit === "number" && Number.isSafeInteger(input.reworkLimit) && input.reworkLimit > 0) {
+          const reworkCount = Number(
+            (
+              this.db
+                .prepare("SELECT COUNT(*) AS count FROM work_attempts WHERE work_item_id=? AND reason='review_rework'")
+                .get(workItemId) as Row
+            ).count,
+          );
+          if (reworkCount >= input.reworkLimit) {
+            blockedForReworkLimit = true;
+            const blockContext = `SHARED_REVIEWER_MAX_REWORK_ATTEMPTS:${input.reworkLimit}`;
+            this.db
+              .prepare(
+                "UPDATE work_items SET status='blocked',blocked_reason='review_rework_limit_reached',blocked_context=?,blocked_at=?,blocked_resume_condition='manual',blocked_by_type='review',blocked_by_ref=?,state_revision=state_revision+1,updated_at=? WHERE work_item_id=?",
+              )
+              .run(blockContext, now, nodeExecutionId, now, workItemId);
+          }
+        }
+        if (!blockedForReworkLimit && status === "waiting_review") {
+          const originRow = this.db
+            .prepare("SELECT work_attempt_id FROM work_attempts WHERE work_item_id=? ORDER BY sequence DESC LIMIT 1")
+            .get(workItemId) as Row | undefined;
+          if (!originRow) throw new Error("WORK_ATTEMPT_NOT_FOUND");
+          const originWorkAttemptId = String(originRow.work_attempt_id);
+          const payload = JSON.stringify({
+            reason: "review_rework",
+            originWorkAttemptId,
+            reviewContext: optionalText(input.reworkContext, 4000),
+            whatShouldChange: optionalText(input.whatShouldChange, 4000),
+            createdBy: actorPrincipalId,
+          });
+          this.db
+            .prepare(
+              "UPDATE work_items SET status='rework',next_action_type='rework',next_action_at=?,next_action_context=?,state_revision=state_revision+1,updated_at=? WHERE work_item_id=?",
+            )
+            .run(now, payload, now, workItemId);
+          this.event(
+            workItemId,
+            null,
+            "work.rework",
+            JSON.stringify({ reason: "review_rework", originWorkAttemptId, createdBy: actorPrincipalId }),
+            now,
+          );
+        }
+      } else if (input.decision === "rejected") {
+        this.db
+          .prepare("UPDATE work_items SET status='failed',state_revision=state_revision+1,updated_at=? WHERE work_item_id=?")
+          .run(now, workItemId);
+      }
+
+      const row = this.db
+        .prepare("SELECT * FROM work_review_decisions WHERE review_decision_id=?")
+        .get(reviewDecisionId) as Row;
+      this.db.exec("COMMIT");
+      return {
+        record: this.fromReviewRow(row),
+        alreadyRecorded: false,
+        blockedForReworkLimit,
+      };
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -9384,6 +9580,7 @@ export class WorkOrchestrationStore {
       decision: String(row.decision) as ReviewDecision,
       reason: row.reason == null ? null : String(row.reason),
       actorPrincipalId: String(row.actor_principal_id),
+      nodeExecutionId: row.node_execution_id == null ? null : String(row.node_execution_id),
       createdAt: Number(row.created_at),
     };
   }

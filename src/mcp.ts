@@ -36,6 +36,12 @@ import { projectWorkActivityPage, type WorkActivityCursor } from "./expert-platf
 import { createExpertTaskDagAdapters } from "./expert-platform/work-dag-expert-adapters.js";
 import { createControlDagAdapters } from "./expert-platform/work-dag-control-adapters.js";
 import { createDeliveryDagAdapters } from "./expert-platform/work-dag-delivery-adapters.js";
+import { parseAgentReviewObject } from "./expert-platform/work-review.js";
+import {
+  downstreamReviewKinds,
+  downstreamReviewRequirementTexts,
+  reviewRequirementCatalog,
+} from "./expert-platform/work-dag-requirements.js";
 
 export interface McpExpertRuntime {
   expertTaskStore: ExpertTaskStore | null;
@@ -307,6 +313,8 @@ const WORKER_MCP_COLLABORATION_TOOLS = new Set([
   "recall_expert",
   "comment_dag_card",
   "request_dag_rework",
+  "submit_review_result",
+  "submit_agent_outcome",
 ]);
 
 const WORKER_MCP_READ_ONLY_TOOLS = new Set([
@@ -2188,6 +2196,173 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 ...input,
               }),
             );
+          },
+        );
+
+        registerTool(
+          "submit_review_result",
+          {
+            description:
+              "Submit the structured review decision for the current active DAG review task. Validates fields, requirementId scope, and coverage rules immediately and returns actionable errors so issues can be fixed before exiting. Does NOT advance DAG or WorkItem lifecycle state.",
+            inputSchema: z
+              .object({
+                decision: z.enum(["accepted", "rework"]),
+                summary: z.string().trim().min(1).max(4000).optional(),
+                reason: z.string().trim().min(1).max(4000).optional(),
+                findings: z.array(z.record(z.string(), z.unknown())).max(50).optional(),
+                requirementCoverage: z.array(z.record(z.string(), z.unknown())).max(100).optional(),
+              })
+              .catchall(z.unknown()),
+          },
+          async (rawInput: Record<string, unknown>) => {
+            if (!readOnlyWorker || !executionToken) throw new Error("EXECUTION_CONTEXT_REQUIRED");
+            if (!expertTaskStore) throw new Error("EXPERT_RUNTIME_UNAVAILABLE");
+            const allowedKeys = new Set(["decision", "summary", "reason", "findings", "requirementCoverage"]);
+            const unknownKeys = Object.keys(rawInput).filter((key) => !allowedKeys.has(key));
+            if (unknownKeys.length > 0) {
+              throw new Error(
+                `UNKNOWN_FIELDS: ${unknownKeys.join(", ")}. Allowed fields: decision, summary, reason, findings, requirementCoverage.`,
+              );
+            }
+            const context = expertTaskStore.getExecutionSubmissionContext(executionToken);
+            if (
+              context.task.sourceClient !== "work_dag_shared_review" &&
+              context.task.sourceClient !== "work_dag_review"
+            ) {
+              throw new Error("SUBMIT_REVIEW_RESULT_FORBIDDEN_FOR_TASK");
+            }
+            let downstreamRequirementTexts: string[] = [];
+            let downstreamKinds: Array<"publication" | "change_request"> = [];
+            let requirementCatalog: ReturnType<typeof reviewRequirementCatalog> = [];
+            if (workOrchestrationStore && context.task.workItemId) {
+              try {
+                const work = workOrchestrationStore.getWorkInternal(context.task.workItemId);
+                if (work.currentRequirementRevision >= 1 && work.currentDagRevision >= 1) {
+                  const snapshot = workOrchestrationStore.getRequirementSnapshot(
+                    work.workItemId,
+                    work.currentRequirementRevision,
+                  );
+                  const dagRevision = workOrchestrationStore.getDagRevision(work.workItemId, work.currentDagRevision);
+                  const reviewNodeId =
+                    workOrchestrationStore
+                      .listDagExecutions(work.workItemId)
+                      .find(
+                        (exec) =>
+                          exec.externalRef === `expert-task:${context.task.taskId}` ||
+                          (context.task.idempotencyKey &&
+                            exec.idempotencyKey &&
+                            context.task.idempotencyKey.includes(exec.nodeId)),
+                      )?.nodeId ??
+                    dagRevision.graph.nodes.find((node) => node.kind === "review")?.id ??
+                    "";
+                  if (reviewNodeId) {
+                    downstreamRequirementTexts = downstreamReviewRequirementTexts(
+                      snapshot,
+                      dagRevision.graph,
+                      reviewNodeId,
+                    );
+                    downstreamKinds = downstreamReviewKinds(dagRevision.graph, reviewNodeId);
+                    requirementCatalog = reviewRequirementCatalog(snapshot, dagRevision.graph, reviewNodeId);
+                  }
+                }
+              } catch {
+                // Keep empty catalog when work snapshot metadata cannot be loaded.
+              }
+            }
+            const parsed = parseAgentReviewObject(rawInput, {
+              requireRequirementCoverage: context.task.sourceClient === "work_dag_shared_review",
+              downstreamRequirementTexts,
+              downstreamKinds,
+              requirementCatalog,
+              strictFeedback: true,
+            });
+            const submitted = expertTaskStore.recordStructuredSubmission(context, {
+              kind: "review_result",
+              payload: rawInput,
+            });
+            return toolResult({
+              accepted: true,
+              taskId: context.task.taskId,
+              runId: submitted.runId,
+              effectiveDecision: parsed.decision,
+              forcedRework: rawInput.decision === "accepted" && parsed.decision === "rework",
+              findingsCount: parsed.findings.length,
+              requirementCoverage: parsed.requirementCoverage.map((entry) => ({
+                ...(entry.requirementId ? { requirementId: entry.requirementId } : {}),
+                requirement: entry.requirement,
+                status: entry.status,
+              })),
+              submittedAt: submitted.submittedAt,
+            });
+          },
+        );
+
+        registerTool(
+          "submit_agent_outcome",
+          {
+            description:
+              "Submit the structured completion outcome for the current active DAG agent task. Validates status, reasonCode, and optional handoff immediately and returns actionable errors before exiting. Does NOT advance DAG or WorkItem lifecycle state.",
+            inputSchema: z
+              .object({
+                status: z.enum(["succeeded", "blocked", "failed"]),
+                summary: z.string().trim().min(1).max(4000),
+                reasonCode: z.string().trim().min(1).max(80).optional(),
+                handoff: z.record(z.string(), z.unknown()).optional(),
+              })
+              .catchall(z.unknown()),
+          },
+          async (rawInput: Record<string, unknown>) => {
+            if (!readOnlyWorker || !executionToken) throw new Error("EXECUTION_CONTEXT_REQUIRED");
+            if (!expertTaskStore) throw new Error("EXPERT_RUNTIME_UNAVAILABLE");
+            const allowedKeys = new Set(["status", "summary", "reasonCode", "handoff"]);
+            const unknownKeys = Object.keys(rawInput).filter((key) => !allowedKeys.has(key));
+            if (unknownKeys.length > 0) {
+              throw new Error(
+                `UNKNOWN_FIELDS: ${unknownKeys.join(", ")}. Allowed fields: status, summary, reasonCode, handoff.`,
+              );
+            }
+            const context = expertTaskStore.getExecutionSubmissionContext(executionToken);
+            if (context.task.sourceClient !== "work_dag" || context.task.executionKind !== "agent") {
+              throw new Error("SUBMIT_AGENT_OUTCOME_FORBIDDEN_FOR_TASK");
+            }
+            const status = String(rawInput.status ?? "");
+            if (status !== "succeeded" && status !== "blocked" && status !== "failed") {
+              throw new Error(`Invalid status "${status}". Must be "succeeded", "blocked", or "failed".`);
+            }
+            const summary = typeof rawInput.summary === "string" ? rawInput.summary.trim() : "";
+            if (!summary || summary.length > 4000) {
+              throw new Error("summary must be a non-empty string (<= 4000 chars).");
+            }
+            const reasonCode = typeof rawInput.reasonCode === "string" ? rawInput.reasonCode.trim() : undefined;
+            if (status === "succeeded" && reasonCode) {
+              throw new Error('reasonCode must be omitted when status is "succeeded".');
+            }
+            if ((status === "blocked" || status === "failed") && reasonCode && !/^[A-Z][A-Z0-9_]{0,79}$/.test(reasonCode)) {
+              throw new Error("reasonCode must match /^[A-Z][A-Z0-9_]{0,79}$/.");
+            }
+            const handoff =
+              rawInput.handoff && typeof rawInput.handoff === "object" && !Array.isArray(rawInput.handoff)
+                ? (rawInput.handoff as Record<string, unknown>)
+                : undefined;
+            const payload: Record<string, unknown> = {
+              status,
+              summary,
+              ...(reasonCode ? { reasonCode } : {}),
+              ...(handoff ? { handoff } : {}),
+            };
+            const submitted = expertTaskStore.recordStructuredSubmission(context, {
+              kind: "agent_outcome",
+              payload,
+            });
+            return toolResult({
+              accepted: true,
+              taskId: context.task.taskId,
+              runId: submitted.runId,
+              status,
+              ...(reasonCode ? { reasonCode } : {}),
+              hasHandoff: Boolean(handoff),
+              submittedAt: submitted.submittedAt,
+            });
           },
         );
 

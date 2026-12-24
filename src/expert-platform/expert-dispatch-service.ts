@@ -385,21 +385,35 @@ export class ExpertDispatchService {
 
   submitResolved(input: DispatchInput, resolved: ResolvedDispatch): TaskRecord {
     const autoSourceRequestSlot = JSON.stringify(["auto", input.repositoryId ?? null]);
-    const effectiveResolved =
-      input.sourceClient === "work_dag_collaboration" && resolved.deploymentSnapshot?.mcp
-        ? {
-            ...resolved,
-            deploymentSnapshot: {
-              ...resolved.deploymentSnapshot,
-              mcp: {
-                ...resolved.deploymentSnapshot.mcp,
-                allowedTools: resolved.deploymentSnapshot.mcp.allowedTools.filter(
-                  (tool) => tool !== "consult_expert" && tool !== "recall_expert",
-                ),
-              },
+    let effectiveResolved = resolved;
+    if (resolved.deploymentSnapshot?.mcp) {
+      const currentTools = resolved.deploymentSnapshot.mcp.allowedTools;
+      let nextTools = currentTools;
+      if (input.sourceClient === "work_dag_collaboration") {
+        nextTools = currentTools.filter((tool) => tool !== "consult_expert" && tool !== "recall_expert");
+      } else if (input.sourceClient === "work_dag_shared_review" || input.sourceClient === "work_dag_review") {
+        nextTools = [
+          ...new Set([
+            ...currentTools.filter((tool) => tool !== "consult_expert" && tool !== "recall_expert"),
+            "submit_review_result",
+          ]),
+        ];
+      } else if (input.sourceClient === "work_dag") {
+        nextTools = [...new Set([...currentTools, "submit_agent_outcome"])];
+      }
+      if (nextTools !== currentTools) {
+        effectiveResolved = {
+          ...resolved,
+          deploymentSnapshot: {
+            ...resolved.deploymentSnapshot,
+            mcp: {
+              ...resolved.deploymentSnapshot.mcp,
+              allowedTools: nextTools,
             },
-          }
-        : resolved;
+          },
+        };
+      }
+    }
     return this.tasks.submit({
       principalId: input.principalId,
       scope: input.scope,

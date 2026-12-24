@@ -1,4 +1,9 @@
-import { isDownstreamDeliveryRequirementText, type DownstreamReviewKind } from "./work-dag-requirements.js";
+import {
+  isDownstreamDeliveryRequirementText,
+  type DownstreamReviewKind,
+  type ReviewRequirementCatalogEntry,
+} from "./work-dag-requirements.js";
+import { extractJsonObject } from "./json-output-extractor.js";
 
 export type AgentReviewDecision = "accepted" | "rework";
 
@@ -27,10 +32,19 @@ export interface AgentReviewResult {
   summary?: string;
   findings: AgentReviewFinding[];
   requirementCoverage: Array<{
+    requirementId?: string;
     requirement: string;
     status: "passed" | "missing" | "partial" | "unknown" | "deferred";
     evidence?: string;
   }>;
+}
+
+export interface ParseAgentReviewOptions {
+  requireRequirementCoverage?: boolean;
+  downstreamRequirementTexts?: string[];
+  downstreamKinds?: readonly DownstreamReviewKind[];
+  requirementCatalog?: readonly ReviewRequirementCatalogEntry[];
+  strictFeedback?: boolean;
 }
 
 function boundedText(value: unknown, max: number): string | undefined {
@@ -48,62 +62,47 @@ function normalizeRequirementText(value: string): string {
 
 export function parseAgentReviewResult(
   result: string | null,
-  options: {
-    requireRequirementCoverage?: boolean;
-    downstreamRequirementTexts?: string[];
-    downstreamKinds?: readonly DownstreamReviewKind[];
-  } = {},
+  options: ParseAgentReviewOptions = {},
 ): AgentReviewResult {
   if (!result) throw new Error("AGENT_REVIEW_RESULT_INVALID");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(result);
+    parsed = extractJsonObject(result);
   } catch {
-    let fallbackParsed = false;
-    const fencedBlocks = [...result.matchAll(/```([a-z0-9_-]*)\s*([\s\S]*?)```/gi)];
-    const jsonBlocks = fencedBlocks.filter((match) => (match[1] ?? "").toLowerCase() === "json");
-    const otherBlocks = fencedBlocks.filter((match) => (match[1] ?? "").toLowerCase() !== "json");
-    for (const match of [...jsonBlocks, ...otherBlocks]) {
-      const candidate = match[2]?.trim();
-      if (!candidate) continue;
-      try {
-        parsed = JSON.parse(candidate);
-        fallbackParsed = true;
-        break;
-      } catch {
-        // Try the next fenced block before falling back to brace-window extraction.
-      }
-    }
-    if (!fallbackParsed) {
-      const start = result.indexOf("{");
-      const end = result.lastIndexOf("}");
-      if (start !== -1 && end > start) {
-        try {
-          parsed = JSON.parse(result.slice(start, end + 1));
-          fallbackParsed = true;
-        } catch {
-          // Handled below by throwing AGENT_REVIEW_RESULT_INVALID.
-        }
-      }
-    }
-    if (!fallbackParsed) throw new Error("AGENT_REVIEW_RESULT_INVALID");
+    throw new Error("AGENT_REVIEW_RESULT_INVALID");
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("AGENT_REVIEW_RESULT_INVALID");
+  return parseAgentReviewObject(parsed, options);
+}
+
+export function parseAgentReviewObject(parsed: unknown, options: ParseAgentReviewOptions = {}): AgentReviewResult {
+  const failError = (detail: string): Error =>
+    new Error(options.strictFeedback ? `AGENT_REVIEW_RESULT_INVALID: ${detail}` : "AGENT_REVIEW_RESULT_INVALID");
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw failError("Expected a JSON object with decision, summary, findings, and requirementCoverage.");
+  }
   const input = parsed as Record<string, unknown>;
   const allowed = new Set(["decision", "reason", "summary", "findings", "requirementCoverage"]);
-  if (Object.keys(input).some((key) => !allowed.has(key))) throw new Error("AGENT_REVIEW_RESULT_INVALID");
-  if (input.decision !== "accepted" && input.decision !== "rework") throw new Error("AGENT_REVIEW_RESULT_INVALID");
+  const unknownTopKeys = Object.keys(input).filter((key) => !allowed.has(key));
+  if (unknownTopKeys.length > 0) {
+    throw failError(
+      `Unknown field(s): ${unknownTopKeys.join(", ")}. Allowed: decision, reason, summary, findings, requirementCoverage.`,
+    );
+  }
+  if (input.decision !== "accepted" && input.decision !== "rework") {
+    throw failError(`Invalid decision "${String(input.decision)}". Must be "accepted" or "rework".`);
+  }
   const reason = boundedText(input.reason, 4_000);
   const summary = boundedText(input.summary, 4_000);
-  if (input.reason !== undefined && !reason) throw new Error("AGENT_REVIEW_RESULT_INVALID");
-  if (input.summary !== undefined && !summary) throw new Error("AGENT_REVIEW_RESULT_INVALID");
+  if (input.reason !== undefined && !reason) throw failError("reason must be a non-empty string (<= 4000 chars).");
+  if (input.summary !== undefined && !summary) throw failError("summary must be a non-empty string (<= 4000 chars).");
   const rawFindings = input.findings ?? [];
-  if (!Array.isArray(rawFindings) || rawFindings.length > 50) throw new Error("AGENT_REVIEW_RESULT_INVALID");
-  const findings = rawFindings.map((raw): AgentReviewFinding => {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("AGENT_REVIEW_RESULT_INVALID");
+  if (!Array.isArray(rawFindings) || rawFindings.length > 50) throw failError("findings must be an array (<= 50 items).");
+  const findings = rawFindings.map((raw, index): AgentReviewFinding => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw failError(`findings[${index}] must be an object.`);
     const item = raw as Record<string, unknown>;
     const keys = new Set(["severity", "category", "file", "line", "description", "evidence", "suggestion"]);
-    if (Object.keys(item).some((key) => !keys.has(key))) throw new Error("AGENT_REVIEW_RESULT_INVALID");
+    const badKeys = Object.keys(item).filter((key) => !keys.has(key));
+    if (badKeys.length > 0) throw failError(`findings[${index}] has unknown field(s): ${badKeys.join(", ")}.`);
     const description = boundedText(item.description, 2_000);
     if (
       !["critical", "high", "medium", "low", "info"].includes(String(item.severity)) ||
@@ -124,7 +123,7 @@ export function parseAgentReviewResult(
       (item.evidence !== undefined && !boundedText(item.evidence, 2_000)) ||
       (item.suggestion !== undefined && !boundedText(item.suggestion, 2_000))
     )
-      throw new Error("AGENT_REVIEW_RESULT_INVALID");
+      throw failError(`findings[${index}] has invalid severity, category, description, or optional metadata.`);
     return {
       severity: item.severity as AgentReviewFinding["severity"],
       category: item.category as AgentReviewFinding["category"],
@@ -136,31 +135,64 @@ export function parseAgentReviewResult(
     };
   });
   const rawCoverage = input.requirementCoverage ?? [];
-  if (!Array.isArray(rawCoverage) || rawCoverage.length > 100) throw new Error("AGENT_REVIEW_RESULT_INVALID");
+  if (!Array.isArray(rawCoverage) || rawCoverage.length > 100) {
+    throw failError("requirementCoverage must be an array (<= 100 items).");
+  }
   const downstreamRequirements = new Set((options.downstreamRequirementTexts ?? []).map(normalizeRequirementText));
-  const requirementCoverage = rawCoverage.map((raw) => {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("AGENT_REVIEW_RESULT_INVALID");
+  const catalogById = new Map((options.requirementCatalog ?? []).map((entry) => [entry.id, entry]));
+  const requirementCoverage = rawCoverage.map((raw, index) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw failError(`requirementCoverage[${index}] must be an object.`);
+    }
     const item = raw as Record<string, unknown>;
-    if (Object.keys(item).some((key) => !["requirement", "status", "evidence"].includes(key))) {
-      throw new Error("AGENT_REVIEW_RESULT_INVALID");
+    const allowedCoverageKeys = new Set(["requirementId", "requirement", "status", "evidence"]);
+    const badKeys = Object.keys(item).filter((key) => !allowedCoverageKeys.has(key));
+    if (badKeys.length > 0) {
+      throw failError(`requirementCoverage[${index}] has unknown field(s): ${badKeys.join(", ")}.`);
+    }
+    const requirementId = boundedText(item.requirementId, 128);
+    if (item.requirementId !== undefined && !requirementId) {
+      throw failError(`requirementCoverage[${index}].requirementId must be a non-empty string.`);
     }
     const requirement = boundedText(item.requirement, 1_000);
     if (!requirement || !["passed", "missing", "partial", "unknown", "deferred"].includes(String(item.status))) {
-      throw new Error("AGENT_REVIEW_RESULT_INVALID");
+      throw failError(
+        `requirementCoverage[${index}] requires non-empty requirement and status in passed|missing|partial|unknown|deferred.`,
+      );
     }
-    if (item.evidence !== undefined && !boundedText(item.evidence, 2_000))
-      throw new Error("AGENT_REVIEW_RESULT_INVALID");
-    const isDownstreamRequirement =
-      downstreamRequirements.has(normalizeRequirementText(requirement)) ||
-      (item.status === "deferred" &&
-        Boolean(options.downstreamKinds?.length) &&
-        isDownstreamDeliveryRequirementText(requirement, options.downstreamKinds!));
+    if (item.evidence !== undefined && !boundedText(item.evidence, 2_000)) {
+      throw failError(`requirementCoverage[${index}].evidence must be a non-empty string (<= 2000 chars).`);
+    }
+
+    let isDownstreamRequirement = false;
+    if (requirementId && catalogById.size > 0) {
+      const entry = catalogById.get(requirementId);
+      if (!entry) {
+        const legal = [...catalogById.values()].map((e) => `${e.id}(${e.scope})`).join(", ");
+        throw failError(`Unknown requirementId "${requirementId}". Valid IDs: ${legal}.`);
+      }
+      if (entry.scope === "downstream") {
+        isDownstreamRequirement = true;
+      } else if (item.status === "deferred" && options.strictFeedback) {
+        throw failError(
+          `requirementId "${requirementId}" is in_scope and cannot be marked "deferred". Use passed, missing, partial, or unknown.`,
+        );
+      }
+    } else {
+      isDownstreamRequirement =
+        downstreamRequirements.has(normalizeRequirementText(requirement)) ||
+        (item.status === "deferred" &&
+          Boolean(options.downstreamKinds?.length) &&
+          isDownstreamDeliveryRequirementText(requirement, options.downstreamKinds!));
+    }
+
     const status: AgentReviewResult["requirementCoverage"][number]["status"] = isDownstreamRequirement
       ? "deferred"
       : item.status === "deferred"
         ? "unknown"
         : (item.status as "passed" | "missing" | "partial" | "unknown");
     return {
+      ...(requirementId ? { requirementId } : {}),
       requirement,
       status,
       ...(boundedText(item.evidence, 2_000) ? { evidence: boundedText(item.evidence, 2_000)! } : {}),
@@ -175,10 +207,10 @@ export function parseAgentReviewResult(
       ? "rework"
       : input.decision;
   if (options.requireRequirementCoverage && (!summary || requirementCoverage.length === 0)) {
-    throw new Error("AGENT_REVIEW_RESULT_INVALID");
+    throw failError("Shared Reviewer requires non-empty summary and at least one requirementCoverage entry.");
   }
   if (decision === "rework" && !reason && !summary && findings.length === 0) {
-    throw new Error("AGENT_REVIEW_RESULT_INVALID");
+    throw failError("rework decision requires reason, summary, or findings.");
   }
   const details = [
     summary,

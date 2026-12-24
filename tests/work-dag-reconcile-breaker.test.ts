@@ -27,7 +27,7 @@ test("WorkDagRuntime.reconcileActive backs off and trips circuit breaker after r
     let calls = 0;
     runtime.reconcileWork = async () => {
       calls += 1;
-      throw new Error("INVALID_WORK_REQUEST");
+      throw new Error("SQLITE_BUSY");
     };
 
     const baseNow = 1_000_000;
@@ -58,7 +58,7 @@ test("WorkDagRuntime.reconcileActive backs off and trips circuit breaker after r
     const blocked = store.getWork(work.workItemId, "alice", "team");
     assert.equal(blocked.status, "blocked");
     assert.equal(blocked.blockedReason, "DAG_RECONCILE_REPEATED_FAILURE");
-    assert.match(blocked.blockedContext ?? "", /INVALID_WORK_REQUEST/);
+    assert.match(blocked.blockedContext ?? "", /SQLITE_BUSY/);
   } finally {
     store.close();
     rmSync(dir, { recursive: true, force: true });

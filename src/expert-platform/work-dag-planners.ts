@@ -14,6 +14,7 @@ import {
   validatePlannerGuidanceSelection,
   type PlannerGuidanceSelection,
 } from "./work-dag-playbooks.js";
+import { extractJsonObject } from "./json-output-extractor.js";
 
 function currentExecutions(input: WorkDagPlannerContext): DagExecution[] {
   return input.executions.map((execution) => ({
@@ -86,16 +87,31 @@ function outstandingObligations(input: WorkDagPlannerContext) {
   });
 }
 
-function plannerPolicyContract(input: WorkDagPlannerContext) {
+function hasApprovalObligation(input: WorkDagPlannerContext): boolean {
+  return input.obligations.some((obligation) => {
+    if (obligation.satisfaction.kind !== "fact") return false;
+    return (
+      obligation.satisfaction.key === "approval.required_approved" ||
+      parseApprovalRequirementFactKey(obligation.satisfaction.key) !== null
+    );
+  });
+}
+
+function plannerPolicyContract(input: WorkDagPlannerContext, includeApproval: boolean) {
   const repositoryResources = Object.keys(input.policyContext.resourcePolicies ?? {}).sort();
+  const filterCapabilities = (caps: Readonly<Record<string, readonly string[]>>) => {
+    const cloned = structuredClone(caps) as Record<string, string[]>;
+    if (!includeApproval) delete cloned.approval;
+    return cloned;
+  };
   return {
     currentRepositoryResource: input.work.repositoryId ? "workspace" : null,
     repositoryResources,
-    executorCapabilities: structuredClone(input.policyContext.executorCapabilities),
+    executorCapabilities: filterCapabilities(input.policyContext.executorCapabilities),
     resourceExecutorCapabilities: Object.fromEntries(
       repositoryResources.map((resource) => [
         resource,
-        structuredClone(input.policyContext.resourcePolicies![resource]!.executorCapabilities),
+        filterCapabilities(input.policyContext.resourcePolicies![resource]!.executorCapabilities),
       ]),
     ),
   };
@@ -405,6 +421,14 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
     signal?: AbortSignal,
     repairFeedback?: WorkDagPlannerRepairFeedback,
   ): Promise<{ graph: DagGraph; selection: PlannerGuidanceSelection }> {
+    const includeApproval = hasApprovalObligation(input);
+    const allowedKindsLine = includeApproval
+      ? "Allowed node kinds: agent, verification, review, approval, publication, change_request, wait, external_action."
+      : "Allowed node kinds: agent, verification, review, publication, change_request, wait, external_action.";
+    const sanitizedRepairDetails = (repairFeedback?.details ?? [])
+      .map((item) => item.trim().slice(0, 240))
+      .filter(Boolean)
+      .slice(0, 16);
     const response = await this.model.complete(
       {
         system: [
@@ -417,7 +441,7 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
           "Do not add task, description, instructions, prompt, title, or any other node keys. The original user request and its requirements are already supplied in the planning payload; node objects only describe executable DAG structure.",
           "Each edge object must contain only from, to, and optional predicate.",
           'Use this exact node shape: {"id":"node-id","kind":"agent","capability":"analysis","subject":null,"resource":"workspace","mutates":false,"requirements":[]}.',
-          "Allowed node kinds: agent, verification, review, approval, publication, change_request, wait, external_action.",
+          allowedKindsLine,
           "Logical node IDs are durable identities across revisions: if planned work is retained, keep the exact prior node id and node definition.",
           "Every claimed/running/external-outcome-unknown node in currentGraph must remain present and unchanged; never silently supersede it.",
           "If a pending node's semantics, subject, capability, resource, or mutation intent changes, replace it with a new node id rather than redefining the old id.",
@@ -438,7 +462,8 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
           ...(repairFeedback
             ? [
                 "This is the one bounded repair attempt for a previously rejected Planner response.",
-                "Repair only the graph defects identified by the bounded failure codes. Do not weaken requirements or policy, do not copy proposed subject digests unless they exactly match the frozen runtime resourceSubjects, and do not add parallel mutating nodes on one resource.",
+                "Repair only the graph defects identified by the bounded failure codes and repairFeedback.details. Do not weaken requirements or policy, do not copy proposed subject digests unless they exactly match the frozen runtime resourceSubjects, and do not add parallel mutating nodes on one resource.",
+                "Fix every specific issue listed in repairFeedback.details (for example, remove any unrequested node id or correct the exact field/edge it names).",
                 "Remove any approval node not explicitly required by an approval.work_completion.*, approval.publish_work_branch.*, or legacy approval.required_approved obligation, and link publication directly as review -> prepare -> push -> change_request.",
                 "If a safe valid graph cannot be formed, return the smallest policy-compliant graph or no more than the original obligations require; the platform will still validate it.",
               ]
@@ -458,7 +483,7 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
           },
           requirementSnapshot: input.requirementSnapshot,
           policyContext: input.policyContext,
-          planningContract: plannerPolicyContract(input),
+          planningContract: plannerPolicyContract(input, includeApproval),
           ...(input.guidance ? { guidance: input.guidance } : {}),
           frozen: input.frozen,
           currentGraph: input.currentGraph,
@@ -473,6 +498,7 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
                 repairFeedback: {
                   stage: repairFeedback.stage,
                   failureCodes: repairFeedback.failureCodes.slice(0, 32),
+                  ...(sanitizedRepairDetails.length > 0 ? { details: sanitizedRepairDetails } : {}),
                 },
               }
             : {}),
@@ -487,7 +513,7 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
     let parsed: unknown = response;
     if (typeof response === "string") {
       try {
-        parsed = JSON.parse(response);
+        parsed = extractJsonObject(response);
       } catch {
         throw new WorkDagPlannerOutputError("json_parse", output);
       }

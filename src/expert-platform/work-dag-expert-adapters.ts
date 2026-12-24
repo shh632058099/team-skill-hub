@@ -22,7 +22,9 @@ import {
   requirementPromptContext,
   requirementRoutingProblems,
   resolveRequirementRouting,
+  reviewRequirementCatalog,
   type DownstreamReviewKind,
+  type ReviewRequirementCatalogEntry,
 } from "./work-dag-requirements.js";
 import type { DagDeferredExecution, WorkDagExecutionContext, WorkDagExecutorAdapter } from "./work-dag-engine.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
@@ -30,7 +32,7 @@ import { stableDigest, subjectForResource, type DagGraph } from "./work-dag.js";
 import { classifyPermissionDeniedFailure } from "./docker-agent-executor.js";
 import { agentOutcomeProtocolInstructions } from "./agent-execution-outcome.js";
 import { formatAncestorAgentHandoffContext, parseAgentSemanticHandoff } from "./agent-semantic-handoff.js";
-import { parseAgentReviewResult } from "./work-review.js";
+import { parseAgentReviewObject, parseAgentReviewResult } from "./work-review.js";
 import type { WorkDagPolicyContext } from "./work-dag-policy-context.js";
 
 export function effectiveDagNodeWorkspaceAccess(
@@ -381,6 +383,17 @@ function downstreamKindsForReview(
 ): DownstreamReviewKind[] {
   const dagRevision = store.getDagRevision(context.work.workItemId, context.dagRevision);
   return downstreamReviewKinds(dagRevision.graph, context.node.id);
+}
+
+function requirementCatalogForReview(
+  store: WorkOrchestrationStore,
+  context: WorkDagExecutionContext,
+): ReviewRequirementCatalogEntry[] {
+  const requirementRevision = executionRequirementRevision(store, context);
+  if (requirementRevision < 1) return [];
+  const snapshot = store.getRequirementSnapshot(context.work.workItemId, requirementRevision);
+  const dagRevision = store.getDagRevision(context.work.workItemId, context.dagRevision);
+  return reviewRequirementCatalog(snapshot, dagRevision.graph, context.node.id);
 }
 
 const MAX_REVIEW_CONTEXT_CHARS = 4_000;
@@ -905,6 +918,11 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
         "Only judge success or blockage for this DAG node, not for the entire Work request.",
         "Downstream build, verification, review, publication, and change-request steps are owned by later Team Skill Hub DAG nodes unless this node explicitly says otherwise.",
         "Do not return blocked merely because a downstream step is unavailable to this agent node.",
+        ...(allowedMcpTools.includes("submit_agent_outcome") || Boolean(resolved.deploymentSnapshot?.mcp)
+          ? [
+              "You MUST call submit_agent_outcome with status, summary, optional reasonCode, and optional handoff to submit your final outcome. Validation errors are returned immediately so you can fix and re-submit before exiting.",
+            ]
+          : []),
         ...agentOutcomeProtocolInstructions(),
         "You may optionally include one <TEAM_SKILL_HUB_HANDOFF>{JSON}</TEAM_SKILL_HUB_HANDOFF> block before the required outcome line.",
         "Supported optional handoff fields: decision, assumptions, unresolved, risks, impact, suggestedNextAction. Omit unknown or uncertain fields; do not include execution identity fields.",
@@ -1017,7 +1035,53 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
             task.workspaceChangeSummary.addedFiles.length > 0 ||
             task.workspaceChangeSummary.deletedFiles.length > 0;
       updateDagSubject(this.workStore, context, subject);
-      const parsedHandoff = parseAgentSemanticHandoff(task.result ?? "Agent completed");
+      const structuredOutcome =
+        task.structuredSubmission?.kind === "agent_outcome" &&
+        task.runId &&
+        task.structuredSubmission.runId === task.runId
+          ? task.structuredSubmission.payload
+          : null;
+      if (
+        !structuredOutcome &&
+        this.tasks.hasProtocolWarning(task.taskId, task.runId, "AGENT_OUTCOME_PROTOCOL_MISSING")
+      ) {
+        return {
+          status: "failed",
+          summary: "AGENT_OUTCOME_PROTOCOL_MISSING",
+          facts: [{ key: "agent.completed", value: false }],
+          ...(task.executionEnvironment ? { executionEnvironment: task.executionEnvironment } : {}),
+        };
+      }
+      const parsedHandoff = structuredOutcome
+        ? {
+            summary: typeof structuredOutcome.summary === "string" ? structuredOutcome.summary.trim() : "Agent completed",
+            handoff:
+              structuredOutcome.handoff && typeof structuredOutcome.handoff === "object" && !Array.isArray(structuredOutcome.handoff)
+                ? (structuredOutcome.handoff as ReturnType<typeof parseAgentSemanticHandoff>["handoff"])
+                : undefined,
+          }
+        : parseAgentSemanticHandoff(task.result ?? "Agent completed");
+      if (structuredOutcome && structuredOutcome.status === "failed") {
+        return {
+          status: "failed",
+          summary: String(structuredOutcome.reasonCode || structuredOutcome.summary || "AGENT_FAILED"),
+          ...(parsedHandoff.handoff ? { handoff: parsedHandoff.handoff } : {}),
+          facts: [{ key: "agent.completed", value: false }],
+          ...(task.executionEnvironment ? { executionEnvironment: task.executionEnvironment } : {}),
+        };
+      }
+      if (structuredOutcome && structuredOutcome.status === "blocked") {
+        return {
+          status: "failed",
+          summary:
+            "AGENT_BLOCKED" +
+            (structuredOutcome.reasonCode ? `:${String(structuredOutcome.reasonCode)}` : "") +
+            (parsedHandoff.summary ? `\n${parsedHandoff.summary}` : ""),
+          ...(parsedHandoff.handoff ? { handoff: parsedHandoff.handoff } : {}),
+          facts: [{ key: "agent.completed", value: false }],
+          ...(task.executionEnvironment ? { executionEnvironment: task.executionEnvironment } : {}),
+        };
+      }
       return {
         status: "succeeded",
         summary: parsedHandoff.summary || "Agent completed",
@@ -1375,6 +1439,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
     const reviewerDeploymentId = this.sharedReviewerDeploymentId(context);
     const effectiveReviewerExpertId = reviewerDeploymentId ? undefined : attempt.expertId;
     const downstreamRequirements = downstreamRequirementsForReview(this.workStore, context);
+    const requirementCatalog = requirementCatalogForReview(this.workStore, context);
     const workspace =
       resource.resourceKey === "workspace"
         ? resolveReviewWorkspace(this.workStore, attempt, resource.resourceKey)
@@ -1419,7 +1484,8 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       "Do not return rework because publication, push, approval, MR/PR creation, or an MR/PR link is still pending in downstream DAG nodes; those are downstream responsibilities, not review blockers. " +
       "Do not query, wait on, submit, cancel, update, or otherwise control this WorkItem or DAG through MCP. " +
       "Team Skill Hub owns lifecycle progression. If MCP is available, use it only for authorized Skill/Knowledge lookup. " +
-      'Return ONLY JSON: {"decision":"accepted"|"rework","summary":"...","findings":[{"severity":"critical|high|medium|low|info","category":"requirement|correctness|regression|test|security|architecture|performance|delivery|other","file":"...","line":1,"description":"...","evidence":"...","suggestion":"..."}],"requirementCoverage":[{"requirement":"...","status":"passed|missing|partial|unknown|deferred","evidence":"..."}]}. ' +
+      "You MUST call submit_review_result with decision, summary, findings, and requirementCoverage (using the exact requirementId values from the catalog below). Validation errors are returned immediately so you can correct and re-submit before exiting. " +
+      'If the tool is unavailable, return ONLY JSON: {"decision":"accepted"|"rework","summary":"...","findings":[{"severity":"critical|high|medium|low|info","category":"requirement|correctness|regression|test|security|architecture|performance|delivery|other","file":"...","line":1,"description":"...","evidence":"...","suggestion":"..."}],"requirementCoverage":[{"requirementId":"req:1","requirement":"...","status":"passed|missing|partial|unknown|deferred","evidence":"..."}]}. ' +
       "Use rework when any blocking issue remains.\nBase commit: " +
       (workspace.baseCommit ?? "unknown") +
       "\nSubject revision: " +
@@ -1445,7 +1511,11 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       "\n\nOriginal work and requirement context:\n" +
       requirementExecutionContext(this.workStore, current, requirementRevision).promptContext +
       "\n\nDownstream delivery requirements outside this review gate (do not treat these as review blockers; the DAG will verify them after review). Do not list them as missing, partial, or unknown in requirementCoverage; omit them or mark them deferred:\n" +
-      JSON.stringify(downstreamRequirements);
+      JSON.stringify(downstreamRequirements) +
+      (requirementCatalog.length > 0
+        ? "\n\nRequirement catalog (use these exact requirementId values and scopes in requirementCoverage; never mark scope=in_scope items as deferred):\n" +
+          JSON.stringify(requirementCatalog)
+        : "");
     const keyed = this.tasks.getByIdempotency(current.principalId, current.scope, taskKey(context));
     if (keyed) {
       if (
@@ -1608,8 +1678,6 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       decision: "accepted" | "rework" | "rejected";
       reason: string | null;
       actorPrincipalId: string;
-      initialReview?: boolean;
-      reviewerDeploymentId?: string | null;
     },
   ): DagNodeResult {
     let current = this.workStore.getWorkInternal(context.work.workItemId);
@@ -1629,10 +1697,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       return {
         status: "succeeded",
         summary: decision.reason ?? "Review accepted",
-        facts: [
-          { key: "review.accepted", value: true },
-          ...(decision.initialReview ? [{ key: "workspace.changed", value: false }] : []),
-        ],
+        facts: [{ key: "review.accepted", value: true }],
       };
     }
 
@@ -1646,29 +1711,6 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         actorId: decision.actorPrincipalId || "reviewer",
         body: `评审打回返工（rework${subject ? ` · ${subject}` : ""}）：${summarizeReviewReworkText(decision.reason ?? "未提供具体说明", 1_200)}`,
       });
-      const sharedReviewer = this.workStore.getSharedReviewerConfig();
-      if (sharedReviewer.enabled && decision.reviewerDeploymentId === sharedReviewer.deploymentId) {
-        const reworkCount = this.workStore
-          .listAttempts(current.workItemId)
-          .filter((item) => item.reason === "review_rework").length;
-        if (reworkCount >= sharedReviewer.maxReworkAttempts) {
-          this.workStore.blockWork(
-            current.workItemId,
-            current.principalId,
-            current.scope,
-            current.stateRevision,
-            "review_rework_limit_reached",
-            `SHARED_REVIEWER_MAX_REWORK_ATTEMPTS:${sharedReviewer.maxReworkAttempts}`,
-            Date.now(),
-            { resumeCondition: "manual", blockedByType: "review", blockedByRef: context.execution.nodeExecutionId },
-          );
-          return {
-            status: "failed",
-            summary: "SHARED_REVIEWER_MAX_REWORK_ATTEMPTS",
-            facts: [{ key: "review.accepted", value: false }],
-          };
-        }
-      }
       if (current.status === "waiting_review") {
         const origin = this.workStore.listAttempts(current.workItemId).at(-1);
         if (!origin) throw new Error("WORK_ATTEMPT_NOT_FOUND");
@@ -1794,13 +1836,37 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         };
       }
 
+      const downstreamRequirementTexts = downstreamRequirementsForReview(this.workStore, context);
+      const downstreamKinds = downstreamKindsForReview(this.workStore, context);
+      const requirementCatalog = requirementCatalogForReview(this.workStore, context);
+      const structuredReview =
+        task.structuredSubmission?.kind === "review_result" &&
+        task.runId &&
+        task.structuredSubmission.runId === task.runId
+          ? task.structuredSubmission.payload
+          : null;
+      if (!structuredReview && task.deploymentSnapshot?.mcp) {
+        console.warn(
+          JSON.stringify({
+            ts: new Date().toISOString(),
+            event: "review.structured_submission_missing",
+            workItemId: context.work.workItemId,
+            nodeId: context.node.id,
+            taskId: task.taskId,
+          }),
+        );
+      }
       let parsed: { decision: "accepted" | "rework"; reason?: string };
       try {
-        parsed = parseAgentReviewResult(task.result, {
+        const options = {
           requireRequirementCoverage: task.sourceClient === "work_dag_shared_review",
-          downstreamRequirementTexts: downstreamRequirementsForReview(this.workStore, context),
-          downstreamKinds: downstreamKindsForReview(this.workStore, context),
-        });
+          downstreamRequirementTexts,
+          downstreamKinds,
+          requirementCatalog,
+        };
+        parsed = structuredReview
+          ? parseAgentReviewObject(structuredReview, options)
+          : parseAgentReviewResult(task.result, options);
       } catch {
         return {
           status: "failed",
@@ -1824,59 +1890,63 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       }
       const decisionSubject = current.currentSubjectRevision ?? reviewedSubject;
       const actor = "agent:" + task.expertId;
-      const normalizedParsedReason = parsed.reason?.trim() || null;
-      let stored = this.workStore
-        .listReviewDecisions(current.workItemId)
-        .filter(
-          (item) =>
-            item.subjectRevision === decisionSubject &&
-            item.actorPrincipalId === actor &&
-            item.decision === parsed.decision &&
-            (item.reason?.trim() || null) === normalizedParsedReason,
-        )
-        .at(-1);
-
-      if (!stored) {
-        const activeAttempt = this.workStore.getActiveAttempt(current.workItemId);
-        if (activeAttempt) {
-          this.workStore.finishWorkAttempt(
-            current.workItemId,
-            activeAttempt.workAttemptId,
-            current.principalId,
-            current.scope,
-            current.stateRevision,
-            "succeeded",
-            "waiting_review",
-          );
-          current = this.workStore.getWorkInternal(current.workItemId);
-        } else if (current.status !== "waiting_review" && current.status !== "rework") {
-          current = this.workStore.transitionWork(
-            current.workItemId,
-            current.principalId,
-            current.scope,
-            current.stateRevision,
-            "waiting_review",
-          );
-        }
-
-        stored = this.workStore.submitReviewDecision(current.workItemId, current.principalId, current.scope, {
-          expectedRevision: current.stateRevision,
+      const sharedReviewer = this.workStore.getSharedReviewerConfig();
+      const reworkLimit =
+        sharedReviewer.enabled && task.deploymentId === sharedReviewer.deploymentId
+          ? sharedReviewer.maxReworkAttempts
+          : null;
+      const atomic = this.workStore.applyDagReviewDecisionAtomically(
+        current.workItemId,
+        current.principalId,
+        current.scope,
+        {
+          nodeExecutionId: context.execution.nodeExecutionId,
           subjectRevision: decisionSubject,
           decision: parsed.decision,
-          ...(parsed.reason ? { reason: parsed.reason } : {}),
+          reason: parsed.reason ?? null,
           actorPrincipalId: actor,
           actorKind: "agent",
           actorSource: "expert_review",
-        });
+          reworkContext: boundedReviewContext(parsed.decision, decisionSubject, parsed.reason ?? null),
+          whatShouldChange: parsed.reason?.slice(0, MAX_REVIEW_CONTEXT_CHARS).trim() || undefined,
+          reworkLimit,
+        },
+      );
+      const stored = atomic.record;
+      if (stored.decision === "accepted") {
+        return {
+          status: "succeeded",
+          summary: stored.reason ?? "Review accepted",
+          facts: [
+            { key: "review.accepted", value: true },
+            ...(initialReview ? [{ key: "workspace.changed", value: false }] : []),
+          ],
+        };
       }
-
-      return this.applyDecision(context, {
-        decision: stored.decision,
-        reason: stored.reason,
-        actorPrincipalId: stored.actorPrincipalId,
-        initialReview,
-        reviewerDeploymentId: task.deploymentId,
+      recordSystemNodeCommentOnce(this.workStore, {
+        workItemId: current.workItemId,
+        dagRevision: context.dagRevision,
+        nodeId: context.node.id,
+        nodeExecutionId: context.execution.nodeExecutionId,
+        kind: "review_rework",
+        actorId: stored.actorPrincipalId || "reviewer",
+        body: `评审打回返工（${stored.decision}${decisionSubject ? ` · ${decisionSubject}` : ""}）：${summarizeReviewReworkText(stored.reason ?? "未提供具体说明", 1_200)}`,
       });
+      if (atomic.blockedForReworkLimit) {
+        return {
+          status: "failed",
+          summary: "SHARED_REVIEWER_MAX_REWORK_ATTEMPTS",
+          facts: [{ key: "review.accepted", value: false }],
+        };
+      }
+      return {
+        status: "failed",
+        summary: stored.reason ?? "REVIEW_REWORK",
+        facts: [
+          { key: "review.accepted", value: false },
+          { key: "review.rework", value: true },
+        ],
+      };
     }
 
     const current = this.workStore.getWorkInternal(context.work.workItemId);

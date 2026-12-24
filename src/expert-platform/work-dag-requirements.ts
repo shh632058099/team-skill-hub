@@ -258,6 +258,46 @@ export function downstreamReviewRequirementTexts(
   return [...new Set(requirementTexts)].filter((text) => isDownstreamDeliveryRequirementText(text, kinds));
 }
 
+export interface ReviewRequirementCatalogEntry {
+  id: string;
+  scope: "in_scope" | "downstream";
+  text: string;
+}
+
+export function reviewRequirementCatalog(
+  snapshot: Pick<RequirementSnapshot, "originalRequest" | "unresolved">,
+  graph: DagGraph,
+  reviewNodeId: string,
+): ReviewRequirementCatalogEntry[] {
+  const kinds = downstreamReviewKinds(graph, reviewNodeId);
+  const candidates = [
+    ...snapshot.unresolved.map((requirement) => requirement.text.trim()),
+    ...snapshot.originalRequest
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)/, "").trim()),
+  ].filter(
+    (line) =>
+      line.length > 0 &&
+      !/^(?:requirements?|acceptance\s+criteria|constraints?|goals?|scope|需求|要求|验收标准|验收要求)[:：]?$/i.test(
+        line,
+      ),
+  );
+  const unique = [...new Set(candidates)];
+  const catalog: ReviewRequirementCatalogEntry[] = [];
+  let inScopeSeq = 0;
+  let downstreamSeq = 0;
+  for (const text of unique) {
+    if (kinds.length > 0 && isDownstreamDeliveryRequirementText(text, kinds)) {
+      downstreamSeq += 1;
+      catalog.push({ id: `req:downstream:${downstreamSeq}`, scope: "downstream", text });
+    } else {
+      inScopeSeq += 1;
+      catalog.push({ id: `req:${inScopeSeq}`, scope: "in_scope", text });
+    }
+  }
+  return catalog;
+}
+
 function requirementResourceScope(
   requirement: WorkRequirement,
   policyContext: WorkDagPolicyContext,
