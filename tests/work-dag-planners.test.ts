@@ -1323,3 +1323,146 @@ test("WorkDagSeedPlanner adds publication prepare and push before change_request
   assert.ok(graph.edges.some((e) => e.from === prepare!.id && e.to === push!.id));
   assert.ok(graph.edges.some((e) => e.from === push!.id && e.to === cr!.id));
 });
+
+test("WorkDagJsonPlanner prompt forbids unrequested approval nodes in both initial and repair attempts", async () => {
+  const seenPrompts: string[] = [];
+  const validGraph = {
+    nodes: [
+      {
+        id: "review",
+        kind: "review",
+        capability: "review",
+        subject: "workspace:c1",
+        resource: "workspace",
+        mutates: false,
+        requirements: [],
+      },
+      {
+        id: "prepare",
+        kind: "publication",
+        capability: "prepare",
+        subject: "workspace:c1",
+        resource: "workspace",
+        mutates: true,
+        requirements: [],
+      },
+      {
+        id: "push",
+        kind: "publication",
+        capability: "push",
+        subject: "workspace:c1",
+        resource: "workspace",
+        mutates: true,
+        requirements: [],
+      },
+      {
+        id: "cr",
+        kind: "change_request",
+        capability: "create",
+        subject: "workspace:c1",
+        resource: "workspace",
+        mutates: true,
+        requirements: [],
+      },
+    ],
+    edges: [
+      { from: "review", to: "prepare" },
+      { from: "prepare", to: "push" },
+      { from: "push", to: "cr" },
+    ],
+  };
+  const planner = new WorkDagJsonPlanner(
+    {
+      async complete(input) {
+        seenPrompts.push(input.system);
+        return validGraph;
+      },
+    },
+    "model",
+    "1",
+  );
+  const input = context({
+    work: {
+      ...context().work,
+      currentSubjectRevision: "workspace:c1",
+      activeWorkAttemptId: "attempt-1",
+      workspaceMutationAuthorization: "allowed",
+    },
+    obligations: [
+      {
+        id: "ob:review",
+        condition: { kind: "always" },
+        satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+      },
+      {
+        id: "ob:mr",
+        condition: { kind: "always" },
+        satisfaction: { kind: "fact", key: "change_request.created", equals: true },
+      },
+    ],
+    runtime: {
+      ...context().runtime,
+      subject: "workspace:c1",
+      primaryResource: "repo:repo-a",
+      resourceSubjects: { "repo:repo-a": "workspace:c1" },
+    },
+  });
+
+  const initial = await planner.proposeWithGuidance(input, "agent_result");
+  const repaired = await planner.repairWithGuidance!(input, "agent_result", {
+    stage: "policy_validation",
+    failureCodes: ["PLAN_DISALLOWED_NODE"],
+  });
+
+  assert.equal(seenPrompts.length, 2);
+  const mainRule =
+    /Never generate approval nodes unless WorkItem obligations explicitly include an approval\.work_completion\.\*, approval\.publish_work_branch\.\*, or legacy approval\.required_approved fact; link publication directly as review -> prepare -> push -> change_request\./g;
+  const repairRule =
+    /Remove any approval node not explicitly required by an approval\.work_completion\.\*, approval\.publish_work_branch\.\*, or legacy approval\.required_approved obligation, and link publication directly as review -> prepare -> push -> change_request\./g;
+  assert.equal((seenPrompts[0]!.match(mainRule) ?? []).length, 1);
+  assert.equal((seenPrompts[0]!.match(repairRule) ?? []).length, 0);
+  assert.equal((seenPrompts[1]!.match(mainRule) ?? []).length, 1);
+  assert.equal((seenPrompts[1]!.match(repairRule) ?? []).length, 1);
+  assert.equal(initial.graph.nodes.some((n) => n.kind === "approval"), false);
+  assert.equal(repaired.graph.nodes.some((n) => n.kind === "approval"), false);
+});
+
+test("WorkDagSeedPlanner emits no approval node when obligations omit approval facts", async () => {
+  const planner = new WorkDagSeedPlanner();
+  const input = context({
+    work: {
+      ...context().work,
+      currentSubjectRevision: "workspace:c1",
+      activeWorkAttemptId: "attempt-1",
+      workspaceMutationAuthorization: "allowed",
+    },
+    obligations: [
+      {
+        id: "ob:review",
+        condition: { kind: "always" },
+        satisfaction: { kind: "fact", key: "review.accepted", equals: true },
+      },
+      {
+        id: "ob:mr",
+        condition: { kind: "always" },
+        satisfaction: { kind: "artifact", type: "change_request" },
+      },
+    ],
+    runtime: {
+      ...context().runtime,
+      subject: "workspace:c1",
+      primaryResource: "repo:repo-a",
+      resourceSubjects: { "repo:repo-a": "workspace:c1" },
+    },
+  });
+  const graph = await planner.propose(input, "agent_result");
+  assert.equal(graph.nodes.some((n) => n.kind === "approval"), false);
+  const review = graph.nodes.find((n) => n.kind === "review");
+  const prepare = graph.nodes.find((n) => n.kind === "publication" && n.capability === "prepare");
+  const push = graph.nodes.find((n) => n.kind === "publication" && n.capability === "push");
+  const cr = graph.nodes.find((n) => n.kind === "change_request" && n.capability === "create");
+  assert.ok(review && prepare && push && cr);
+  assert.ok(graph.edges.some((e) => e.from === review.id && e.to === prepare.id));
+  assert.ok(graph.edges.some((e) => e.from === prepare.id && e.to === push.id));
+  assert.ok(graph.edges.some((e) => e.from === push.id && e.to === cr.id));
+});

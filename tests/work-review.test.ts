@@ -147,3 +147,87 @@ test("Reviewer cannot self-defer an in-scope requirement", () => {
   assert.equal(parsed.decision, "rework");
   assert.equal(parsed.requirementCoverage[0]?.status, "unknown");
 });
+
+test("parseAgentReviewResult accepts prose wrapped json fence", () => {
+  const raw = [
+    "I reviewed the branch diff and ran the relevant checks.",
+    "",
+    "```json",
+    JSON.stringify(
+      {
+        decision: "accepted",
+        summary: "Implementation satisfies the requested change.",
+        findings: [],
+        requirementCoverage: [
+          {
+            requirement: "Keep existing API behavior",
+            status: "passed",
+            evidence: "Existing signature and tests remain intact.",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+    "```",
+    "",
+    "No further action is needed.",
+  ].join("\n");
+
+  const parsed = parseAgentReviewResult(raw, { requireRequirementCoverage: true });
+  assert.equal(parsed.decision, "accepted");
+  assert.equal(parsed.summary, "Implementation satisfies the requested change.");
+  assert.equal(parsed.requirementCoverage.length, 1);
+});
+
+test("parseAgentReviewResult falls back to first-brace-to-last-brace JSON window", () => {
+  const raw = [
+    "Review complete. Structured result follows:",
+    JSON.stringify({
+      decision: "rework",
+      summary: "Missing null check",
+      findings: [
+        {
+          severity: "high",
+          category: "correctness",
+          description: "Input pointer can be null",
+        },
+      ],
+      requirementCoverage: [{ requirement: "Handle null input", status: "missing" }],
+    }),
+    "Please address the finding above.",
+  ].join("\n");
+
+  const parsed = parseAgentReviewResult(raw, { requireRequirementCoverage: true });
+  assert.equal(parsed.decision, "rework");
+  assert.equal(parsed.summary, "Missing null check");
+  assert.equal(parsed.findings.length, 1);
+});
+
+test("parseAgentReviewResult prefers later json fence over earlier code snippet fence", () => {
+  const raw = [
+    "Checked this snippet:",
+    "```ts",
+    "if (!input) { return null; }",
+    "```",
+    "",
+    "Final review result:",
+    "```json",
+    JSON.stringify({
+      decision: "accepted",
+      summary: "Guard is present and tests pass.",
+      findings: [],
+      requirementCoverage: [{ requirement: "Guard null input", status: "passed" }],
+    }),
+    "```",
+  ].join("\n");
+
+  const parsed = parseAgentReviewResult(raw, { requireRequirementCoverage: true });
+  assert.equal(parsed.decision, "accepted");
+  assert.equal(parsed.summary, "Guard is present and tests pass.");
+});
+
+test("parseAgentReviewResult still rejects unparseable prose without valid JSON", () => {
+  assert.throws(() => parseAgentReviewResult("Just prose with no JSON object."), /AGENT_REVIEW_RESULT_INVALID/);
+  assert.throws(() => parseAgentReviewResult("```json\n{invalid}\n```"), /AGENT_REVIEW_RESULT_INVALID/);
+});

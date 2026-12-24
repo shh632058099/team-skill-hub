@@ -429,6 +429,7 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
           "Never propose two unordered mutating nodes for the same resource.",
           "Use node.resource=workspace for the Work's current repository. Use repo:* resources only when the exact value appears in planningContract.repositoryResources. Never invent repository resource aliases from names or prose in the user request.",
           "Use only capabilities advertised by planningContract for the node kind and resource. For MR/PR creation use change_request capability=create when advertised; never invent merge_request, pull_request, create_mr, or similar capability names. For publication use only advertised prepare/push capabilities.",
+          "Never generate approval nodes unless WorkItem obligations explicitly include an approval.work_completion.*, approval.publish_work_branch.*, or legacy approval.required_approved fact; link publication directly as review -> prepare -> push -> change_request.",
           "Requests to install packages with apt or apt-get are execution details inside an agent task, not a DAG node or capability. Never turn package installation into an external_action unless the exact external_action capability is advertised.",
           "For external_action nodes, choose only capabilities advertised by planningContract.executorCapabilities.external_action; never invent URLs, commands, credentials, or low-level action configuration.",
           "For a wait node that waits on the Work source, use work.sourceEventResource exactly as node.resource; never invent a source-event correlation key.",
@@ -438,6 +439,7 @@ export class WorkDagJsonPlanner implements WorkDagPlanner {
             ? [
                 "This is the one bounded repair attempt for a previously rejected Planner response.",
                 "Repair only the graph defects identified by the bounded failure codes. Do not weaken requirements or policy, do not copy proposed subject digests unless they exactly match the frozen runtime resourceSubjects, and do not add parallel mutating nodes on one resource.",
+                "Remove any approval node not explicitly required by an approval.work_completion.*, approval.publish_work_branch.*, or legacy approval.required_approved obligation, and link publication directly as review -> prepare -> push -> change_request.",
                 "If a safe valid graph cannot be formed, return the smallest policy-compliant graph or no more than the original obligations require; the platform will still validate it.",
               ]
             : []),

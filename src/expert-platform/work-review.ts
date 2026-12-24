@@ -53,7 +53,34 @@ export function parseAgentReviewResult(
   try {
     parsed = JSON.parse(result);
   } catch {
-    throw new Error("AGENT_REVIEW_RESULT_INVALID");
+    let fallbackParsed = false;
+    const fencedBlocks = [...result.matchAll(/```([a-z0-9_-]*)\s*([\s\S]*?)```/gi)];
+    const jsonBlocks = fencedBlocks.filter((match) => (match[1] ?? "").toLowerCase() === "json");
+    const otherBlocks = fencedBlocks.filter((match) => (match[1] ?? "").toLowerCase() !== "json");
+    for (const match of [...jsonBlocks, ...otherBlocks]) {
+      const candidate = match[2]?.trim();
+      if (!candidate) continue;
+      try {
+        parsed = JSON.parse(candidate);
+        fallbackParsed = true;
+        break;
+      } catch {
+        // Try the next fenced block before falling back to brace-window extraction.
+      }
+    }
+    if (!fallbackParsed) {
+      const start = result.indexOf("{");
+      const end = result.lastIndexOf("}");
+      if (start !== -1 && end > start) {
+        try {
+          parsed = JSON.parse(result.slice(start, end + 1));
+          fallbackParsed = true;
+        } catch {
+          // Handled below by throwing AGENT_REVIEW_RESULT_INVALID.
+        }
+      }
+    }
+    if (!fallbackParsed) throw new Error("AGENT_REVIEW_RESULT_INVALID");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("AGENT_REVIEW_RESULT_INVALID");
   const input = parsed as Record<string, unknown>;
