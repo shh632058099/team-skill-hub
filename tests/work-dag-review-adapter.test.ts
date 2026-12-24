@@ -440,7 +440,7 @@ test("250a69b1: clean workspace Review output normalizes to the base commit befo
       backend: "codex",
       runtimeProfiles: ["codex-readonly"],
     })!;
-    assert.match(claim.problem, /Do not query, wait on, submit, cancel, update, or otherwise control this WorkItem/i);
+    assert.match(claim.problem, /do not use Work lifecycle control tools/i);
     assert.match(claim.problem, /Skill\/Knowledge lookup/i);
     tasks.complete(
       claim,

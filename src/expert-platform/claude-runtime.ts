@@ -18,7 +18,7 @@ export function buildClaudeArgs(
   if (!Number.isSafeInteger(maxTurns) || maxTurns < 1) throw new Error("INVALID_CLAUDE_MAX_TURNS");
   if (
     !problem.trim() ||
-    problem.length > 10000 ||
+    problem.length > 32_000 ||
     !/^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/.test(model) ||
     model.length > 200
   )

@@ -11,7 +11,7 @@ export function buildCodexArgs(
   permissions: "read-only" | "workspace-write",
   session?: RuntimeSessionOptions,
 ): string[] {
-  if (!problem.trim() || problem.length > 10_000) throw new Error("INVALID_REQUEST");
+  if (!problem.trim() || problem.length > 32_000) throw new Error("INVALID_REQUEST");
   const resumeId = session?.resumeId ? validateRuntimeSessionId(session.resumeId) : undefined;
   if (resumeId && session?.persist !== true) throw new Error("INVALID_RUNTIME_SESSION");
   if (resumeId) {
