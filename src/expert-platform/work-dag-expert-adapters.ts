@@ -17,10 +17,12 @@ import {
 } from "./config-verification-provider.js";
 import { normalizeVerificationPolicy, selectVerificationPolicySteps } from "./verification-policy.js";
 import {
+  downstreamReviewKinds,
   downstreamReviewRequirementTexts,
   requirementPromptContext,
   requirementRoutingProblems,
   resolveRequirementRouting,
+  type DownstreamReviewKind,
 } from "./work-dag-requirements.js";
 import type { DagDeferredExecution, WorkDagExecutionContext, WorkDagExecutorAdapter } from "./work-dag-engine.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
@@ -371,6 +373,36 @@ function downstreamRequirementsForReview(store: WorkOrchestrationStore, context:
   const snapshot = store.getRequirementSnapshot(context.work.workItemId, requirementRevision);
   const dagRevision = store.getDagRevision(context.work.workItemId, context.dagRevision);
   return downstreamReviewRequirementTexts(snapshot, dagRevision.graph, context.node.id);
+}
+
+function downstreamKindsForReview(
+  store: WorkOrchestrationStore,
+  context: WorkDagExecutionContext,
+): DownstreamReviewKind[] {
+  const dagRevision = store.getDagRevision(context.work.workItemId, context.dagRevision);
+  return downstreamReviewKinds(dagRevision.graph, context.node.id);
+}
+
+const MAX_REVIEW_CONTEXT_CHARS = 4_000;
+
+function boundedReviewContext(decision: string, subjectRevision: string, reason: string | null): string {
+  const full = JSON.stringify({ decision, subjectRevision, reason });
+  if (full.length <= MAX_REVIEW_CONTEXT_CHARS) return full;
+  const baseReason = reason ?? "";
+  let low = 0;
+  let high = baseReason.length;
+  let best = JSON.stringify({ decision, subjectRevision, reason: null });
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = JSON.stringify({ decision, subjectRevision, reason: baseReason.slice(0, mid) });
+    if (candidate.length <= MAX_REVIEW_CONTEXT_CHARS) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
 }
 
 const MAX_PROMPT_CARD_COMMENTS = 6;
@@ -1643,12 +1675,8 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         this.workStore.requestRework(current.workItemId, current.principalId, current.scope, current.stateRevision, {
           reason: "review_rework",
           originWorkAttemptId: origin.workAttemptId,
-          reviewContext: JSON.stringify({
-            decision: decision.decision,
-            subjectRevision: subject,
-            reason: decision.reason,
-          }),
-          whatShouldChange: decision.reason ?? undefined,
+          reviewContext: boundedReviewContext(decision.decision, subject, decision.reason),
+          whatShouldChange: decision.reason?.slice(0, MAX_REVIEW_CONTEXT_CHARS).trim() || undefined,
           createdBy: decision.actorPrincipalId,
         });
       }
@@ -1771,6 +1799,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
         parsed = parseAgentReviewResult(task.result, {
           requireRequirementCoverage: task.sourceClient === "work_dag_shared_review",
           downstreamRequirementTexts: downstreamRequirementsForReview(this.workStore, context),
+          downstreamKinds: downstreamKindsForReview(this.workStore, context),
         });
       } catch {
         return {
@@ -1795,6 +1824,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
       }
       const decisionSubject = current.currentSubjectRevision ?? reviewedSubject;
       const actor = "agent:" + task.expertId;
+      const normalizedParsedReason = parsed.reason?.trim() || null;
       let stored = this.workStore
         .listReviewDecisions(current.workItemId)
         .filter(
@@ -1802,7 +1832,7 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
             item.subjectRevision === decisionSubject &&
             item.actorPrincipalId === actor &&
             item.decision === parsed.decision &&
-            (item.reason ?? null) === (parsed.reason ?? null),
+            (item.reason?.trim() || null) === normalizedParsedReason,
         )
         .at(-1);
 

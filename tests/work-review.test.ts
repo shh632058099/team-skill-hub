@@ -231,3 +231,80 @@ test("parseAgentReviewResult still rejects unparseable prose without valid JSON"
   assert.throws(() => parseAgentReviewResult("Just prose with no JSON object."), /AGENT_REVIEW_RESULT_INVALID/);
   assert.throws(() => parseAgentReviewResult("```json\n{invalid}\n```"), /AGENT_REVIEW_RESULT_INVALID/);
 });
+
+test("paraphrased downstream delivery requirement with deferred stays accepted", () => {
+  const parsed = parseAgentReviewResult(
+    JSON.stringify({
+      decision: "accepted",
+      summary: "Implementation and tests are complete.",
+      findings: [],
+      requirementCoverage: [
+        { requirement: "Add CRC32 known-vector test", status: "passed" },
+        {
+          requirement: "创建独立分支并创建 MR/PR 到目标分支（publication / change_request）",
+          status: "deferred",
+          evidence: "Handled by downstream publication and change_request nodes.",
+        },
+      ],
+    }),
+    {
+      requireRequirementCoverage: true,
+      downstreamRequirementTexts: ["然后创建 MR/PR 到合适的目标分支"],
+      downstreamKinds: ["publication", "change_request"],
+    },
+  );
+
+  assert.equal(parsed.decision, "accepted");
+  assert.equal(parsed.requirementCoverage[1]?.status, "deferred");
+});
+
+test("in-scope or negated delivery requirement cannot self-defer even when downstream kinds exist", () => {
+  const inScope = parseAgentReviewResult(
+    JSON.stringify({
+      decision: "accepted",
+      summary: "Review complete.",
+      findings: [],
+      requirementCoverage: [{ requirement: "Verify CRC32 output", status: "deferred" }],
+    }),
+    {
+      requireRequirementCoverage: true,
+      downstreamRequirementTexts: ["然后创建 MR/PR 到合适的目标分支"],
+      downstreamKinds: ["publication", "change_request"],
+    },
+  );
+  assert.equal(inScope.decision, "rework");
+  assert.equal(inScope.requirementCoverage[0]?.status, "unknown");
+
+  const negated = parseAgentReviewResult(
+    JSON.stringify({
+      decision: "accepted",
+      summary: "Review complete.",
+      findings: [],
+      requirementCoverage: [{ requirement: "Do not create a merge request", status: "deferred" }],
+    }),
+    {
+      requireRequirementCoverage: true,
+      downstreamKinds: ["publication", "change_request"],
+    },
+  );
+  assert.equal(negated.decision, "rework");
+  assert.equal(negated.requirementCoverage[0]?.status, "unknown");
+});
+
+test("parseAgentReviewResult trims trailing whitespace introduced by 4000-char reason slice", () => {
+  const summary = "a".repeat(3999) + "   tail";
+  // Use summary + findings so each field stays within boundedText limits while joined details exceed 4000 chars.
+  const parsed = parseAgentReviewResult(
+    JSON.stringify({
+      decision: "rework",
+      summary: "s".repeat(3999),
+      reason: "r".repeat(100),
+      findings: [],
+      requirementCoverage: [],
+    }),
+  );
+  assert.ok(parsed.reason);
+  assert.equal(parsed.reason!.length <= 4000, true);
+  assert.equal(parsed.reason, parsed.reason!.trim());
+  assert.equal(summary.length > 4000, true);
+});

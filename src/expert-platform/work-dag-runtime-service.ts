@@ -126,9 +126,14 @@ function semanticAgentBlocker(execution: WorkDagNodeExecutionRecord): { code: st
   return { code: match[1] ?? "AGENT_BLOCKED", summary };
 }
 
+const RECONCILE_FAILURE_BACKOFF_BASE_MS = 2_000;
+const RECONCILE_FAILURE_BACKOFF_MAX_MS = 30_000;
+const RECONCILE_FAILURE_CIRCUIT_BREAKER_THRESHOLD = 5;
+
 export class WorkDagRuntime {
   private readonly ownerId = "work-dag-runtime:" + randomUUID();
   private readonly policyOverride: WorkDagRuntimePolicySnapshot | null;
+  private readonly reconcileFailures = new Map<string, { count: number; lastFailedAt: number; nextRetryAt: number }>();
 
   constructor(
     private readonly store: WorkOrchestrationStore,
@@ -921,18 +926,67 @@ export class WorkDagRuntime {
     for (const workItemId of ordered) {
       const work = this.store.getWorkInternal(workItemId);
       if (work.orchestrationEngine !== "dynamic-dag") continue;
+      const failureState = this.reconcileFailures.get(workItemId);
+      if (failureState && now < failureState.nextRetryAt) continue;
       try {
         if (await this.reconcileWork(workItemId, work.principalId, work.scope, now)) {
           processed.push(workItemId);
         }
+        this.reconcileFailures.delete(workItemId);
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const code = /^[A-Z0-9_]{1,100}$/.test(message) ? message : "DAG_RECONCILE_FAILED";
+        const count = (failureState?.count ?? 0) + 1;
+        if (count >= RECONCILE_FAILURE_CIRCUIT_BREAKER_THRESHOLD) {
+          this.reconcileFailures.delete(workItemId);
+          try {
+            this.block(
+              workItemId,
+              work.principalId,
+              work.scope,
+              "DAG_RECONCILE_REPEATED_FAILURE",
+              JSON.stringify({ code, count }),
+              now,
+            );
+          } catch (blockError) {
+            console.warn(
+              JSON.stringify({
+                ts: new Date(now).toISOString(),
+                event: "work.reconcile_circuit_breaker_block_failed",
+                workItemId,
+                code,
+                count,
+                error: blockError instanceof Error ? blockError.message : String(blockError),
+              }),
+            );
+          }
+          console.warn(
+            JSON.stringify({
+              ts: new Date(now).toISOString(),
+              event: "work.reconcile_circuit_breaker_tripped",
+              workItemId,
+              dagRevision: work.currentDagRevision,
+              code,
+              consecutiveFailures: count,
+            }),
+          );
+          continue;
+        }
+        const backoffMs = Math.min(
+          RECONCILE_FAILURE_BACKOFF_MAX_MS,
+          RECONCILE_FAILURE_BACKOFF_BASE_MS * 2 ** (count - 1),
+        );
+        const nextRetryAt = now + backoffMs;
+        this.reconcileFailures.set(workItemId, { count, lastFailedAt: now, nextRetryAt });
         console.warn(
           JSON.stringify({
             ts: new Date(now).toISOString(),
             event: "work.reconcile_item_failed",
             workItemId,
             dagRevision: work.currentDagRevision,
-            error: error instanceof Error ? error.message : String(error),
+            error: message,
+            consecutiveFailures: count,
+            nextRetryAt,
           }),
         );
       }

@@ -199,11 +199,9 @@ export function requirementPromptContext(snapshot: RequirementSnapshot): string 
   ].join("\n");
 }
 
-export function downstreamReviewRequirementTexts(
-  snapshot: Pick<RequirementSnapshot, "originalRequest" | "unresolved">,
-  graph: DagGraph,
-  reviewNodeId: string,
-): string[] {
+export type DownstreamReviewKind = "publication" | "change_request";
+
+export function downstreamReviewKinds(graph: DagGraph, reviewNodeId: string): DownstreamReviewKind[] {
   const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
   if (!nodes.has(reviewNodeId)) return [];
   const outgoing = new Map<string, string[]>();
@@ -220,28 +218,44 @@ export function downstreamReviewRequirementTexts(
     visited.add(nodeId);
     pending.push(...(outgoing.get(nodeId) ?? []));
   }
-  const downstreamKinds = new Set(
-    [...visited]
-      .map((nodeId) => nodes.get(nodeId)?.kind)
-      .filter((kind) => kind === "publication" || kind === "change_request"),
+  return [
+    ...new Set(
+      [...visited]
+        .map((nodeId) => nodes.get(nodeId)?.kind)
+        .filter((kind): kind is DownstreamReviewKind => kind === "publication" || kind === "change_request"),
+    ),
+  ];
+}
+
+export function isDownstreamDeliveryRequirementText(
+  text: string,
+  downstreamKinds: readonly DownstreamReviewKind[],
+): boolean {
+  if (downstreamKinds.length === 0) return false;
+  const kindSet = new Set(downstreamKinds);
+  const negatesDelivery =
+    /\b(?:do not|don't|must not|should not|never|avoid)\s+(?:create|open|submit|raise|push|publish)\b/i.test(text) ||
+    /\b(?:no|without)\s+(?:a\s+)?(?:merge|pull)\s+requests?\b/i.test(text);
+  if (negatesDelivery) return false;
+  const requestsChangeRequest = /\b(?:merge|pull)\s+requests?\b|\b(?:mr|pr)\b|change_request/i.test(text);
+  const requestsPublication = /\b(?:push|publish|publication)\b/i.test(text);
+  return (
+    (requestsChangeRequest && kindSet.has("change_request")) || (requestsPublication && kindSet.has("publication"))
   );
-  if (downstreamKinds.size === 0) return [];
+}
+
+export function downstreamReviewRequirementTexts(
+  snapshot: Pick<RequirementSnapshot, "originalRequest" | "unresolved">,
+  graph: DagGraph,
+  reviewNodeId: string,
+): string[] {
+  const kinds = downstreamReviewKinds(graph, reviewNodeId);
+  if (kinds.length === 0) return [];
   const requirementTexts = [
     ...snapshot.unresolved.map((requirement) => requirement.text),
     ...snapshot.originalRequest.split(/\r?\n/).map((line) => line.replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)/, "").trim()),
   ];
-  return [...new Set(requirementTexts)].filter((text) => {
-    const negatesDelivery =
-      /\b(?:do not|don't|must not|should not|never|avoid)\s+(?:create|open|submit|raise|push|publish)\b/i.test(text) ||
-      /\b(?:no|without)\s+(?:a\s+)?(?:merge|pull)\s+requests?\b/i.test(text);
-    if (negatesDelivery) return false;
-    const requestsChangeRequest = /\b(?:merge|pull)\s+requests?\b|\b(?:mr|pr)\b/i.test(text);
-    const requestsPublication = /\b(?:push|publish|publication)\b/i.test(text);
-    return (
-      (requestsChangeRequest && downstreamKinds.has("change_request")) ||
-      (requestsPublication && downstreamKinds.has("publication"))
-    );
-  });
+  return [...new Set(requirementTexts)].filter((text) => isDownstreamDeliveryRequirementText(text, kinds));
 }
 
 function requirementResourceScope(

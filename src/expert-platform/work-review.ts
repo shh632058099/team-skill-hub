@@ -1,3 +1,5 @@
+import { isDownstreamDeliveryRequirementText, type DownstreamReviewKind } from "./work-dag-requirements.js";
+
 export type AgentReviewDecision = "accepted" | "rework";
 
 export interface AgentReviewFinding {
@@ -46,7 +48,11 @@ function normalizeRequirementText(value: string): string {
 
 export function parseAgentReviewResult(
   result: string | null,
-  options: { requireRequirementCoverage?: boolean; downstreamRequirementTexts?: string[] } = {},
+  options: {
+    requireRequirementCoverage?: boolean;
+    downstreamRequirementTexts?: string[];
+    downstreamKinds?: readonly DownstreamReviewKind[];
+  } = {},
 ): AgentReviewResult {
   if (!result) throw new Error("AGENT_REVIEW_RESULT_INVALID");
   let parsed: unknown;
@@ -144,7 +150,11 @@ export function parseAgentReviewResult(
     }
     if (item.evidence !== undefined && !boundedText(item.evidence, 2_000))
       throw new Error("AGENT_REVIEW_RESULT_INVALID");
-    const isDownstreamRequirement = downstreamRequirements.has(normalizeRequirementText(requirement));
+    const isDownstreamRequirement =
+      downstreamRequirements.has(normalizeRequirementText(requirement)) ||
+      (item.status === "deferred" &&
+        Boolean(options.downstreamKinds?.length) &&
+        isDownstreamDeliveryRequirementText(requirement, options.downstreamKinds!));
     const status: AgentReviewResult["requirementCoverage"][number]["status"] = isDownstreamRequirement
       ? "deferred"
       : item.status === "deferred"
@@ -185,7 +195,7 @@ export function parseAgentReviewResult(
       (item) => `Requirement ${item.status}: ${item.requirement}${item.evidence ? ` (${item.evidence})` : ""}`,
     ),
   ].filter(Boolean);
-  const formattedReason = details.join("\n").slice(0, 4_000);
+  const formattedReason = details.join("\n").slice(0, 4_000).trim();
   return {
     decision,
     ...(formattedReason ? { reason: formattedReason } : {}),
