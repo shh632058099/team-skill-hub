@@ -2441,18 +2441,28 @@ export class ExpertTaskStore {
           .prepare("SELECT usage_json FROM expert_runtime_usage_observations WHERE run_id=? AND source_sequence=?")
           .get(claim.runId, sourceSequence) as Row | undefined;
         if (priorUsage && priorUsage.usage_json !== safeDetails) throw new Error("PROGRESS_SEQUENCE_CONFLICT");
-        // Persist at most 150 observed samples per run independently of the
-        // bounded activity feed. These remain best-effort observed totals.
+        // Keep the newest observed usage samples per run (tail-keep) so long
+        // runs never freeze at sample 150.
         if (!priorUsage) {
+          this.db
+            .prepare(
+              "INSERT INTO expert_runtime_usage_observations(run_id,source_sequence,usage_json,observed_at) VALUES(?,?,?,?)",
+            )
+            .run(claim.runId, sourceSequence, safeDetails, now);
           const count = this.db
             .prepare("SELECT COUNT(*) AS n FROM expert_runtime_usage_observations WHERE run_id=?")
             .get(claim.runId) as { n: number };
-          if (count.n < 150)
+          if (count.n > 1_000) {
             this.db
               .prepare(
-                "INSERT INTO expert_runtime_usage_observations(run_id,source_sequence,usage_json,observed_at) VALUES(?,?,?,?)",
+                `DELETE FROM expert_runtime_usage_observations
+                 WHERE run_id=? AND source_sequence IN (
+                   SELECT source_sequence FROM expert_runtime_usage_observations
+                   WHERE run_id=? ORDER BY source_sequence ASC LIMIT ?
+                 )`,
               )
-              .run(claim.runId, sourceSequence, safeDetails, now);
+              .run(claim.runId, claim.runId, count.n - 1_000);
+          }
         }
       }
       const prior = this.db
@@ -2467,16 +2477,27 @@ export class ExpertTaskStore {
         )
           throw new Error("PROGRESS_SEQUENCE_CONFLICT");
       } else {
+        this.db
+          .prepare(
+            `INSERT INTO expert_events(task_id,run_id,event_type,details,source_sequence,tool_code,count,created_at)
+          VALUES(?,?,?,?,?,?,?,?)`,
+          )
+          .run(claim.taskId, claim.runId, stage, safeDetails, sourceSequence, toolCode || null, count || null, now);
         const used = this.db
           .prepare(`SELECT count(*) AS n FROM expert_events WHERE run_id=? AND source_sequence IS NOT NULL`)
           .get(claim.runId) as { n: number };
-        if (used.n < 150)
+        if (used.n > 1_000) {
           this.db
             .prepare(
-              `INSERT INTO expert_events(task_id,run_id,event_type,details,source_sequence,tool_code,count,created_at)
-          VALUES(?,?,?,?,?,?,?,?)`,
+              `DELETE FROM expert_events
+               WHERE event_id IN (
+                 SELECT event_id FROM expert_events
+                 WHERE run_id=? AND source_sequence IS NOT NULL
+                 ORDER BY event_id ASC LIMIT ?
+               )`,
             )
-            .run(claim.taskId, claim.runId, stage, safeDetails, sourceSequence, toolCode || null, count || null, now);
+            .run(claim.runId, used.n - 1_000);
+        }
         this.updateRunTurnFromActivity(claim, stage, sourceSequence, now);
         this.trimTaskEvents(claim.taskId);
       }
@@ -2528,10 +2549,12 @@ export class ExpertTaskStore {
             this.db
               .prepare(
                 `SELECT event_type,created_at FROM expert_events
-       WHERE task_id=? AND run_id=? ORDER BY event_id ASC LIMIT 150`,
+       WHERE task_id=? AND run_id=? ORDER BY event_id DESC LIMIT 150`,
               )
               .all(taskId, runId) as Row[]
-          ).map((event) => ({
+          )
+            .reverse()
+            .map((event) => ({
             type: String(event.event_type),
             timestampMs: Number(event.created_at),
           }));

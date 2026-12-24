@@ -1421,3 +1421,32 @@ test("task completion persists workspace change summary and validates verificati
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("recordActivity tail-keeps up to 1000 events per run and getProgressObservation returns newest 150", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-activity-tail-"));
+  try {
+    const store = new ExpertTaskStore(path.join(dir, "runtime.sqlite"));
+    const task = store.submit({ principalId: "owner", scope: "tenant", idempotencyKey: "tail", problem: "long run" });
+    const claim = store.claim("worker", 1_000, 60_000)!;
+
+    for (let seq = 1; seq <= 200; seq++) {
+      store.recordActivity(claim, "model.started", seq, "", 0, 1_000 + seq);
+    }
+    const obs = store.getProgressObservation(task.taskId, "owner", "tenant");
+    assert.equal(obs.events.length, 150);
+    assert.equal(obs.events[0]?.timestampMs, 1_051);
+    assert.equal(obs.events[obs.events.length - 1]?.timestampMs, 1_200);
+
+    for (let seq = 201; seq <= 1_010; seq++) {
+      store.recordActivity(claim, "model.started", seq, "", 0, 1_000 + seq);
+    }
+    const page = store.ownerEvents(task.taskId, "owner", "tenant", 0, 100).events;
+    assert.equal(page.length, 100);
+    const obsAfter = store.getProgressObservation(task.taskId, "owner", "tenant");
+    assert.equal(obsAfter.events.length, 150);
+    assert.equal(obsAfter.events[obsAfter.events.length - 1]?.timestampMs, 2_010);
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
