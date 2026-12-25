@@ -115,6 +115,7 @@ class WaitDagAdapter implements WorkDagExecutorAdapter {
     private readonly requests?: ChangeRequestReader,
     private readonly readChangeRequestStatus?: (record: WorkChangeRequestRecord) => Promise<GitLabMergeRequestStatus>,
     private readonly readPipelineStatus?: (publication: WorkPublicationRecord) => Promise<GitLabPipelineStatus | null>,
+    private readonly gitLabOriginOverride?: string,
   ) {}
 
   correlationRef(context: WorkDagExecutionContext): string {
@@ -280,7 +281,13 @@ class WaitDagAdapter implements WorkDagExecutorAdapter {
       if (this.publications && this.requests && this.readChangeRequestStatus) {
         let request: WorkChangeRequestRecord | null = null;
         try {
-          request = currentChangeRequestForContext(this.store, this.publications, this.requests, context);
+          request = currentChangeRequestForContext(
+            this.store,
+            this.publications,
+            this.requests,
+            context,
+            this.gitLabOriginOverride,
+          );
         } catch {
           request = null;
         }
@@ -453,9 +460,10 @@ export function createControlDagAdapters(
   requests?: ChangeRequestReader,
   readChangeRequestStatus?: (record: WorkChangeRequestRecord) => Promise<GitLabMergeRequestStatus>,
   readPipelineStatus?: (publication: WorkPublicationRecord) => Promise<GitLabPipelineStatus | null>,
+  gitLabOriginOverride?: string,
 ): WorkDagExecutorAdapter[] {
   return [
     new ApprovalDagAdapter(store, publications),
-    new WaitDagAdapter(store, publications, requests, readChangeRequestStatus, readPipelineStatus),
+    new WaitDagAdapter(store, publications, requests, readChangeRequestStatus, readPipelineStatus, gitLabOriginOverride),
   ];
 }

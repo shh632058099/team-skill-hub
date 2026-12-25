@@ -251,6 +251,34 @@ test("GitLab MR config permits the shared token when enabled Issue and MR integr
   }
 });
 
+test("GitLab MR config applies valid GITLAB_CR_ORIGIN override and warns+falls back when invalid", () => {
+  const f = fixture();
+  try {
+    putDeployment(f.store, {
+      id: "ota-default",
+      repositories: [{ id: "ota-repo", url: "git@gitlab.example.test:firmware/ota.git" }],
+    });
+
+    const overridden = loadGitLabChangeRequestConfig(f.store, {
+      GITLAB_TOKEN: "hub-api-token",
+      GITLAB_CR_ORIGIN: "http://gitlab.example.test",
+    });
+    assert.equal(overridden.enabled, true);
+    assert.equal(overridden.instanceOrigin, "http://gitlab.example.test");
+    assert.deepEqual(overridden.warnings, []);
+
+    const invalid = loadGitLabChangeRequestConfig(f.store, {
+      GITLAB_TOKEN: "hub-api-token",
+      GITLAB_CR_ORIGIN: "ftp://gitlab.example.test/subpath",
+    });
+    assert.equal(invalid.enabled, true);
+    assert.equal(invalid.instanceOrigin, "https://gitlab.example.test");
+    assert.ok(invalid.warnings.includes("gitlab_cr_origin_invalid"));
+  } finally {
+    f.close();
+  }
+});
+
 test("GitLab MR config enables self-hosted hosts when repository declares explicit provider=gitlab", async () => {
   const f = fixture();
   try {

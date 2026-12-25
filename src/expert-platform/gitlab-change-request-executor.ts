@@ -13,6 +13,7 @@ type ChangeRequestStore = Pick<WorkChangeRequestStore, "claimForHubGitLab" | "co
 
 export interface GitLabChangeRequestExecutorOptions {
   instanceOrigin: string;
+  originOverride?: string;
   apiToken: string;
   explicitGitLabRepositoryUrls?: string[];
   claimantId?: string;
@@ -28,6 +29,7 @@ function required(value: string, code: string): string {
 
 export class GitLabChangeRequestExecutor {
   private readonly instanceOrigin: string;
+  private readonly originOverride?: string;
   private readonly apiToken: string;
   private readonly explicitGitLabRepositoryUrls: Set<string>;
   private readonly claimantId: string;
@@ -39,6 +41,9 @@ export class GitLabChangeRequestExecutor {
     options: GitLabChangeRequestExecutorOptions,
   ) {
     this.instanceOrigin = new URL(required(options.instanceOrigin, "GITLAB_INSTANCE_ORIGIN_INVALID")).origin;
+    this.originOverride = options.originOverride?.trim()
+      ? new URL(options.originOverride.trim()).origin
+      : undefined;
     this.apiToken = required(options.apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
     this.explicitGitLabRepositoryUrls = new Set(
       (options.explicitGitLabRepositoryUrls ?? []).map((url) => url.trim()).filter(Boolean),
@@ -67,6 +72,7 @@ export class GitLabChangeRequestExecutor {
       undefined,
       undefined,
       this.explicitGitLabRepositoryUrls,
+      this.originOverride,
     );
     if (!claim) return false;
     const explicitProvider = this.explicitProviderFor(claim.repositoryUrl, claim.targetProvider);
@@ -80,6 +86,7 @@ export class GitLabChangeRequestExecutor {
         this.fetchImpl,
         this.requestTimeoutMs,
         explicitProvider,
+        this.originOverride,
       );
       result = await provider.create({
         repositoryIdentity: claim.repositoryIdentity,
@@ -94,11 +101,11 @@ export class GitLabChangeRequestExecutor {
     } catch (error) {
       const raw = error instanceof Error ? error.message : "CHANGE_REQUEST_CREATE_FAILED";
       const errorCode = /^[A-Z][A-Z0-9_]{0,79}$/.test(raw) ? raw : "CHANGE_REQUEST_CREATE_FAILED";
-      this.store.complete(claim, { success: false, errorCode }, undefined, explicitProvider);
+      this.store.complete(claim, { success: false, errorCode }, undefined, explicitProvider, this.originOverride);
       return true;
     }
 
-    this.store.complete(claim, { success: true, ...result }, undefined, explicitProvider);
+    this.store.complete(claim, { success: true, ...result }, undefined, explicitProvider, this.originOverride);
     return true;
   }
   async getStatus(record: WorkChangeRequestRecord): Promise<{ state: string; mergedAt: string | null }> {
@@ -115,6 +122,7 @@ export class GitLabChangeRequestExecutor {
         url: record.url,
       },
       explicitProvider,
+      this.originOverride,
     );
     const provider = createHubGitLabChangeRequestProvider(
       record.repositoryUrl,
@@ -123,6 +131,7 @@ export class GitLabChangeRequestExecutor {
       this.fetchImpl,
       this.requestTimeoutMs,
       explicitProvider,
+      this.originOverride,
     );
     return provider.getStatus(record.externalId);
   }
@@ -139,6 +148,7 @@ export class GitLabChangeRequestExecutor {
       this.fetchImpl,
       this.requestTimeoutMs,
       this.explicitProviderFor(repositoryUrl),
+      this.originOverride,
     );
     return provider.getLatestForCommit(publication.commitSha, publication.branchName);
   }

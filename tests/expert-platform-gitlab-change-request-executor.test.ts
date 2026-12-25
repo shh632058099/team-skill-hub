@@ -226,3 +226,83 @@ test("Hub executor refuses non-GitLab or uncreated change request records for st
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Hub executor supports http origin override for scp GitLab URL across claim, create, status, and pipeline", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "gitlab-change-request-http-override-"));
+  try {
+    const store = new WorkChangeRequestStore(path.join(dir, "runtime.sqlite"));
+    const record = store.createOrReuse(requestInput("git@gitlab.example.test:group/project.git"), 1000);
+    const calls: string[] = [];
+    const executor = new GitLabChangeRequestExecutor(store, {
+      instanceOrigin: "http://gitlab.example.test",
+      originOverride: "http://gitlab.example.test",
+      apiToken: "hub-api-token",
+      fetchImpl: async (url, init) => {
+        calls.push(String(url));
+        if (String(url).includes("/pipelines?")) {
+          return new Response(
+            JSON.stringify([{ id: 42, sha: "c".repeat(40), ref: "tsh/work-a1", status: "success" }]),
+            { status: 200 },
+          );
+        }
+        if (init?.method === "POST") {
+          return new Response(
+            JSON.stringify({
+              iid: 24,
+              web_url: "http://gitlab.example.test/group/project/-/merge_requests/24",
+              state: "opened",
+              sha: "c".repeat(40),
+              source_branch: "tsh/work-a1",
+              target_branch: "main",
+            }),
+            { status: 201 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            iid: 24,
+            web_url: "http://gitlab.example.test/group/project/-/merge_requests/24",
+            state: "merged",
+            merged_at: "2026-12-25T05:00:00.000Z",
+          }),
+          { status: 200 },
+        );
+      },
+    });
+
+    assert.equal(await executor.runOnce(), true);
+    const created = store.getByPublication(record.publicationId)!;
+    assert.equal(created.state, "created");
+    assert.equal(created.url, "http://gitlab.example.test/group/project/-/merge_requests/24");
+
+    assert.deepEqual(await executor.getStatus(created), {
+      state: "merged",
+      mergedAt: "2026-12-25T05:00:00.000Z",
+    });
+
+    const pipeline = await executor.getPipelineStatus({
+      state: "pushed",
+      commitSha: "c".repeat(40),
+      branchName: "tsh/work-a1",
+      executionSnapshot: { repositoryUrl: "git@gitlab.example.test:group/project.git" },
+    } as WorkPublicationRecord);
+    assert.equal(pipeline?.id, 42);
+    assert.ok(calls.every((url) => url.startsWith("http://gitlab.example.test/api/v4/")));
+
+    // Other-host GitLab repos must remain untouched even when originOverride is configured.
+    const other = store.createOrReuse(
+      {
+        ...requestInput("git@other.example.test:group/project.git"),
+        workItemId: "work-2",
+        publicationId: "publication-2",
+        idempotencyKey: "publication:publication-2",
+      },
+      1001,
+    );
+    assert.equal(await executor.runOnce(), false);
+    assert.equal(store.get(other.changeRequestId).state, "pending");
+    store.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -51,7 +51,29 @@ function required(value: string, code: string): string {
   return normalized;
 }
 
-function parseRepositoryTarget(repositoryUrl: string): RepositoryTarget {
+function resolveMatchingOriginOverride(host: string, originOverride?: string): string | null {
+  const raw = originOverride?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.username ||
+      parsed.password ||
+      parsed.pathname !== "/" ||
+      parsed.search ||
+      parsed.hash
+    ) {
+      return null;
+    }
+    if (parsed.hostname.toLowerCase() !== host.toLowerCase()) return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+function parseRepositoryTarget(repositoryUrl: string, originOverride?: string): RepositoryTarget {
   const value = required(repositoryUrl, "CHANGE_REQUEST_REPOSITORY_INVALID");
   let host = "";
   let origin = "";
@@ -80,7 +102,9 @@ function parseRepositoryTarget(repositoryUrl: string): RepositoryTarget {
     .replace(/\.git$/i, "")
     .replace(/\/+$/, "");
   if (!host || !projectPath || !projectPath.includes("/")) throw new Error("CHANGE_REQUEST_REPOSITORY_INVALID");
-  return { origin, host: host.toLowerCase(), projectPath };
+  const normalizedHost = host.toLowerCase();
+  const effectiveOrigin = resolveMatchingOriginOverride(normalizedHost, originOverride) ?? origin;
+  return { origin: effectiveOrigin, host: normalizedHost, projectPath };
 }
 
 function providerForTarget(
@@ -161,16 +185,17 @@ export function changeRequestProviderIdForRepositoryUrl(
   return providerForTarget(parseRepositoryTarget(repositoryUrl), explicitProvider);
 }
 
-export function changeRequestRepositoryOriginForUrl(repositoryUrl: string): string {
-  return parseRepositoryTarget(repositoryUrl).origin;
+export function changeRequestRepositoryOriginForUrl(repositoryUrl: string, originOverride?: string): string {
+  return parseRepositoryTarget(repositoryUrl, originOverride).origin;
 }
 
 export function assertChangeRequestResultMatchesRepository(
   repositoryUrl: string,
   result: Pick<ChangeRequestResult, "provider" | "externalId" | "url">,
   explicitProvider?: "github" | "gitlab",
+  originOverride?: string,
 ): void {
-  assertChangeRequestResultMatchesTarget(parseRepositoryTarget(repositoryUrl), result, explicitProvider);
+  assertChangeRequestResultMatchesTarget(parseRepositoryTarget(repositoryUrl, originOverride), result, explicitProvider);
 }
 
 async function requestWithUnknownOutcome(request: () => Promise<Response>): Promise<Response> {
@@ -315,8 +340,9 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
     private readonly fetchImpl: FetchLike = fetch,
     private readonly requestTimeoutMs = 10_000,
     private readonly explicitProvider?: "github" | "gitlab",
+    originOverride?: string,
   ) {
-    this.target = parseRepositoryTarget(repositoryUrl);
+    this.target = parseRepositoryTarget(repositoryUrl, originOverride);
     this.apiToken = required(apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
     if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 60_000) {
       throw new Error("CHANGE_REQUEST_STATUS_TIMEOUT_INVALID");
@@ -449,12 +475,13 @@ export function createHubGitLabPipelineStatusProvider(
   fetchImpl: FetchLike = fetch,
   requestTimeoutMs = 10_000,
   explicitProvider?: "github" | "gitlab",
+  originOverride?: string,
 ): { getLatestForCommit(commitSha: string, branchName: string): Promise<GitLabPipelineStatus | null> } {
   const allowedOrigin = new URL(required(instanceOrigin, "GITLAB_INSTANCE_ORIGIN_INVALID")).origin;
   let target: RepositoryTarget;
   try {
     if (changeRequestProviderIdForRepositoryUrl(repositoryUrl, explicitProvider) !== "gitlab") throw new Error();
-    target = parseRepositoryTarget(repositoryUrl);
+    target = parseRepositoryTarget(repositoryUrl, originOverride);
   } catch {
     throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
   }
@@ -536,6 +563,7 @@ export function createHubGitLabChangeRequestProvider(
   fetchImpl: FetchLike = fetch,
   requestTimeoutMs = 10_000,
   explicitProvider?: "github" | "gitlab",
+  originOverride?: string,
 ): GitLabChangeRequestProvider {
   const allowedOrigin = new URL(required(instanceOrigin, "GITLAB_INSTANCE_ORIGIN_INVALID")).origin;
   let repositoryOrigin: string;
@@ -543,7 +571,7 @@ export function createHubGitLabChangeRequestProvider(
     if (changeRequestProviderIdForRepositoryUrl(repositoryUrl, explicitProvider) !== "gitlab") {
       throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
     }
-    repositoryOrigin = changeRequestRepositoryOriginForUrl(repositoryUrl);
+    repositoryOrigin = changeRequestRepositoryOriginForUrl(repositoryUrl, originOverride);
   } catch {
     throw new Error("CHANGE_REQUEST_TARGET_MISMATCH");
   }
@@ -554,6 +582,7 @@ export function createHubGitLabChangeRequestProvider(
     fetchImpl,
     requestTimeoutMs,
     explicitProvider,
+    originOverride,
   );
 }
 

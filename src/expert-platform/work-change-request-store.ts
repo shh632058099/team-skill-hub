@@ -345,6 +345,7 @@ export class WorkChangeRequestStore {
     now = Date.now(),
     leaseMs = 30_000,
     explicitGitLabRepositoryUrls?: ReadonlySet<string>,
+    originOverride?: string,
   ): ChangeRequestOperationLease | null {
     const origin = new URL(requiredText(instanceOrigin, 500)).origin;
     const claimant = requiredText(claimantId, 200);
@@ -355,7 +356,7 @@ export class WorkChangeRequestStore {
           (explicitGitLabRepositoryUrls?.has(record.repositoryUrl.trim()) ? "gitlab" : undefined);
         return (
           changeRequestProviderIdForRepositoryUrl(record.repositoryUrl, fallbackProvider) === "gitlab" &&
-          changeRequestRepositoryOriginForUrl(record.repositoryUrl) === origin
+          changeRequestRepositoryOriginForUrl(record.repositoryUrl, originOverride) === origin
         );
       } catch {
         return false;
@@ -432,6 +433,7 @@ export class WorkChangeRequestStore {
     result: ChangeRequestOperationResult,
     now = Date.now(),
     explicitProvider?: "github" | "gitlab",
+    originOverride?: string,
   ): WorkChangeRequestRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -470,6 +472,7 @@ export class WorkChangeRequestStore {
           current.repositoryUrl,
           { provider, externalId, url },
           current.targetProvider ?? explicitProvider,
+          originOverride,
         );
         state = "created";
       } else {
@@ -521,6 +524,7 @@ export class WorkChangeRequestStore {
     result: ChangeRequestReconciliationResult,
     now = Date.now(),
     explicitProvider?: "github" | "gitlab",
+    originOverride?: string,
   ): WorkChangeRequestRecord {
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -559,6 +563,7 @@ export class WorkChangeRequestStore {
           current.repositoryUrl,
           { provider, externalId, url },
           current.targetProvider ?? explicitProvider,
+          originOverride,
         );
         state = "created";
       } else if (current.lastErrorCode === "WORK_CANCELLED_OUTCOME_UNKNOWN") {

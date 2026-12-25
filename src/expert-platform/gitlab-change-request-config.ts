@@ -7,6 +7,7 @@ import {
 export interface GitLabChangeRequestConfig {
   enabled: boolean;
   instanceOrigin: string;
+  originOverride?: string;
   apiToken: string;
   explicitGitLabRepositoryUrls: string[];
   warnings: string[];
@@ -52,6 +53,14 @@ export function loadGitLabChangeRequestConfig(
   if (!apiToken) warnings.push("api_token_missing");
   if (!experts) warnings.push("expert_store_unavailable");
 
+  const rawOriginOverride = env.GITLAB_CR_ORIGIN?.trim() ?? "";
+  let originOverride: string | undefined;
+  if (rawOriginOverride) {
+    const normalized = normalizeOrigin(rawOriginOverride);
+    if (normalized) originOverride = normalized;
+    else warnings.push("gitlab_cr_origin_invalid");
+  }
+
   const origins = new Set<string>();
   const explicitGitLabRepositoryUrls = new Set<string>();
   let configurationValid = Boolean(experts);
@@ -95,7 +104,7 @@ export function loadGitLabChangeRequestConfig(
         }
 
         try {
-          const origin = normalizeOrigin(changeRequestRepositoryOriginForUrl(repository.url));
+          const origin = normalizeOrigin(changeRequestRepositoryOriginForUrl(repository.url, originOverride));
           if (!origin) throw new Error("repository_url_invalid");
           origins.add(origin);
         } catch {
@@ -124,6 +133,7 @@ export function loadGitLabChangeRequestConfig(
   return {
     enabled: Boolean(apiToken) && Boolean(instanceOrigin) && configurationValid,
     instanceOrigin,
+    ...(originOverride ? { originOverride } : {}),
     apiToken,
     explicitGitLabRepositoryUrls: [...explicitGitLabRepositoryUrls],
     warnings: uniqueWarnings,

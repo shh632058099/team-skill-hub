@@ -312,6 +312,7 @@ export async function startServer(
     if (gitLabChangeRequestConfig.enabled) {
       gitLabChangeRequestExecutor = new GitLabChangeRequestExecutor(changeRequests, {
         instanceOrigin: gitLabChangeRequestConfig.instanceOrigin,
+        originOverride: gitLabChangeRequestConfig.originOverride,
         apiToken: gitLabChangeRequestConfig.apiToken,
         explicitGitLabRepositoryUrls: gitLabChangeRequestConfig.explicitGitLabRepositoryUrls,
       });
@@ -349,8 +350,15 @@ export async function startServer(
         gitLabChangeRequestExecutor
           ? (publication) => gitLabChangeRequestExecutor!.getPipelineStatus(publication)
           : undefined,
+        gitLabChangeRequestConfig.originOverride,
       ),
-      ...createDeliveryDagAdapters(work, publications, changeRequests, orchestrator),
+      ...createDeliveryDagAdapters(
+        work,
+        publications,
+        changeRequests,
+        orchestrator,
+        gitLabChangeRequestConfig.originOverride,
+      ),
       ...createExternalActionDagAdapters(externalActions, work),
     ]);
     const dagPolicyContextResolver = new WorkDagPolicyContextResolver(

@@ -86,6 +86,7 @@ function createMcpExpertRuntime(): McpExpertRuntime {
   const gitLabChangeRequestExecutor = gitLabChangeRequestConfig.enabled
     ? new GitLabChangeRequestExecutor(workChangeRequestStore, {
         instanceOrigin: gitLabChangeRequestConfig.instanceOrigin,
+        originOverride: gitLabChangeRequestConfig.originOverride,
         apiToken: gitLabChangeRequestConfig.apiToken,
         explicitGitLabRepositoryUrls: gitLabChangeRequestConfig.explicitGitLabRepositoryUrls,
       })
@@ -112,12 +113,14 @@ function createMcpExpertRuntime(): McpExpertRuntime {
       gitLabChangeRequestExecutor
         ? (publication) => gitLabChangeRequestExecutor.getPipelineStatus(publication)
         : undefined,
+      gitLabChangeRequestConfig.originOverride,
     ),
     ...createDeliveryDagAdapters(
       workOrchestrationStore,
       workPublicationStore,
       workChangeRequestStore,
       workOrchestrator,
+      gitLabChangeRequestConfig.originOverride,
     ),
   ]);
   const dagPolicyContextResolver = new WorkDagPolicyContextResolver(

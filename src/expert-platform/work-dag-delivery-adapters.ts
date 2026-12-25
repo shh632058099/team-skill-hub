@@ -117,6 +117,7 @@ export function currentChangeRequestForContext(
   publications: Pick<WorkPublicationStore, "listPublications">,
   requests: Pick<WorkChangeRequestStore, "getByPublication">,
   context: WorkDagExecutionContext,
+  originOverride?: string,
 ): WorkChangeRequestRecord | null {
   const publication = currentPushedPublicationForContext(store, publications, context);
   if (!publication) return null;
@@ -155,6 +156,7 @@ export function currentChangeRequestForContext(
         url: request.url,
       },
       request.targetProvider ?? undefined,
+      originOverride,
     );
   }
   return request;
@@ -329,6 +331,7 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
     private readonly publications: PublicationReader,
     private readonly requests: ChangeRequestReader,
     private readonly gateway: WorkDagDeliveryGateway,
+    private readonly originOverride?: string,
   ) {}
 
   correlationRef(context: WorkDagExecutionContext): string {
@@ -359,7 +362,13 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
     const target = deliveryTarget(this.store, context);
     let request: WorkChangeRequestRecord | null;
     try {
-      request = currentChangeRequestForContext(this.store, this.publications, this.requests, context);
+      request = currentChangeRequestForContext(
+        this.store,
+        this.publications,
+        this.requests,
+        context,
+        this.originOverride,
+      );
     } catch (error) {
       return {
         status: "failed",
@@ -398,9 +407,12 @@ export function createDeliveryDagAdapters(
   publications: PublicationReader | undefined,
   requests: ChangeRequestReader | undefined,
   gateway: WorkDagDeliveryGateway,
+  originOverride?: string,
 ): WorkDagExecutorAdapter[] {
   const result: WorkDagExecutorAdapter[] = [];
   if (publications) result.push(new PublicationDagAdapter(store, publications, gateway));
-  if (publications && requests) result.push(new ChangeRequestDagAdapter(store, publications, requests, gateway));
+  if (publications && requests) {
+    result.push(new ChangeRequestDagAdapter(store, publications, requests, gateway, originOverride));
+  }
   return result;
 }
