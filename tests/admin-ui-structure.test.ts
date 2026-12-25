@@ -66,6 +66,20 @@ test("access control explains roles and exposes expert deployment authorization"
     "/admin/api/expert-config/deployments",
     "同一个 User ID 的所有 API Key 共享这里的授权",
   ]);
+  assert.ok(!ADMIN_HTML.includes("worker-mcp-readonly"), "ADMIN_HTML should not expose worker-mcp-readonly preset");
+  assert.ok(
+    !ADMIN_API_KEYS_HTML.includes("worker-mcp-readonly"),
+    "ADMIN_API_KEYS_HTML should not expose worker-mcp-readonly preset",
+  );
+  assertContainsAll(ADMIN_API_KEYS_HTML, [
+    "createRolePresets",
+    "editRolePresets",
+    "row-actions",
+    "api-keys-table",
+    "openEdit",
+    "saveEditKey",
+    'method:"PUT"',
+  ]);
 });
 
 test("migrated admin modules are removed from the legacy dashboard payload", () => {

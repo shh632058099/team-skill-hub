@@ -314,6 +314,9 @@ const WORKER_MCP_COLLABORATION_TOOLS = new Set([
   "recall_expert",
   "comment_dag_card",
   "request_dag_rework",
+]);
+
+const WORKER_EXECUTION_TOKEN_TOOLS = new Set([
   "submit_review_result",
   "submit_agent_outcome",
 ]);
@@ -630,7 +633,12 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
         if (WORKER_MCP_COLLABORATION_TOOLS.has(name) && !readOnlyWorker) {
           throw new Error("MCP_TOOL_FORBIDDEN_FOR_PRINCIPAL");
         }
-        if (readOnlyWorker && !WORKER_MCP_READ_ONLY_TOOLS.has(name) && !WORKER_MCP_COLLABORATION_TOOLS.has(name)) {
+        if (
+          readOnlyWorker &&
+          !WORKER_MCP_READ_ONLY_TOOLS.has(name) &&
+          !WORKER_MCP_COLLABORATION_TOOLS.has(name) &&
+          !WORKER_EXECUTION_TOKEN_TOOLS.has(name)
+        ) {
           throw new Error("MCP_TOOL_FORBIDDEN_FOR_PRINCIPAL");
         }
         const started = performance.now();
@@ -2216,7 +2224,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               .catchall(z.unknown()),
           },
           async (rawInput: Record<string, unknown>) => {
-            if (!readOnlyWorker || !executionToken) throw new Error("EXECUTION_CONTEXT_REQUIRED");
+            if (!executionToken) throw new Error("EXECUTION_CONTEXT_REQUIRED");
             if (!expertTaskStore) throw new Error("EXPERT_RUNTIME_UNAVAILABLE");
             const allowedKeys = new Set(["decision", "summary", "reason", "findings", "requirementCoverage"]);
             const unknownKeys = Object.keys(rawInput).filter((key) => !allowedKeys.has(key));
@@ -2313,7 +2321,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
               .catchall(z.unknown()),
           },
           async (rawInput: Record<string, unknown>) => {
-            if (!readOnlyWorker || !executionToken) throw new Error("EXECUTION_CONTEXT_REQUIRED");
+            if (!executionToken) throw new Error("EXECUTION_CONTEXT_REQUIRED");
             if (!expertTaskStore) throw new Error("EXPERT_RUNTIME_UNAVAILABLE");
             const allowedKeys = new Set(["status", "summary", "reasonCode", "handoff"]);
             const unknownKeys = Object.keys(rawInput).filter((key) => !allowedKeys.has(key));
