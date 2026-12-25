@@ -10,6 +10,7 @@ import {
 } from "./executor-diagnostic.js";
 import type { PublicationOperationLease, PublicationOperationResult } from "./work-publication-store.js";
 import type { ChangeRequestOperationLease, ChangeRequestOperationResult } from "./work-change-request-store.js";
+import type { SshTargetCapabilitySummary, WorkspaceExecutionBinding } from "./ssh-target-config.js";
 
 export type WorkerExecutionResult = {
   result: string;
@@ -30,9 +31,40 @@ export type WorkspaceCleanupLease = {
   ownerGid: number | null;
   fencing: number;
   removeWorkspace: boolean;
+  executionEnvironment?: WorkspaceExecutionBinding | null;
+  scope?: "workspace" | "run";
+  runId?: string | null;
+  targetRef?: string | null;
+  targetFencing?: number | null;
+  targetLeaseUntil?: number | null;
+  leaseUntil?: number | null;
 };
 
 export interface RemoteWorkerClient {
+  syncTargetCapabilities?(workerId: string, targets: SshTargetCapabilitySummary[]): Promise<unknown>;
+  freezeWorkspaceBase?(request: {
+    workerId: string;
+    workspaceKey: string;
+    runId: string;
+    fencing: number;
+    targetRef?: string;
+    targetFencing?: number;
+    repositoryIdentity: string;
+    baseCommit: string;
+    branch: string;
+    detached: boolean;
+    initialSummaryJson: string;
+  }): Promise<unknown>;
+  renewOperationLease?(request: {
+    workerId: string;
+    operationKind: "task" | "publication" | "workspace_cleanup";
+    operationId: string;
+    operationFencing: number;
+    targetRef?: string;
+    targetFencing?: number;
+    scope?: "workspace" | "run";
+    runId?: string;
+  }): Promise<unknown>;
   claimPublicationOperation?(workerId: string): Promise<PublicationOperationLease | null>;
   completePublicationOperation?(claim: PublicationOperationLease, result: PublicationOperationResult): Promise<unknown>;
   claimChangeRequestOperation?(workerId: string): Promise<ChangeRequestOperationLease | null>;
@@ -142,8 +174,19 @@ export async function runRemoteWorkerOnce(
   const heartbeat = setInterval(() => {
     if (heartbeatInFlight) return;
     heartbeatInFlight = true;
-    void client
-      .renewLease(claim)
+    const renewPromise =
+      claim.targetRef && claim.targetFencing && client.renewOperationLease
+        ? client.renewOperationLease({
+            workerId,
+            operationKind: "task",
+            operationId: claim.taskId,
+            operationFencing: claim.fencing,
+            targetRef: claim.targetRef,
+            targetFencing: claim.targetFencing,
+            runId: claim.runId,
+          })
+        : client.renewLease(claim);
+    void renewPromise
       .then((response) => {
         if (
           response &&

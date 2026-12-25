@@ -16,6 +16,9 @@ import {
   type WorkLifecyclePolicySnapshot,
 } from "./work-dag-runtime-policy.js";
 import { normalizeVerificationPolicy, type VerificationPolicyStep } from "./verification-policy.js";
+import { sshTargetStagesToInternalSteps, type SshTargetCapabilitySummary } from "./ssh-target-config.js";
+import { validateSshSharedReviewerCapability } from "./ssh-verification-adapter.js";
+import type { PersistentWorkerRegistry } from "./persistent-worker-registry.js";
 import { requirementRoutingProblems, resolveRequirementRouting } from "./work-dag-requirements.js";
 
 export interface WorkDagOrganizationPolicyContext {
@@ -349,7 +352,9 @@ export function genericDagPolicyContext(
   const lifecycle = options.lifecyclePolicy ?? DEFAULT_WORK_LIFECYCLE_POLICY;
   const runtimePolicy = options.dagRuntimePolicy ?? DEFAULT_WORK_DAG_RUNTIME_POLICY;
   const workspaceMutation = options.workspaceMutationAuthorization === "allowed" ? "allowed" : "forbidden";
-  const verificationSteps = normalizeVerificationPolicy(options.verificationSteps ?? []);
+  const verificationSteps = normalizeVerificationPolicy(options.verificationSteps ?? [], {
+    allowInternalTargetCommand: true,
+  });
   return finalize({
     executionConstraints: {
       workspaceMutation,
@@ -369,20 +374,37 @@ export function genericDagPolicyContext(
   });
 }
 
-function repositoryRequiredEvidence(resolved: ResolvedDispatch): string[] {
-  const steps = normalizeVerificationPolicy(
-    resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [],
-  );
+function effectiveRepositorySteps(
+  resolved: ResolvedDispatch,
+  sshTarget?: SshTargetCapabilitySummary | null,
+): VerificationPolicyStep[] {
+  const explicit = resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [];
+  if (explicit.length > 0) {
+    return normalizeVerificationPolicy(explicit);
+  }
+  if (sshTarget && sshTarget.stages.length > 0) {
+    return sshTargetStagesToInternalSteps(sshTarget.stages);
+  }
+  return [];
+}
+
+function repositoryRequiredEvidence(
+  resolved: ResolvedDispatch,
+  sshTarget?: SshTargetCapabilitySummary | null,
+): string[] {
+  const steps = effectiveRepositorySteps(resolved, sshTarget);
   return [...new Set(steps.map((step) => step.evidenceType))].sort();
 }
 
 type VerificationStepContract = NonNullable<WorkDagPolicyContext["verificationStepContracts"]>[number];
 
-function configuredVerificationSteps(base: WorkDagPolicyContext, resolved: ResolvedDispatch): VerificationPolicyStep[] {
+function configuredVerificationSteps(
+  base: WorkDagPolicyContext,
+  resolved: ResolvedDispatch,
+  sshTarget?: SshTargetCapabilitySummary | null,
+): VerificationPolicyStep[] {
   const steps = new Map((base.verificationSteps ?? []).map((step) => [step.id, structuredClone(step)]));
-  const repositorySteps = normalizeVerificationPolicy(
-    resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [],
-  );
+  const repositorySteps = effectiveRepositorySteps(resolved, sshTarget);
   for (const step of repositorySteps) {
     const existing = steps.get(step.id);
     if (existing && JSON.stringify(existing) !== JSON.stringify(step)) throw new Error("VERIFICATION_POLICY_CONFLICT");
@@ -391,17 +413,22 @@ function configuredVerificationSteps(base: WorkDagPolicyContext, resolved: Resol
   return [...steps.values()];
 }
 
-function configuredVerificationCapabilities(base: WorkDagPolicyContext, resolved: ResolvedDispatch): string[] {
+function configuredVerificationCapabilities(
+  base: WorkDagPolicyContext,
+  resolved: ResolvedDispatch,
+  sshTarget?: SshTargetCapabilitySummary | null,
+): string[] {
   return [
-    ...new Set(configuredVerificationSteps(base, resolved).flatMap((step) => [step.id, step.evidenceType])),
+    ...new Set(configuredVerificationSteps(base, resolved, sshTarget).flatMap((step) => [step.id, step.evidenceType])),
   ].sort();
 }
 
 function configuredVerificationMethods(
   base: WorkDagPolicyContext,
   resolved: ResolvedDispatch,
+  sshTarget?: SshTargetCapabilitySummary | null,
 ): Array<{ stepId: string; evidenceType: string; framework: string }> {
-  const methods = configuredVerificationSteps(base, resolved)
+  const methods = configuredVerificationSteps(base, resolved, sshTarget)
     .filter((step) => step.method?.framework)
     .map((step) => ({ stepId: step.id, evidenceType: step.evidenceType, framework: step.method!.framework }));
   return [...new Map(methods.map((method) => [method.stepId + "|" + method.evidenceType, method])).values()].sort(
@@ -415,8 +442,9 @@ function configuredVerificationMethods(
 function configuredVerificationStepContracts(
   base: WorkDagPolicyContext,
   resolved: ResolvedDispatch,
+  sshTarget?: SshTargetCapabilitySummary | null,
 ): VerificationStepContract[] {
-  return configuredVerificationSteps(base, resolved)
+  return configuredVerificationSteps(base, resolved, sshTarget)
     .map((step) => ({
       stepId: step.id,
       evidenceType: step.evidenceType,
@@ -430,7 +458,7 @@ function configuredVerificationStepContracts(
 }
 
 function staticVerificationStepContracts(steps: readonly VerificationPolicyStep[]): VerificationStepContract[] {
-  return normalizeVerificationPolicy(steps)
+  return normalizeVerificationPolicy(steps, { allowInternalTargetCommand: true })
     .map((step) => ({
       stepId: step.id,
       evidenceType: step.evidenceType,
@@ -478,10 +506,12 @@ function resolvedResourcePolicy(
   resolved: ResolvedDispatch,
   expertCapabilities: readonly string[],
   externalActionCapabilities: readonly string[],
+  sshTarget?: { ownerWorkerId: string; summary: SshTargetCapabilitySummary } | null,
 ): WorkDagResourcePolicyContext | null {
   const repositorySnapshot = resolved.deploymentSnapshot?.repository ?? null;
   if (!repositorySnapshot) return null;
-  const verificationCapabilities = configuredVerificationCapabilities(base, resolved);
+  const targetSummary = sshTarget?.summary ?? null;
+  const verificationCapabilities = configuredVerificationCapabilities(base, resolved, targetSummary);
   const publication = configuredPublicationCapabilities(resolved);
   const repository: WorkDagRepositoryPolicyContext = {
     repositoryId: repositorySnapshot.id,
@@ -489,12 +519,20 @@ function resolvedResourcePolicy(
       id: repositorySnapshot.id,
       verificationPolicy: repositorySnapshot.verificationPolicy ?? null,
       publicationPolicy: repositorySnapshot.publicationPolicy ?? null,
+      ...(sshTarget
+        ? {
+            sshTargetRef: sshTarget.summary.targetRef,
+            sshTargetConfigRevision: sshTarget.summary.targetConfigRevision,
+            sshTargetOwnerWorkerId: sshTarget.ownerWorkerId,
+            sshTargetStages: sshTarget.summary.stages,
+          }
+        : {}),
     }),
-    verificationSteps: configuredVerificationSteps(base, resolved),
+    verificationSteps: configuredVerificationSteps(base, resolved, targetSummary),
     verificationCapabilities,
-    verificationMethods: configuredVerificationMethods(base, resolved),
-    verificationStepContracts: configuredVerificationStepContracts(base, resolved),
-    requiredEvidence: repositoryRequiredEvidence(resolved),
+    verificationMethods: configuredVerificationMethods(base, resolved, targetSummary),
+    verificationStepContracts: configuredVerificationStepContracts(base, resolved, targetSummary),
+    requiredEvidence: repositoryRequiredEvidence(resolved, targetSummary),
     publicationPermissions: publication.permissions,
   };
   const deployment: WorkDagDeploymentPolicyContext = {
@@ -509,6 +547,13 @@ function resolvedResourcePolicy(
       expertCapabilities,
       runtimeProfile: resolved.runtimeProfile ?? null,
       deploymentSnapshot: resolved.deploymentSnapshot ?? null,
+      ...(sshTarget
+        ? {
+            sshTargetRef: sshTarget.summary.targetRef,
+            sshTargetConfigRevision: sshTarget.summary.targetConfigRevision,
+            sshTargetOwnerWorkerId: sshTarget.ownerWorkerId,
+          }
+        : {}),
     }),
   };
   return {
@@ -588,6 +633,7 @@ export class WorkDagPolicyContextResolver {
     private readonly tasks?: ExpertTaskStore,
     private readonly externalActionPolicies: readonly WorkDagExternalActionPolicyContext[] = [],
     private readonly organizationPolicyProvider: WorkDagOrganizationPolicyProvider = DEFAULT_ORGANIZATION_POLICY_PROVIDER,
+    private readonly resolveSshTarget?: (targetRef: string) => ReturnType<PersistentWorkerRegistry["findTargetOwner"]>,
   ) {}
   resolvePlannerModelConfig(
     work: WorkItemRecord,
@@ -737,12 +783,64 @@ export class WorkDagPolicyContextResolver {
       return finalize({ ...base, routingIssue: boundedCode(error) });
     }
 
+    let sshTarget: { ownerWorkerId: string; summary: SshTargetCapabilitySummary } | null = null;
+    const targetEnv = resolved.deploymentSnapshot?.executor.environment;
+    if (targetEnv?.kind === "ssh-target" && this.resolveSshTarget) {
+      const owner = this.resolveSshTarget(targetEnv.targetRef);
+      if (owner.status === "conflict") {
+        return finalize({ ...base, routingIssue: "SSH_TARGET_CONFLICT" });
+      }
+      if (owner.status === "not_synced") {
+        return finalize({ ...base, routingIssue: "SSH_TARGET_CAPABILITY_NOT_SYNCED" });
+      }
+      if (owner.status === "offline") {
+        return finalize({ ...base, routingIssue: "SSH_TARGET_WORKER_OFFLINE" });
+      }
+      if (owner.status === "unreachable") {
+        return finalize({ ...base, routingIssue: "SSH_TARGET_UNREACHABLE" });
+      }
+      const reviewerConfig = this.workStore.getSharedReviewerConfig();
+      if (reviewerConfig.enabled && reviewerConfig.deploymentId) {
+        let reviewerDeployment: ReturnType<ExpertStore["getDeployment"]> | null = null;
+        try {
+          reviewerDeployment = this.experts.getDeployment(reviewerConfig.deploymentId);
+        } catch {
+          return finalize({ ...base, routingIssue: "SSH_SHARED_REVIEWER_CAPABILITY_MISSING" });
+        }
+        if (reviewerDeployment.executor?.backend !== "claude") {
+          return finalize({ ...base, routingIssue: "SSH_SHARED_REVIEWER_BACKEND_MISMATCH" });
+        }
+        if (!owner.target.clis.includes("claude")) {
+          return finalize({ ...base, routingIssue: "SSH_SHARED_REVIEWER_CAPABILITY_MISSING" });
+        }
+        const hasSyncedProfiles = Boolean(
+          owner.supportedRuntimeProfiles && owner.supportedRuntimeProfiles.length > 0,
+        );
+        if (owner.workerBackend || hasSyncedProfiles) {
+          const check = validateSshSharedReviewerCapability({
+            workerBackend: owner.workerBackend ?? resolved.deploymentSnapshot?.executor.backend ?? "claude",
+            supportedRuntimeProfiles: hasSyncedProfiles
+              ? owner.supportedRuntimeProfiles!
+              : [resolved.runtimeProfile ?? "", reviewerDeployment.runtimeProfile ?? ""].filter(Boolean),
+            developerProfile: resolved.runtimeProfile ?? "",
+            reviewerProfile: reviewerDeployment.runtimeProfile ?? "",
+            targetClis: owner.target.clis,
+          });
+          if (!check.ok) {
+            return finalize({ ...base, routingIssue: "SSH_SHARED_REVIEWER_CAPABILITY_MISSING" });
+          }
+        }
+      }
+      sshTarget = { ownerWorkerId: owner.workerId, summary: owner.target };
+    }
+
     const definition = this.experts.getDefinition(resolved.expertId);
     const primaryPolicy = resolvedResourcePolicy(
       base,
       resolved,
       definition.capabilities,
       this.externalActionPolicies.map((policy) => policy.capability),
+      sshTarget,
     );
     const resourcePolicies: Record<string, WorkDagResourcePolicyContext> = {};
     const selectedDeployment = this.experts.getDeployment(resolved.deploymentId);
@@ -768,6 +866,7 @@ export class WorkDagPolicyContextResolver {
           repositoryResolved,
           definition.capabilities,
           this.externalActionPolicies.map((policy) => policy.capability),
+          sshTarget,
         );
         if (resourcePolicy) resourcePolicies["repo:" + repositoryId] = resourcePolicy;
       } catch {

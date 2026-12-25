@@ -176,10 +176,14 @@ export function normalizeVerificationEvidenceResults(value: unknown): Verificati
   });
 }
 
-export function normalizeVerificationPolicy(value: unknown): VerificationPolicyStep[] {
+export function normalizeVerificationPolicy(
+  value: unknown,
+  options?: { allowInternalTargetCommand?: boolean },
+): VerificationPolicyStep[] {
   if (value == null) return [];
   if (!Array.isArray(value)) throw new Error("INVALID_VERIFICATION_POLICY");
   const seen = new Set<string>();
+  const allowInternal = options?.allowInternalTargetCommand === true;
   return value.map((raw) => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("INVALID_VERIFICATION_POLICY");
     const record = raw as Record<string, unknown>;
@@ -208,6 +212,14 @@ export function normalizeVerificationPolicy(value: unknown): VerificationPolicyS
       const executable = argv[0].split(/[\\/]/).pop()?.toLowerCase();
       if (executable === "ctest" || executable === "ctest.exe") method = { framework: "ctest" };
     }
+    const isInternalTargetCommand = allowInternal && type === "target_command";
+    const argvValid =
+      Array.isArray(argv) &&
+      (isInternalTargetCommand
+        ? argv.length === 0
+        : argv.length >= 1 &&
+          argv.length <= 64 &&
+          argv.every((part) => typeof part === "string" && part.trim().length > 0 && part.length <= 2_000));
     if (
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(id) ||
       !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(type) ||
@@ -215,10 +227,7 @@ export function normalizeVerificationPolicy(value: unknown): VerificationPolicyS
       !Number.isSafeInteger(timeoutMs) ||
       timeoutMs < 100 ||
       timeoutMs > 3_600_000 ||
-      !Array.isArray(argv) ||
-      argv.length < 1 ||
-      argv.length > 64 ||
-      argv.some((part) => typeof part !== "string" || !part.trim() || part.length > 2_000) ||
+      !argvValid ||
       seen.has(id)
     ) {
       throw new Error("INVALID_VERIFICATION_POLICY");
@@ -229,10 +238,17 @@ export function normalizeVerificationPolicy(value: unknown): VerificationPolicyS
       type,
       evidenceType,
       timeoutMs,
-      argv: argv.map((part) => String(part)),
+      argv: (argv as unknown[]).map((part) => String(part)),
       ...(method ? { method } : {}),
     };
   });
+}
+
+export function isSshTargetEnvironmentIdentity(identity: string, expectedTargetRef?: string): boolean {
+  const match = /^ssh-target:([A-Za-z0-9][A-Za-z0-9._-]{0,99})$/.exec(identity.trim());
+  if (!match) return false;
+  if (expectedTargetRef !== undefined && match[1] !== expectedTargetRef) return false;
+  return true;
 }
 
 export function selectVerificationPolicySteps(

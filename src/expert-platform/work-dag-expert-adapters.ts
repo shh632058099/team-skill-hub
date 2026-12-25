@@ -15,7 +15,11 @@ import {
   createVerificationCapabilityDescriptor,
   createVerificationProviderRegistration,
 } from "./config-verification-provider.js";
-import { normalizeVerificationPolicy, selectVerificationPolicySteps } from "./verification-policy.js";
+import {
+  isSshTargetEnvironmentIdentity,
+  normalizeVerificationPolicy,
+  selectVerificationPolicySteps,
+} from "./verification-policy.js";
 import {
   downstreamReviewKinds,
   downstreamReviewRequirementTexts,
@@ -145,11 +149,15 @@ function verificationSteps(
 ): VerificationPolicyStep[] {
   const combined = [
     ...(policyContext.verificationSteps ?? []),
-    ...(includeRepositoryPolicy ? (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []) : []),
+    ...(includeRepositoryPolicy
+      ? (policyContext.repository?.verificationSteps?.length
+          ? policyContext.repository.verificationSteps
+          : (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []))
+      : []),
   ];
   const unique = new Map<string, VerificationPolicyStep>();
   for (const rawStep of combined) {
-    const step = normalizeVerificationPolicy([rawStep])[0]!;
+    const step = normalizeVerificationPolicy([rawStep], { allowInternalTargetCommand: true })[0]!;
     const existing = unique.get(step.id);
     if (existing && JSON.stringify(existing) !== JSON.stringify(step)) throw new Error("VERIFICATION_POLICY_CONFLICT");
     unique.set(step.id, step);
@@ -1265,14 +1273,18 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
                 executionContractDigest: executionContract.digest,
               }
             : {}),
-          ...(result.environmentRevision === undefined || !result.environmentImageRef || !result.environmentImageDigest
-            ? {}
-            : {
+          ...(result.environmentRevision !== undefined && result.environmentImageRef && result.environmentImageDigest
+            ? {
                 environmentRevision: result.environmentRevision,
                 environmentImageRef: result.environmentImageRef,
                 environmentImageDigest: result.environmentImageDigest,
                 environmentIdentity: result.environmentIdentity,
-              }),
+              }
+            : isSshTargetEnvironmentIdentity(result.environmentIdentity)
+              ? {
+                  environmentIdentity: result.environmentIdentity,
+                }
+              : {}),
         };
       });
       const failed = task.validationSnapshot.some((step) => {
@@ -1638,19 +1650,41 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
                   branch: workspace.branch,
                 }
               : undefined);
-          return this.dispatch.resolveForSharedReviewer(
+          const sharedResolved = this.dispatch.resolveForSharedReviewer(
             { ...reviewDispatchInput, repositoryId: inheritedRepository?.id ?? reviewDispatchInput.repositoryId },
             reviewerDeploymentId,
             inheritedRepository,
           );
+          const wsBinding = this.workStore.getWorkspaceExecutionBinding(workspace.workspaceKey);
+          const inheritedEnv =
+            wsBinding?.kind === "ssh-target"
+              ? { kind: "ssh-target" as const, targetRef: wsBinding.targetRef }
+              : workDispatch.deploymentSnapshot?.executor.environment;
+          if (inheritedEnv?.kind === "ssh-target" && sharedResolved.deploymentSnapshot) {
+            if (sharedResolved.deploymentSnapshot.executor.backend !== "claude") {
+              throw new Error("SSH_SHARED_REVIEWER_BACKEND_MISMATCH");
+            }
+            sharedResolved.deploymentSnapshot.executor.environment = structuredClone(inheritedEnv);
+          }
+          return sharedResolved;
         })()
-      : this.dispatch.resolve({
-          ...reviewDispatchInput,
-          expertId: effectiveReviewerExpertId!,
-          selectionMode: "explicit",
-          requiredWorkspaceAccess: "read-only",
-          preferredBackend: preferredBackend(current),
-        });
+      : (() => {
+          const directResolved = this.dispatch.resolve({
+            ...reviewDispatchInput,
+            expertId: effectiveReviewerExpertId!,
+            selectionMode: "explicit",
+            requiredWorkspaceAccess: "read-only",
+            preferredBackend: preferredBackend(current),
+          });
+          const wsBinding = this.workStore.getWorkspaceExecutionBinding(workspace.workspaceKey);
+          if (wsBinding?.kind === "ssh-target" && directResolved.deploymentSnapshot) {
+            directResolved.deploymentSnapshot.executor.environment = {
+              kind: "ssh-target",
+              targetRef: wsBinding.targetRef,
+            };
+          }
+          return directResolved;
+        })();
     let task = this.dispatch.submitResolved(
       {
         principalId: current.principalId,

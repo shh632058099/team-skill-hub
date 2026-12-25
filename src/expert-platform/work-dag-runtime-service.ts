@@ -829,6 +829,7 @@ export class WorkDagRuntime {
       };
       try {
         completeWithEvaluation(evaluation);
+        this.store.requestTerminalWorkspaceCleanup(workItemId, now);
         return true;
       } catch (error) {
         if (!(error instanceof Error) || error.message !== "STALE_DAG_COMPLETION") throw error;
@@ -836,6 +837,7 @@ export class WorkDagRuntime {
         if (!evaluation.ready) return false;
         try {
           completeWithEvaluation(evaluation);
+          this.store.requestTerminalWorkspaceCleanup(workItemId, now);
           return true;
         } catch (retryError) {
           if (retryError instanceof Error && retryError.message === "STALE_DAG_COMPLETION") return false;

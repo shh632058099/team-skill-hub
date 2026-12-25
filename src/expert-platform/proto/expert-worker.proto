@@ -4,8 +4,11 @@ package expert.v1;
 
 service ExpertWorkerService {
   rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  rpc SyncTargetCapabilities(SyncTargetCapabilitiesRequest) returns (Empty);
   rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
   rpc RenewLease(LeaseRequest) returns (LeaseResponse);
+  rpc RenewOperationLease(RenewOperationLeaseRequest) returns (RenewOperationLeaseResponse);
+  rpc FreezeWorkspaceBase(FreezeWorkspaceBaseRequest) returns (FreezeWorkspaceBaseResponse);
   rpc CompleteTask(CompleteTaskRequest) returns (Empty);
   rpc FailTask(FailTaskRequest) returns (Empty);
   rpc ReportTaskStage(TaskStageRequest) returns (Empty);
@@ -15,6 +18,52 @@ service ExpertWorkerService {
   rpc CompletePublicationOperation(PublicationOperationCompleteRequest) returns (Empty);
   rpc ClaimChangeRequestOperation(ChangeRequestOperationClaimRequest) returns (ChangeRequestOperationClaimResponse);
   rpc CompleteChangeRequestOperation(ChangeRequestOperationCompleteRequest) returns (Empty);
+}
+
+message SyncTargetCapabilitiesRequest {
+  string worker_id = 1;
+  string targets_json = 2;
+  string supported_backend = 4;
+  repeated string supported_runtime_profiles = 5;
+}
+
+message RenewOperationLeaseRequest {
+  string worker_id = 1;
+  string operation_kind = 2;
+  string operation_id = 3;
+  uint64 operation_fencing = 4;
+  string target_ref = 5;
+  uint64 target_fencing = 6;
+  string scope = 7;
+  string run_id = 8;
+}
+
+message RenewOperationLeaseResponse {
+  bool cancellation_requested = 1;
+  uint64 operation_lease_until = 2;
+  uint64 target_lease_until = 3;
+}
+
+message FreezeWorkspaceBaseRequest {
+  string worker_id = 1;
+  string workspace_key = 2;
+  string run_id = 3;
+  uint64 fencing = 4;
+  string target_ref = 5;
+  uint64 target_fencing = 6;
+  string repository_identity = 7;
+  string base_commit = 8;
+  string branch = 9;
+  bool detached = 10;
+  string initial_summary_json = 11;
+}
+
+message FreezeWorkspaceBaseResponse {
+  bool already_frozen = 1;
+  string base_commit = 2;
+  string branch = 3;
+  bool detached = 4;
+  string initial_summary_json = 5;
 }
 
 message RegisterWorkerRequest {
@@ -35,6 +84,8 @@ message ClaimTaskRequest {
   string supported_backend = 4;
   repeated string supported_runtime_profiles = 5;
   repeated string supported_workspace_permission_models = 6;
+  repeated string supported_target_refs = 7;
+  string supported_targets_json = 8;
 }
 message ClaimTaskResponse {
   bool has_task = 1;
@@ -63,6 +114,14 @@ message ClaimTaskResponse {
   string environment_identity = 24;
   string work_item_id = 25;
   string collaboration_context_token = 26;
+  string execution_environment_json = 27;
+  string target_ref = 28;
+  uint64 target_fencing = 29;
+  uint64 target_lease_until = 30;
+  uint64 lease_until = 31;
+  uint64 session_generation = 32;
+  string session_role = 33;
+  string base_commit = 34;
 }
 
 message LeaseRequest {
@@ -86,12 +145,16 @@ message CompleteTaskRequest {
   string workspace_change_summary_json = 7;
   string runtime_session_id = 8;
   string execution_environment_json = 9;
+  string target_ref = 10;
+  uint64 target_fencing = 11;
 }
 
 message FailTaskRequest {
   LeaseRequest claim = 1;
   string reason = 2;
   string diagnostic_json = 3;
+  string target_ref = 4;
+  uint64 target_fencing = 5;
 }
 
 message TaskStageRequest {
@@ -116,6 +179,14 @@ message WorkspaceCleanupClaimResponse {
   uint32 owner_uid = 6;
   uint32 owner_gid = 7;
   bool remove_workspace = 8;
+  string execution_environment_json = 9;
+  string scope = 10;
+  string run_id = 11;
+  string operation_id = 12;
+  string target_ref = 13;
+  uint64 target_fencing = 14;
+  uint64 target_lease_until = 15;
+  uint64 lease_until = 16;
 }
 
 message WorkspaceCleanupCompleteRequest {
@@ -125,6 +196,10 @@ message WorkspaceCleanupCompleteRequest {
   uint64 fencing = 4;
   bool success = 5;
   string error_code = 6;
+  string scope = 7;
+  string run_id = 8;
+  string target_ref = 9;
+  uint64 target_fencing = 10;
 }
 
 message PublicationOperationClaimRequest {
@@ -149,6 +224,10 @@ message PublicationOperationClaimResponse {
   string commit_author_email = 15;
   string commit_message = 16;
   string execution_snapshot_json = 17;
+  string target_ref = 18;
+  uint64 target_fencing = 19;
+  uint64 target_lease_until = 20;
+  uint64 lease_until = 21;
 }
 
 message PublicationOperationCompleteRequest {
@@ -165,6 +244,8 @@ message PublicationOperationCompleteRequest {
   string error_context = 11;
   string remote_commit_sha = 12;
   string remote_ref = 13;
+  string target_ref = 14;
+  uint64 target_fencing = 15;
 }
 
 message ChangeRequestOperationClaimRequest {

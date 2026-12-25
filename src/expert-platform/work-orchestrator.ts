@@ -245,7 +245,7 @@ function effectiveVerificationSteps(work: WorkItemRecord, resolved: ResolvedDisp
       : [];
   let steps: VerificationPolicyStep[];
   try {
-    steps = normalizeVerificationPolicy([...baseSteps, ...repositorySteps]);
+    steps = normalizeVerificationPolicy([...baseSteps, ...repositorySteps], { allowInternalTargetCommand: true });
   } catch {
     throw new Error("VERIFICATION_POLICY_INVALID");
   }
@@ -1237,6 +1237,29 @@ export class WorkOrchestrator {
             workspacePermissionModel: workspace.permissionModel,
             workspaceOwnerUid: workspace.ownerUid,
             workspaceOwnerGid: workspace.ownerGid,
+            ...(() => {
+              const binding = this.workStore.getWorkspaceExecutionBinding(workspace.workspaceKey);
+              if (!binding) return {};
+              const freeze =
+                binding.kind === "ssh-target" ? this.workStore.getWorkspaceBaseFreeze(workspace.workspaceKey) : null;
+              let initialDirtyDigests: Record<string, string> | undefined;
+              if (freeze?.initialSummaryJson) {
+                try {
+                  const parsed = JSON.parse(freeze.initialSummaryJson) as {
+                    initialDirtyDigests?: Record<string, string>;
+                  };
+                  if (parsed.initialDirtyDigests && Object.keys(parsed.initialDirtyDigests).length > 0) {
+                    initialDirtyDigests = parsed.initialDirtyDigests;
+                  }
+                } catch {
+                  /* ignore malformed initial summary */
+                }
+              }
+              return {
+                executionEnvironment: binding,
+                ...(initialDirtyDigests ? { initialDirtyDigests } : {}),
+              };
+            })(),
             repositoryUrl: repository.url,
             defaultBranch: repository.branch,
             branchPrefix: policy.branchPrefix,
@@ -1342,6 +1365,29 @@ export class WorkOrchestrator {
           workspacePermissionModel: workspace.permissionModel,
           workspaceOwnerUid: workspace.ownerUid,
           workspaceOwnerGid: workspace.ownerGid,
+          ...(() => {
+            const binding = this.workStore.getWorkspaceExecutionBinding(workspace.workspaceKey);
+            if (!binding) return {};
+            const freeze =
+              binding.kind === "ssh-target" ? this.workStore.getWorkspaceBaseFreeze(workspace.workspaceKey) : null;
+            let initialDirtyDigests: Record<string, string> | undefined;
+            if (freeze?.initialSummaryJson) {
+              try {
+                const parsed = JSON.parse(freeze.initialSummaryJson) as {
+                  initialDirtyDigests?: Record<string, string>;
+                };
+                if (parsed.initialDirtyDigests && Object.keys(parsed.initialDirtyDigests).length > 0) {
+                  initialDirtyDigests = parsed.initialDirtyDigests;
+                }
+              } catch {
+                /* ignore malformed initial summary */
+              }
+            }
+            return {
+              executionEnvironment: binding,
+              ...(initialDirtyDigests ? { initialDirtyDigests } : {}),
+            };
+          })(),
           repositoryUrl: repository.url,
           defaultBranch: repository.branch,
           branchPrefix: policy.branchPrefix,
@@ -1832,6 +1878,16 @@ export class WorkOrchestrator {
       reviewerDeploymentId,
       workRepository,
     );
+    const wsBinding = this.workStore.getWorkspaceExecutionBinding(workspace.workspaceKey);
+    if (wsBinding?.kind === "ssh-target" && resolved.deploymentSnapshot) {
+      if (resolved.deploymentSnapshot.executor.backend !== "claude") {
+        throw new Error("SSH_SHARED_REVIEWER_BACKEND_MISMATCH");
+      }
+      resolved.deploymentSnapshot.executor.environment = {
+        kind: "ssh-target",
+        targetRef: wsBinding.targetRef,
+      };
+    }
     const subjectRevision = work.currentSubjectRevision;
     if (!subjectRevision) throw new Error("WORK_SUBJECT_REQUIRED");
     const requirementSnapshot =

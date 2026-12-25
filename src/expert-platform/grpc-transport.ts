@@ -9,6 +9,7 @@ import { normalizeExecutorFailureDiagnostic, type ExecutorFailureDiagnostic } fr
 import type { PersistentWorkerRegistry } from "./persistent-worker-registry.js";
 import type { ExpertStore } from "./expert-store.js";
 import type { WorkOrchestrationStore } from "./work-orchestration-store.js";
+import type { SshTargetCapabilitySummary } from "./ssh-target-config.js";
 import type {
   PublicationOperationLease,
   PublicationOperationResult,
@@ -44,6 +45,49 @@ interface ClaimTaskRequest {
   supported_backend?: string;
   supported_runtime_profiles?: string[];
   supported_workspace_permission_models?: string[];
+  supported_target_refs?: string[];
+  supported_targets_json?: string;
+}
+interface SyncTargetCapabilitiesRequest {
+  worker_id: string;
+  targets_json: string;
+  supported_backend?: string;
+  supported_runtime_profiles?: string[];
+}
+interface RenewOperationLeaseRequest {
+  worker_id: string;
+  operation_kind: string;
+  operation_id: string;
+  operation_fencing: string;
+  target_ref?: string;
+  target_fencing?: string;
+  scope?: string;
+  run_id?: string;
+}
+interface RenewOperationLeaseResponse {
+  cancellation_requested: boolean;
+  operation_lease_until: string;
+  target_lease_until: string;
+}
+interface FreezeWorkspaceBaseRequest {
+  worker_id: string;
+  workspace_key: string;
+  run_id: string;
+  fencing: string;
+  target_ref?: string;
+  target_fencing?: string;
+  repository_identity: string;
+  base_commit: string;
+  branch: string;
+  detached: boolean;
+  initial_summary_json: string;
+}
+interface FreezeWorkspaceBaseResponse {
+  already_frozen: boolean;
+  base_commit: string;
+  branch: string;
+  detached: boolean;
+  initial_summary_json: string;
 }
 interface ClaimTaskResponse {
   has_task: boolean;
@@ -72,6 +116,14 @@ interface ClaimTaskResponse {
   environment_identity?: string;
   work_item_id?: string;
   collaboration_context_token?: string;
+  execution_environment_json?: string;
+  target_ref?: string;
+  target_fencing?: string;
+  target_lease_until?: string;
+  lease_until?: string;
+  session_generation?: string;
+  session_role?: string;
+  base_commit?: string;
 }
 interface LeaseRequest {
   worker_id: string;
@@ -89,11 +141,15 @@ interface CompleteTaskRequest {
   workspace_change_summary_json?: string;
   runtime_session_id?: string;
   execution_environment_json?: string;
+  target_ref?: string;
+  target_fencing?: string;
 }
 interface FailTaskRequest {
   claim?: LeaseRequest;
   reason: string;
   diagnostic_json?: string;
+  target_ref?: string;
+  target_fencing?: string;
 }
 interface TaskStageRequest {
   claim?: LeaseRequest;
@@ -120,6 +176,14 @@ interface WorkspaceCleanupClaimResponse {
   owner_uid?: number;
   owner_gid?: number;
   remove_workspace?: boolean;
+  execution_environment_json?: string;
+  scope?: string;
+  run_id?: string;
+  operation_id?: string;
+  target_ref?: string;
+  target_fencing?: string;
+  target_lease_until?: string;
+  lease_until?: string;
 }
 interface WorkspaceCleanupCompleteRequest {
   worker_id: string;
@@ -128,6 +192,10 @@ interface WorkspaceCleanupCompleteRequest {
   fencing: string;
   success: boolean;
   error_code?: string;
+  scope?: string;
+  run_id?: string;
+  target_ref?: string;
+  target_fencing?: string;
 }
 
 interface PublicationOperationClaimRequest {
@@ -151,6 +219,10 @@ interface PublicationOperationClaimResponse {
   commit_author_email?: string;
   commit_message?: string;
   execution_snapshot_json?: string;
+  target_ref?: string;
+  target_fencing?: string;
+  target_lease_until?: string;
+  lease_until?: string;
 }
 interface PublicationOperationCompleteRequest {
   worker_id: string;
@@ -166,6 +238,8 @@ interface PublicationOperationCompleteRequest {
   error_context?: string;
   remote_commit_sha?: string;
   remote_ref?: string;
+  target_ref?: string;
+  target_fencing?: string;
 }
 interface ChangeRequestOperationClaimRequest {
   worker_id: string;
@@ -207,6 +281,21 @@ interface WorkerServiceClient extends grpc.Client {
     request: RegisterWorkerRequest,
     metadata: grpc.Metadata,
     callback: (error: grpc.ServiceError | null, response: RegisterWorkerResponse) => void,
+  ): grpc.ClientUnaryCall;
+  SyncTargetCapabilities(
+    request: SyncTargetCapabilitiesRequest,
+    metadata: grpc.Metadata,
+    callback: (error: grpc.ServiceError | null, response: Empty) => void,
+  ): grpc.ClientUnaryCall;
+  RenewOperationLease(
+    request: RenewOperationLeaseRequest,
+    metadata: grpc.Metadata,
+    callback: (error: grpc.ServiceError | null, response: RenewOperationLeaseResponse) => void,
+  ): grpc.ClientUnaryCall;
+  FreezeWorkspaceBase(
+    request: FreezeWorkspaceBaseRequest,
+    metadata: grpc.Metadata,
+    callback: (error: grpc.ServiceError | null, response: FreezeWorkspaceBaseResponse) => void,
   ): grpc.ClientUnaryCall;
   ClaimTask(
     request: ClaimTaskRequest,
@@ -381,6 +470,8 @@ export interface GrpcClientOptions {
   supportedBackend?: "claude" | "codex";
   supportedRuntimeProfiles?: string[];
   supportedWorkspacePermissionModels?: Array<"shared-gid-v1" | "single-uid-v2">;
+  supportedTargetRefs?: string[];
+  supportedTargetsJson?: string;
 }
 
 export async function startExpertWorkerGrpcServer(
@@ -464,12 +555,19 @@ export async function startExpertWorkerGrpcServer(
         call.request.supported_backend === "claude" || call.request.supported_backend === "codex"
           ? (call.request.supported_backend as "claude" | "codex")
           : undefined;
+      workers.recordWorkerRuntimeCapabilities(
+        call.request.worker_id,
+        supportedBackend,
+        call.request.supported_runtime_profiles ?? [],
+      );
+      const supportedTargetRefs = call.request.supported_target_refs ?? [];
       const compatibility =
-        supportedBackend !== undefined || advertisedWorkspacePermissionModels.length > 0
+        supportedBackend !== undefined || advertisedWorkspacePermissionModels.length > 0 || supportedTargetRefs.length > 0
           ? {
               ...(supportedBackend ? { backend: supportedBackend } : {}),
               runtimeProfiles: call.request.supported_runtime_profiles ?? [],
               workspacePermissionModels: advertisedWorkspacePermissionModels,
+              ...(supportedTargetRefs.length > 0 ? { supportedTargetRefs } : {}),
             }
           : undefined;
       const claim = tasks.claim(call.request.worker_id, Date.now(), 30_000, call.request.expert_id, compatibility);
@@ -554,6 +652,75 @@ export async function startExpertWorkerGrpcServer(
                 environment_identity: claim.environmentIdentity ?? "",
                 work_item_id: claim.workItemId ?? "",
                 collaboration_context_token: claim.collaborationToken ?? "",
+                ...(() => {
+                  const snapshotEnv = claim.deploymentSnapshot?.executor.environment;
+                  let envBinding =
+                    claim.executionEnvironment ??
+                    (claim.workspaceKey && options.workStore
+                      ? options.workStore.getWorkspaceExecutionBinding(claim.workspaceKey)
+                      : null);
+                  let targetRef = claim.targetRef ?? "";
+                  let targetFencing = claim.targetFencing ?? 0;
+                  let targetLeaseUntil = claim.targetLeaseUntil ?? 0;
+                  if (!envBinding && snapshotEnv?.kind === "ssh-target" && claim.workspaceKey) {
+                    const owner = workers.findTargetOwner(snapshotEnv.targetRef);
+                    if (owner.status === "ready") {
+                      envBinding = {
+                        workspaceKey: claim.workspaceKey,
+                        ownerWorkerId: claim.workerId,
+                        kind: "ssh-target",
+                        targetRef: snapshotEnv.targetRef,
+                        targetConfigRevision: owner.target.targetConfigRevision,
+                      };
+                      if (options.workStore) {
+                        try {
+                          options.workStore.setWorkspaceExecutionBinding(envBinding);
+                        } catch {
+                          /* Workspace row may not exist yet for standalone tests. */
+                        }
+                      }
+                    }
+                  }
+                  if (envBinding?.kind === "ssh-target") {
+                    targetRef = envBinding.targetRef;
+                    if (options.workStore && claim.workItemId && targetFencing === 0) {
+                      const lease = options.workStore.getExecutionTargetLeaseStore().acquire({
+                        targetRef: envBinding.targetRef,
+                        workItemId: claim.workItemId,
+                        workerId: claim.workerId,
+                        leaseDurationMs: 30_000,
+                      });
+                      targetFencing = lease.fencing;
+                      targetLeaseUntil = lease.leaseUntil;
+                    }
+                    if (options.workStore && claim.workspaceKey) {
+                      try {
+                        const ws = options.workStore.getWorkspaceByKey(claim.workspaceKey);
+                        options.workStore.registerRunCleanup({
+                          workspaceId: ws.workspaceId,
+                          workspaceKey: claim.workspaceKey,
+                          runId: claim.runId,
+                          ownerWorkerId: claim.workerId,
+                          operationKind: "task",
+                          operationId: claim.taskId,
+                          executionEnvironment: envBinding,
+                        });
+                      } catch {
+                        /* Workspace row may not exist yet for standalone tests. */
+                      }
+                    }
+                  }
+                  return {
+                    execution_environment_json: envBinding ? JSON.stringify(envBinding) : "",
+                    target_ref: targetRef,
+                    target_fencing: targetFencing > 0 ? String(targetFencing) : "0",
+                    target_lease_until: targetLeaseUntil > 0 ? String(targetLeaseUntil) : "0",
+                  };
+                })(),
+                lease_until: claim.leaseUntil ? String(claim.leaseUntil) : "0",
+                session_generation: claim.sessionGeneration ? String(claim.sessionGeneration) : "0",
+                session_role: claim.sessionRole ?? "",
+                base_commit: claim.baseCommit ?? "",
               };
             })()
           : { has_task: false },
@@ -613,6 +780,24 @@ export async function startExpertWorkerGrpcServer(
             claim.workspaceKey ?? undefined,
           )
         : undefined;
+      const wsKeyForLease = tasks.getWorkspaceKey(claim.taskId);
+      const envBindingForLease =
+        wsKeyForLease && options.workStore ? options.workStore.getWorkspaceExecutionBinding(wsKeyForLease) : null;
+      const requestedTargetRef = call.request.target_ref?.trim() || "";
+      const verifiedTargetRef =
+        requestedTargetRef || (envBindingForLease?.kind === "ssh-target" ? envBindingForLease.targetRef : "");
+      const verifiedTargetFencing = Number(call.request.target_fencing ?? 0);
+      if (verifiedTargetRef && options.workStore) {
+        if (!Number.isSafeInteger(verifiedTargetFencing) || verifiedTargetFencing <= 0) {
+          throw new Error("TARGET_LEASE_FENCING_MISMATCH");
+        }
+        options.workStore.getExecutionTargetLeaseStore().verifyActive({
+          targetRef: verifiedTargetRef,
+          workerId: claim.workerId,
+          fencing: verifiedTargetFencing,
+          now: Date.now(),
+        });
+      }
       tasks.complete(
         claim,
         call.request.result,
@@ -623,6 +808,31 @@ export async function startExpertWorkerGrpcServer(
         call.request.runtime_session_id || undefined,
         executionEnvironment ?? undefined,
       );
+      if (options.workStore) {
+        if (wsKeyForLease && envBindingForLease?.kind === "ssh-target") {
+          try {
+            const ws = options.workStore.getWorkspaceByKey(wsKeyForLease);
+            options.workStore.markRunCleanupStatus({
+              workspaceId: ws.workspaceId,
+              runId: claim.runId,
+              status: "succeeded",
+            });
+          } catch {
+            /* Best-effort run cleanup status update. */
+          }
+        }
+        if (verifiedTargetRef && verifiedTargetFencing > 0) {
+          try {
+            options.workStore.getExecutionTargetLeaseStore().release({
+              targetRef: verifiedTargetRef,
+              workerId: claim.workerId,
+              fencing: verifiedTargetFencing,
+            });
+          } catch {
+            /* Best-effort lease release on task completion. */
+          }
+        }
+      }
       callback(null, {});
     } catch (error) {
       callback(
@@ -651,7 +861,60 @@ export async function startExpertWorkerGrpcServer(
         if (!parsed) throw new Error("INVALID_EXECUTOR_DIAGNOSTIC");
         diagnostic = parsed;
       }
+      const wsKeyForLease = tasks.getWorkspaceKey(claim.taskId);
+      const envBindingForLease =
+        wsKeyForLease && options.workStore ? options.workStore.getWorkspaceExecutionBinding(wsKeyForLease) : null;
+      const requestedTargetRef = call.request.target_ref?.trim() || "";
+      const verifiedTargetRef =
+        requestedTargetRef || (envBindingForLease?.kind === "ssh-target" ? envBindingForLease.targetRef : "");
+      const verifiedTargetFencing = Number(call.request.target_fencing ?? 0);
+      if (verifiedTargetRef && options.workStore) {
+        if (!Number.isSafeInteger(verifiedTargetFencing) || verifiedTargetFencing <= 0) {
+          throw new Error("TARGET_LEASE_FENCING_MISMATCH");
+        }
+        options.workStore.getExecutionTargetLeaseStore().verifyActive({
+          targetRef: verifiedTargetRef,
+          workerId: claim.workerId,
+          fencing: verifiedTargetFencing,
+          now: Date.now(),
+        });
+      }
       tasks.fail(claim, call.request.reason, Date.now(), diagnostic);
+      if (options.workStore) {
+        if (wsKeyForLease && envBindingForLease?.kind === "ssh-target") {
+          try {
+            const ws = options.workStore.getWorkspaceByKey(wsKeyForLease);
+            options.workStore.markRunCleanupStatus({
+              workspaceId: ws.workspaceId,
+              runId: claim.runId,
+              status: "pending",
+              errorCode: call.request.reason,
+            });
+          } catch {
+            /* Best-effort run cleanup status update. */
+          }
+        }
+        if (verifiedTargetRef && verifiedTargetFencing > 0) {
+          const isUnconfirmedCancel =
+            call.request.reason.startsWith("REMOTE_CANCEL_UNCONFIRMED") ||
+            diagnostic?.errorCode === "REMOTE_CANCEL_UNCONFIRMED";
+          try {
+            if (isUnconfirmedCancel) {
+              options.workStore
+                .getExecutionTargetLeaseStore()
+                .quarantine(verifiedTargetRef, call.request.reason, Date.now());
+            } else {
+              options.workStore.getExecutionTargetLeaseStore().release({
+                targetRef: verifiedTargetRef,
+                workerId: claim.workerId,
+                fencing: verifiedTargetFencing,
+              });
+            }
+          } catch {
+            /* Best-effort lease release/quarantine on task failure. */
+          }
+        }
+      }
       callback(null, {});
     } catch (error) {
       callback(
@@ -928,6 +1191,21 @@ export async function startExpertWorkerGrpcServer(
       if (workers.get(authenticatedId).status !== "active") throw new Error("WORKER_FORBIDDEN");
       workers.recordHeartbeat(authenticatedId);
       const claim = options.workStore.claimWorkspaceCleanup(authenticatedId);
+      let targetRef = "";
+      let targetFencing = 0;
+      let targetLeaseUntil = 0;
+      if (claim?.executionEnvironment?.kind === "ssh-target") {
+        targetRef = claim.executionEnvironment.targetRef;
+        const ws = options.workStore.getWorkspace(claim.workspaceId);
+        const lease = options.workStore.getExecutionTargetLeaseStore().acquire({
+          targetRef,
+          workItemId: ws.workItemId,
+          workerId: authenticatedId,
+          leaseDurationMs: 30_000,
+        });
+        targetFencing = lease.fencing;
+        targetLeaseUntil = lease.leaseUntil;
+      }
       callback(
         null,
         claim
@@ -940,6 +1218,14 @@ export async function startExpertWorkerGrpcServer(
               owner_uid: claim.ownerUid ?? 0,
               owner_gid: claim.ownerGid ?? 0,
               remove_workspace: claim.removeWorkspace,
+              execution_environment_json: claim.executionEnvironment ? JSON.stringify(claim.executionEnvironment) : "",
+              scope: claim.scope ?? "workspace",
+              run_id: claim.runId ?? "",
+              operation_id: claim.operationId ?? "",
+              target_ref: targetRef,
+              target_fencing: targetFencing > 0 ? String(targetFencing) : "0",
+              target_lease_until: targetLeaseUntil > 0 ? String(targetLeaseUntil) : "0",
+              lease_until: claim.leaseUntil ? String(claim.leaseUntil) : "0",
             }
           : { has_cleanup: false },
       );
@@ -970,13 +1256,37 @@ export async function startExpertWorkerGrpcServer(
       }
       const workspace = options.workStore.getWorkspace(call.request.workspace_id);
       if (workspace.workspaceKey !== call.request.workspace_key) throw new Error("WORKSPACE_IDENTITY_CONFLICT");
+      const targetRef = call.request.target_ref?.trim() ?? "";
+      const targetFencing = Number(call.request.target_fencing ?? 0);
+      if (targetRef) {
+        options.workStore.getExecutionTargetLeaseStore().verifyActive({
+          targetRef,
+          workerId: authenticatedId,
+          fencing: targetFencing,
+        });
+      }
+      const scope = call.request.scope === "run" ? "run" : "workspace";
       options.workStore.completeWorkspaceCleanup(
         call.request.workspace_id,
         authenticatedId,
         fencing,
         call.request.success,
         call.request.error_code || null,
+        Date.now(),
+        scope,
+        call.request.run_id || undefined,
       );
+      if (targetRef && targetFencing > 0) {
+        try {
+          options.workStore.getExecutionTargetLeaseStore().release({
+            targetRef,
+            workerId: authenticatedId,
+            fencing: targetFencing,
+          });
+        } catch {
+          /* Best-effort target lease release after cleanup completion. */
+        }
+      }
       callback(null, {});
     } catch (error) {
       callback(
@@ -1000,6 +1310,35 @@ export async function startExpertWorkerGrpcServer(
       if (workers.get(authenticatedId).status !== "active") throw new Error("WORKER_FORBIDDEN");
       workers.recordHeartbeat(authenticatedId);
       const claim = options.publicationStore.claimPublicationOperation(authenticatedId);
+      let targetRef = "";
+      let targetFencing = 0;
+      let targetLeaseUntil = 0;
+      if (claim?.executionSnapshot?.executionEnvironment?.kind === "ssh-target" && options.workStore) {
+        const envBinding = claim.executionSnapshot.executionEnvironment;
+        targetRef = envBinding.targetRef;
+        const ws = options.workStore.getWorkspace(claim.workspaceId);
+        const lease = options.workStore.getExecutionTargetLeaseStore().acquire({
+          targetRef,
+          workItemId: ws.workItemId,
+          workerId: authenticatedId,
+          leaseDurationMs: 30_000,
+        });
+        targetFencing = lease.fencing;
+        targetLeaseUntil = lease.leaseUntil;
+        try {
+          options.workStore.registerRunCleanup({
+            workspaceId: ws.workspaceId,
+            workspaceKey: ws.workspaceKey,
+            runId: `pub-${claim.publicationId}-${claim.fencing}`,
+            ownerWorkerId: authenticatedId,
+            operationKind: "publication",
+            operationId: claim.publicationId,
+            executionEnvironment: envBinding,
+          });
+        } catch {
+          /* Best-effort publication run cleanup registration. */
+        }
+      }
       callback(
         null,
         claim
@@ -1021,6 +1360,9 @@ export async function startExpertWorkerGrpcServer(
               commit_author_email: claim.commitAuthorEmail,
               commit_message: claim.commitMessage,
               execution_snapshot_json: claim.executionSnapshot ? JSON.stringify(claim.executionSnapshot) : "",
+              target_ref: targetRef,
+              target_fencing: targetFencing > 0 ? String(targetFencing) : "0",
+              target_lease_until: targetLeaseUntil > 0 ? String(targetLeaseUntil) : "0",
             }
           : { has_operation: false },
       );
@@ -1043,11 +1385,22 @@ export async function startExpertWorkerGrpcServer(
       const fencing = Number(call.request.fencing);
       if (
         !call.request.publication_id ||
-        (call.request.operation !== "prepare" && call.request.operation !== "push") ||
+        (call.request.operation !== "prepare" &&
+          call.request.operation !== "push" &&
+          call.request.operation !== "reconcile") ||
         !Number.isSafeInteger(fencing) ||
         fencing < 1
       ) {
         throw new Error("INVALID_PUBLICATION_OPERATION");
+      }
+      const targetRef = call.request.target_ref?.trim() ?? "";
+      const targetFencing = Number(call.request.target_fencing ?? 0);
+      if (targetRef && options.workStore) {
+        options.workStore.getExecutionTargetLeaseStore().verifyActive({
+          targetRef,
+          workerId: authenticatedId,
+          fencing: targetFencing,
+        });
       }
       const publication = options.publicationStore.getPublication(call.request.publication_id);
       const claim: PublicationOperationLease = {
@@ -1085,6 +1438,27 @@ export async function startExpertWorkerGrpcServer(
             ...(call.request.error_context ? { errorContext: call.request.error_context } : {}),
           };
       options.publicationStore.completePublicationOperation(claim, result);
+      if (targetRef && targetFencing > 0 && options.workStore) {
+        try {
+          options.workStore.markRunCleanupStatus({
+            workspaceId: publication.workspaceId,
+            runId: `pub-${publication.publicationId}-${fencing}`,
+            status: result.success ? "succeeded" : "pending",
+            ...(result.success ? {} : { errorCode: result.errorCode }),
+          });
+        } catch {
+          /* Best-effort publication run cleanup status update. */
+        }
+        try {
+          options.workStore.getExecutionTargetLeaseStore().release({
+            targetRef,
+            workerId: authenticatedId,
+            fencing: targetFencing,
+          });
+        } catch {
+          /* Best-effort target lease release after publication completion. */
+        }
+      }
       callback(null, {});
     } catch (error) {
       callback(
@@ -1192,10 +1566,185 @@ export async function startExpertWorkerGrpcServer(
     }
   };
 
+  const syncTargetCapabilities: UnaryHandler<SyncTargetCapabilitiesRequest, Empty> = (call, callback) => {
+    try {
+      const workerId = authenticatedWorkerId(workers, call.metadata);
+      requireIdentityMatch(workerId, call.request.worker_id);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(call.request.targets_json || "[]");
+      } catch {
+        throw grpcError(grpc.status.INVALID_ARGUMENT, "INVALID_TARGETS_JSON");
+      }
+      if (!Array.isArray(parsed)) {
+        throw grpcError(grpc.status.INVALID_ARGUMENT, "INVALID_TARGETS_JSON");
+      }
+      workers.syncTargetCapabilities(workerId, parsed as SshTargetCapabilitySummary[]);
+      const syncBackend =
+        call.request.supported_backend === "claude" || call.request.supported_backend === "codex"
+          ? call.request.supported_backend
+          : undefined;
+      workers.recordWorkerRuntimeCapabilities(workerId, syncBackend, call.request.supported_runtime_profiles ?? []);
+      callback(null, {});
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error) {
+        callback(error as grpc.ServiceError, null);
+        return;
+      }
+      const message = error instanceof Error ? error.message : "SYNC_TARGET_CAPABILITIES_FAILED";
+      const code = message.startsWith("TARGET_REF_DUPLICATE")
+        ? grpc.status.INVALID_ARGUMENT
+        : message === "WORKER_NOT_ACTIVE"
+          ? grpc.status.PERMISSION_DENIED
+          : grpc.status.INTERNAL;
+      callback(grpcError(code, message), null);
+    }
+  };
+
+  const renewOperationLease: UnaryHandler<RenewOperationLeaseRequest, RenewOperationLeaseResponse> = (
+    call,
+    callback,
+  ) => {
+    try {
+      const workerId = authenticatedWorkerId(workers, call.metadata);
+      requireIdentityMatch(workerId, call.request.worker_id);
+      const operationFencing = Number(call.request.operation_fencing);
+      if (!Number.isSafeInteger(operationFencing) || operationFencing < 0) {
+        throw grpcError(grpc.status.INVALID_ARGUMENT, "INVALID_OPERATION_FENCING");
+      }
+      const now = Date.now();
+      let targetLeaseUntil = 0;
+      const targetRef = call.request.target_ref?.trim() ?? "";
+      if (targetRef) {
+        if (!options.workStore) {
+          throw grpcError(grpc.status.FAILED_PRECONDITION, "WORK_STORE_UNAVAILABLE");
+        }
+        const targetFencing = Number(call.request.target_fencing ?? 0);
+        if (!Number.isSafeInteger(targetFencing) || targetFencing <= 0) {
+          throw grpcError(grpc.status.INVALID_ARGUMENT, "INVALID_TARGET_FENCING");
+        }
+        const renewed = options.workStore.getExecutionTargetLeaseStore().renew({
+          targetRef,
+          workerId,
+          fencing: targetFencing,
+          now,
+        });
+        targetLeaseUntil = renewed.leaseUntil;
+      }
+      let cancellationRequested = false;
+      let operationLeaseUntil = now + 30_000;
+      if (call.request.operation_kind === "task") {
+        cancellationRequested = tasks.renew({
+          taskId: call.request.operation_id,
+          runId: call.request.run_id || "",
+          workerId,
+          fencing: operationFencing,
+          problem: "",
+        });
+      } else if (call.request.operation_kind === "publication" && options.publicationStore) {
+        operationLeaseUntil = options.publicationStore.renewPublicationLease(
+          call.request.operation_id,
+          workerId,
+          operationFencing,
+          now,
+        );
+      } else if (call.request.operation_kind === "workspace_cleanup" && options.workStore) {
+        operationLeaseUntil = options.workStore.renewWorkspaceCleanupLease(
+          call.request.operation_id,
+          workerId,
+          operationFencing,
+          call.request.scope === "run" ? "run" : "workspace",
+          call.request.run_id || undefined,
+          now,
+        );
+      }
+      callback(null, {
+        cancellation_requested: cancellationRequested,
+        operation_lease_until: String(operationLeaseUntil),
+        target_lease_until: String(targetLeaseUntil),
+      });
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error) {
+        callback(error as grpc.ServiceError, null);
+        return;
+      }
+      const message = error instanceof Error ? error.message : "RENEW_OPERATION_LEASE_FAILED";
+      const code =
+        message.includes("FENCING_MISMATCH") ||
+        message.includes("OWNER_MISMATCH") ||
+        message.includes("EXPIRED") ||
+        message.includes("QUARANTINED") ||
+        message.includes("STALE")
+          ? grpc.status.FAILED_PRECONDITION
+          : grpc.status.INTERNAL;
+      callback(grpcError(code, message), null);
+    }
+  };
+
+  const freezeWorkspaceBase: UnaryHandler<FreezeWorkspaceBaseRequest, FreezeWorkspaceBaseResponse> = (
+    call,
+    callback,
+  ) => {
+    try {
+      const workerId = authenticatedWorkerId(workers, call.metadata);
+      requireIdentityMatch(workerId, call.request.worker_id);
+      if (!options.workStore) {
+        throw grpcError(grpc.status.FAILED_PRECONDITION, "WORK_STORE_UNAVAILABLE");
+      }
+      const targetRef = call.request.target_ref?.trim() ?? "";
+      if (targetRef) {
+        const targetFencing = Number(call.request.target_fencing ?? 0);
+        options.workStore.getExecutionTargetLeaseStore().verifyActive({
+          targetRef,
+          workerId,
+          fencing: targetFencing,
+        });
+      }
+      const result = options.workStore.freezeWorkspaceBase({
+        workspaceKey: call.request.workspace_key,
+        ownerWorkerId: workerId,
+        runId: call.request.run_id,
+        repositoryIdentity: call.request.repository_identity,
+        baseCommit: call.request.base_commit,
+        branch: call.request.branch,
+        detached: call.request.detached === true,
+        initialSummaryJson: call.request.initial_summary_json,
+      });
+      callback(null, {
+        already_frozen: result.alreadyFrozen,
+        base_commit: result.baseCommit,
+        branch: result.branch,
+        detached: result.detached,
+        initial_summary_json: result.initialSummaryJson,
+      });
+    } catch (error) {
+      if (error && typeof error === "object" && "code" in error) {
+        callback(error as grpc.ServiceError, null);
+        return;
+      }
+      const message = error instanceof Error ? error.message : "FREEZE_WORKSPACE_BASE_FAILED";
+      const code =
+        message === "WORKSPACE_BASE_CONFLICT" ||
+        message === "WORKSPACE_OWNER_MISMATCH" ||
+        message.startsWith("TARGET_LEASE_") ||
+        message.startsWith("TARGET_QUARANTINED")
+          ? grpc.status.FAILED_PRECONDITION
+          : message === "WORKSPACE_NOT_FOUND"
+            ? grpc.status.NOT_FOUND
+            : message === "INVALID_BASE_COMMIT"
+              ? grpc.status.INVALID_ARGUMENT
+              : grpc.status.INTERNAL;
+      callback(grpcError(code, message), null);
+    }
+  };
+
   server.addService(proto.expert.v1.ExpertWorkerService.service, {
     RegisterWorker: registerWorker,
+    SyncTargetCapabilities: syncTargetCapabilities,
     ClaimTask: claimTask,
     RenewLease: renewLease,
+    RenewOperationLease: renewOperationLease,
+    FreezeWorkspaceBase: freezeWorkspaceBase,
     CompleteTask: completeTask,
     FailTask: failTask,
     ReportTaskStage: reportTaskStage,
@@ -1326,6 +1875,8 @@ export class ExpertWorkerClient {
   private readonly supportedBackend?: "claude" | "codex";
   private readonly supportedRuntimeProfiles: string[];
   private readonly supportedWorkspacePermissionModels: Array<"shared-gid-v1" | "single-uid-v2">;
+  private readonly supportedTargetRefs: string[];
+  private readonly supportedTargetsJson: string;
 
   constructor(address: string, identity: { workerId: string; credential: string }, options: GrpcClientOptions = {}) {
     const proto = loadWorkerProto();
@@ -1342,6 +1893,85 @@ export class ExpertWorkerClient {
     this.supportedBackend = options.supportedBackend;
     this.supportedRuntimeProfiles = options.supportedRuntimeProfiles ?? [];
     this.supportedWorkspacePermissionModels = options.supportedWorkspacePermissionModels ?? [];
+    this.supportedTargetRefs = options.supportedTargetRefs ?? [];
+    this.supportedTargetsJson = options.supportedTargetsJson ?? "";
+  }
+
+  syncTargetCapabilities(workerId: string, targets: SshTargetCapabilitySummary[]): Promise<Empty> {
+    return unary((callback) =>
+      this.client.SyncTargetCapabilities(
+        {
+          worker_id: workerId,
+          targets_json: JSON.stringify(targets),
+          supported_backend: this.supportedBackend,
+          supported_runtime_profiles: this.supportedRuntimeProfiles,
+        },
+        this.metadata,
+        callback,
+      ),
+    );
+  }
+
+  renewOperationLease(request: {
+    workerId: string;
+    operationKind: "task" | "publication" | "workspace_cleanup";
+    operationId: string;
+    operationFencing: number;
+    targetRef?: string;
+    targetFencing?: number;
+    scope?: "workspace" | "run";
+    runId?: string;
+  }): Promise<RenewOperationLeaseResponse> {
+    return unary((callback) =>
+      this.client.RenewOperationLease(
+        {
+          worker_id: request.workerId,
+          operation_kind: request.operationKind,
+          operation_id: request.operationId,
+          operation_fencing: String(request.operationFencing),
+          target_ref: request.targetRef ?? "",
+          target_fencing: request.targetFencing !== undefined ? String(request.targetFencing) : "0",
+          scope: request.scope ?? "",
+          run_id: request.runId ?? "",
+        },
+        this.metadata,
+        callback,
+      ),
+    );
+  }
+
+  freezeWorkspaceBase(request: {
+    workerId: string;
+    workspaceKey: string;
+    runId: string;
+    fencing: number;
+    targetRef?: string;
+    targetFencing?: number;
+    repositoryIdentity: string;
+    baseCommit: string;
+    branch: string;
+    detached: boolean;
+    initialSummaryJson: string;
+  }): Promise<FreezeWorkspaceBaseResponse> {
+    return unary((callback) =>
+      this.client.FreezeWorkspaceBase(
+        {
+          worker_id: request.workerId,
+          workspace_key: request.workspaceKey,
+          run_id: request.runId,
+          fencing: String(request.fencing),
+          target_ref: request.targetRef ?? "",
+          target_fencing: request.targetFencing !== undefined ? String(request.targetFencing) : "0",
+          repository_identity: request.repositoryIdentity,
+          base_commit: request.baseCommit,
+          branch: request.branch,
+          detached: request.detached,
+          initial_summary_json: request.initialSummaryJson,
+        },
+        this.metadata,
+        callback,
+      ),
+    );
   }
 
   async claimTask(workerId: string, expertId: string, capability = expertId): Promise<Claim | null> {
@@ -1354,6 +1984,8 @@ export class ExpertWorkerClient {
           supported_backend: this.supportedBackend,
           supported_runtime_profiles: this.supportedRuntimeProfiles,
           supported_workspace_permission_models: this.supportedWorkspacePermissionModels,
+          supported_target_refs: this.supportedTargetRefs,
+          supported_targets_json: this.supportedTargetsJson,
         },
         this.metadata,
         callback,
@@ -1421,9 +2053,31 @@ export class ExpertWorkerClient {
             })()
           : {}),
       ...(response.validation_snapshot_json
-        ? { validationSnapshot: normalizeVerificationPolicy(JSON.parse(response.validation_snapshot_json)) }
+        ? {
+            validationSnapshot: normalizeVerificationPolicy(JSON.parse(response.validation_snapshot_json), {
+              allowInternalTargetCommand: true,
+            }),
+          }
         : {}),
       ...(response.runtime_session_id ? { runtimeSessionId: response.runtime_session_id } : {}),
+      ...(response.execution_environment_json
+        ? { executionEnvironment: JSON.parse(response.execution_environment_json) }
+        : {}),
+      ...(response.target_ref ? { targetRef: response.target_ref } : {}),
+      ...(response.target_fencing && Number(response.target_fencing) > 0
+        ? { targetFencing: Number(response.target_fencing) }
+        : {}),
+      ...(response.target_lease_until && Number(response.target_lease_until) > 0
+        ? { targetLeaseUntil: Number(response.target_lease_until) }
+        : {}),
+      ...(response.lease_until && Number(response.lease_until) > 0 ? { leaseUntil: Number(response.lease_until) } : {}),
+      ...(response.session_generation && Number(response.session_generation) > 0
+        ? { sessionGeneration: Number(response.session_generation) }
+        : {}),
+      ...(response.session_role === "developer" || response.session_role === "reviewer"
+        ? { sessionRole: response.session_role }
+        : {}),
+      ...(response.base_commit ? { baseCommit: response.base_commit } : {}),
     };
   }
 
@@ -1436,7 +2090,7 @@ export class ExpertWorkerClient {
     const commitTimestamp = Number(response.commit_timestamp);
     if (
       !response.publication_id ||
-      (response.operation !== "prepare" && response.operation !== "push") ||
+      (response.operation !== "prepare" && response.operation !== "push" && response.operation !== "reconcile") ||
       !response.workspace_id ||
       !response.branch_name ||
       !response.source_subject_revision ||
@@ -1476,6 +2130,13 @@ export class ExpertWorkerClient {
       commitAuthorEmail: response.commit_author_email ?? "",
       commitMessage: response.commit_message ?? "",
       executionSnapshot,
+      ...(response.target_ref ? { targetRef: response.target_ref } : {}),
+      ...(response.target_fencing && Number(response.target_fencing) > 0
+        ? { targetFencing: Number(response.target_fencing) }
+        : {}),
+      ...(response.target_lease_until && Number(response.target_lease_until) > 0
+        ? { targetLeaseUntil: Number(response.target_lease_until) }
+        : {}),
     };
   }
 
@@ -1501,6 +2162,8 @@ export class ExpertWorkerClient {
                 error_code: result.errorCode,
                 error_context: result.errorContext ?? "",
               }),
+          ...(claim.targetRef ? { target_ref: claim.targetRef } : {}),
+          ...(claim.targetFencing ? { target_fencing: String(claim.targetFencing) } : {}),
         },
         this.metadata,
         callback,
@@ -1604,6 +2267,19 @@ export class ExpertWorkerClient {
       ownerGid: permissionModel === "single-uid-v2" ? ownerGid : null,
       removeWorkspace: response.remove_workspace !== false,
       fencing,
+      ...(response.execution_environment_json
+        ? { executionEnvironment: JSON.parse(response.execution_environment_json) }
+        : {}),
+      ...(response.scope === "run" || response.scope === "workspace" ? { scope: response.scope } : {}),
+      ...(response.run_id ? { runId: response.run_id } : {}),
+      ...(response.target_ref ? { targetRef: response.target_ref } : {}),
+      ...(response.target_fencing && Number(response.target_fencing) > 0
+        ? { targetFencing: Number(response.target_fencing) }
+        : {}),
+      ...(response.target_lease_until && Number(response.target_lease_until) > 0
+        ? { targetLeaseUntil: Number(response.target_lease_until) }
+        : {}),
+      ...(response.lease_until && Number(response.lease_until) > 0 ? { leaseUntil: Number(response.lease_until) } : {}),
     };
   }
 
@@ -1621,6 +2297,10 @@ export class ExpertWorkerClient {
           fencing: String(claim.fencing),
           success,
           error_code: errorCode,
+          ...(claim.scope ? { scope: claim.scope } : {}),
+          ...(claim.runId ? { run_id: claim.runId } : {}),
+          ...(claim.targetRef ? { target_ref: claim.targetRef } : {}),
+          ...(claim.targetFencing ? { target_fencing: String(claim.targetFencing) } : {}),
         },
         this.metadata,
         callback,
@@ -1653,6 +2333,8 @@ export class ExpertWorkerClient {
           workspace_change_summary_json: workspaceChangeSummary ? JSON.stringify(workspaceChangeSummary) : "",
           runtime_session_id: runtimeSessionId ?? "",
           execution_environment_json: executionEnvironment ? JSON.stringify(executionEnvironment) : "",
+          ...(claim.targetRef ? { target_ref: claim.targetRef } : {}),
+          ...(claim.targetFencing ? { target_fencing: String(claim.targetFencing) } : {}),
         },
         this.metadata,
         callback,
@@ -1690,6 +2372,8 @@ export class ExpertWorkerClient {
           claim: this.claimRequest(claim),
           reason,
           diagnostic_json: diagnostic ? JSON.stringify(diagnostic) : "",
+          ...(claim.targetRef ? { target_ref: claim.targetRef } : {}),
+          ...(claim.targetFencing ? { target_fencing: String(claim.targetFencing) } : {}),
         },
         this.metadata,
         callback,

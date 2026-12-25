@@ -3,6 +3,10 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { normalizeVerificationPolicy, type VerificationPolicyStep } from "./verification-policy.js";
 import { resolveRuntimeProfilePolicy } from "./runtime-profile-policy.js";
+import {
+  normalizeExpertExecutionEnvironment,
+  type ExpertExecutionEnvironmentConfig,
+} from "./ssh-target-config.js";
 
 export interface ExpertModelConfig {
   providerId: string;
@@ -75,7 +79,11 @@ export interface ExpertDeploymentRecord {
   principals: string[];
   runtimeProfile: string;
   active: boolean;
-  executor?: { backend: "claude" | "codex"; modelConfig: ExpertModelConfig };
+  executor?: {
+    backend: "claude" | "codex";
+    modelConfig: ExpertModelConfig;
+    environment?: ExpertExecutionEnvironmentConfig;
+  };
   mcp?: {
     profileRef?: string;
     urlOverride?: string;
@@ -383,7 +391,15 @@ export class ExpertStore {
           !isValidModelConfig(deployment.executor.modelConfig) ||
           !["claude", "codex"].includes(deployment.executor.backend) ||
           (deployment.executor.backend === "claude" ? "anthropic-messages" : "responses") !==
-            deployment.executor.modelConfig.wireApi)) ||
+            deployment.executor.modelConfig.wireApi ||
+          !(() => {
+            try {
+              normalizeExpertExecutionEnvironment(deployment.executor.environment);
+              return true;
+            } catch {
+              return false;
+            }
+          })())) ||
       (deployment.mcp !== undefined &&
         ((deployment.mcp.profileRef !== undefined && !deployment.mcp.profileRef.trim()) ||
           (deployment.mcp.credentialRef !== undefined && !deployment.mcp.credentialRef.trim()) ||

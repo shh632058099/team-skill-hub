@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { WorkspaceChangeSummary } from "./workspace-change-summary.js";
+import type { WorkspaceExecutionBinding } from "./ssh-target-config.js";
 
 export type WorkPublicationState =
   "preparing" | "prepared" | "approved" | "pushing" | "pushed" | "blocked" | "failed" | "cancelled";
@@ -12,6 +13,7 @@ export interface PublicationExecutionSnapshot {
   workspacePermissionModel?: "shared-gid-v1" | "single-uid-v2";
   workspaceOwnerUid?: number | null;
   workspaceOwnerGid?: number | null;
+  executionEnvironment?: WorkspaceExecutionBinding;
   repositoryUrl: string;
   defaultBranch: string;
   branchPrefix: string;
@@ -20,12 +22,13 @@ export interface PublicationExecutionSnapshot {
   credentialRef?: string;
   expectedContentRevision: string;
   approvedChangeSummary: WorkspaceChangeSummary;
+  initialDirtyDigests?: Record<string, string>;
 }
 
 export interface PublicationOperationLease {
   publicationId: string;
   ownerWorkerId: string;
-  operation: "prepare" | "push";
+  operation: "prepare" | "push" | "reconcile";
   fencing: number;
   workspaceId: string;
   branchName: string;
@@ -40,6 +43,10 @@ export interface PublicationOperationLease {
   commitAuthorEmail: string;
   commitMessage: string;
   executionSnapshot: PublicationExecutionSnapshot | null;
+  targetRef?: string;
+  targetFencing?: number;
+  targetLeaseUntil?: number;
+  leaseUntil?: number;
 }
 
 export type PublicationOperationResult =
@@ -472,10 +479,18 @@ export class WorkPublicationStore {
       for (const row of rows) {
         const current = this.fromRow(row);
         const fencing = Number(row.operation_fencing ?? 0) + 1;
-        if (current.state === "pushing") {
+        if (current.state === "blocked" && current.lastErrorCode === "WORK_CANCELLED_OUTCOME_UNKNOWN") {
+          // Idempotent repeat cancel: preserve reconcile eligibility and do not bump fencing.
+          outcomeUnknownPublicationIds.push(current.publicationId);
+          continue;
+        }
+        if (
+          current.state === "pushing" ||
+          (current.state === "blocked" && current.lastErrorCode === "PUBLICATION_PUSH_OUTCOME_UNKNOWN")
+        ) {
           const changed = this.db
             .prepare(
-              "UPDATE work_publications SET state='blocked',last_error_code='WORK_CANCELLED_OUTCOME_UNKNOWN',last_error_context='Publication push was in flight when Work was cancelled; reconcile remote outcome manually.',operation_fencing=?,operation_lease_until=NULL,operation_claimed_worker_id=NULL,next_attempt_at=NULL,updated_at=? WHERE publication_id=? AND operation_fencing=? AND state='pushing'",
+              "UPDATE work_publications SET state='blocked',last_error_code='WORK_CANCELLED_OUTCOME_UNKNOWN',last_error_context='Publication push outcome was unknown when Work was cancelled; reconcile remote outcome before finalizing.',operation_fencing=?,operation_lease_until=NULL,operation_claimed_worker_id=NULL,next_attempt_at=NULL,updated_at=? WHERE publication_id=? AND operation_fencing=? AND state IN ('pushing','blocked')",
             )
             .run(fencing, now, current.publicationId, Number(row.operation_fencing ?? 0));
           if (changed.changes !== 1) throw new Error("STALE_PUBLICATION_OPERATION");
@@ -569,9 +584,36 @@ export class WorkPublicationStore {
     return this.getPublication(publicationId);
   }
 
-  claimPublicationOperation(workerId: string, now = Date.now(), leaseMs = 30_000): PublicationOperationLease | null {
+  claimPublicationOperation(
+    workerId: string,
+    now = Date.now(),
+    leaseMs = 30_000,
+    options?: { includeReconcile?: boolean },
+  ): PublicationOperationLease | null {
     const owner = requiredText(workerId, 200);
     if (!Number.isFinite(leaseMs) || leaseMs <= 0) throw new Error("INVALID_PUBLICATION_LEASE");
+    const allowAllReconcile = options?.includeReconcile === true;
+    const reconcileFilterSql = allowAllReconcile
+      ? "(state='blocked' AND last_error_code IN ('PUBLICATION_PUSH_OUTCOME_UNKNOWN','WORK_CANCELLED_OUTCOME_UNKNOWN'))"
+      : "(state='blocked' AND last_error_code IN ('PUBLICATION_PUSH_OUTCOME_UNKNOWN','WORK_CANCELLED_OUTCOME_UNKNOWN') AND json_extract(execution_snapshot_json,'$.executionEnvironment.kind')='ssh-target')";
+    const hasLeaseTable = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'")
+        .get(),
+    );
+    const leaseFilterSql = hasLeaseTable
+      ? "AND NOT EXISTS (" +
+        "SELECT 1 FROM execution_target_leases AS etl " +
+        "WHERE etl.target_ref = json_extract(work_publications.execution_snapshot_json,'$.executionEnvironment.targetRef') " +
+        "AND json_extract(work_publications.execution_snapshot_json,'$.executionEnvironment.kind') = 'ssh-target' " +
+        "AND (" +
+        "etl.quarantined = 1 OR (" +
+        "etl.work_item_id IS NOT NULL AND etl.lease_until IS NOT NULL " +
+        "AND NOT (etl.work_item_id = work_publications.work_item_id AND etl.worker_id = ? AND etl.lease_until > ?)" +
+        ")" +
+        ")" +
+        ") "
+      : "";
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.db
@@ -582,24 +624,32 @@ export class WorkPublicationStore {
             "next_attempt_at=NULL,updated_at=? WHERE state='pushing' AND (operation_lease_until IS NULL OR operation_lease_until<?)",
         )
         .run(now, now);
+      const queryParams = hasLeaseTable ? [owner, now, now, owner, now] : [owner, now, now];
       const row = this.db
         .prepare(
           "SELECT * FROM work_publications WHERE owner_worker_id=? " +
-            "AND state IN ('preparing','approved') " +
+            `AND (state IN ('preparing','approved') OR ${reconcileFilterSql}) ` +
             "AND (operation_lease_until IS NULL OR operation_lease_until<?) " +
             "AND (next_attempt_at IS NULL OR next_attempt_at<=?) " +
+            leaseFilterSql +
             "ORDER BY created_at,publication_id LIMIT 1",
         )
-        .get(owner, now, now) as Row | undefined;
+        .get(...queryParams) as Row | undefined;
       if (!row) {
         this.db.exec("COMMIT");
         return null;
       }
       const publication = this.fromRow(row);
       if (!publication.executionSnapshot) throw new Error("PUBLICATION_EXECUTION_SNAPSHOT_MISSING");
-      const operation = publication.state === "preparing" ? "prepare" : "push";
+      const operation: "prepare" | "push" | "reconcile" =
+        publication.state === "preparing"
+          ? "prepare"
+          : publication.state === "approved"
+            ? "push"
+            : "reconcile";
       const fencing = Number(row.operation_fencing ?? 0) + 1;
-      const nextState = operation === "push" ? "pushing" : "preparing";
+      const nextState: WorkPublicationState =
+        operation === "push" ? "pushing" : operation === "prepare" ? "preparing" : "blocked";
       const changed = this.db
         .prepare(
           "UPDATE work_publications SET state=?,operation_fencing=?,operation_lease_until=?,operation_claimed_worker_id=?,updated_at=? " +
@@ -654,7 +704,8 @@ export class WorkPublicationStore {
         Row | undefined;
       if (!row) throw new Error("PUBLICATION_NOT_FOUND");
       const current = this.fromRow(row);
-      const expectedState: WorkPublicationState = claim.operation === "prepare" ? "preparing" : "pushing";
+      const expectedState: WorkPublicationState =
+        claim.operation === "prepare" ? "preparing" : claim.operation === "push" ? "pushing" : "blocked";
       if (
         current.ownerWorkerId !== claim.ownerWorkerId ||
         current.state !== expectedState ||
@@ -663,6 +714,60 @@ export class WorkPublicationStore {
         Number(row.operation_lease_until ?? 0) < now
       ) {
         throw new Error("STALE_PUBLICATION_OPERATION");
+      }
+      if (claim.operation === "reconcile") {
+        const expectedRef = expectedPushTargetRef(current);
+        let recState: WorkPublicationState = "blocked";
+        let recPushedAt: number | null = current.pushedAt;
+        let recNextAttemptAt: number | null = null;
+        let recErrorCode: string | null = current.lastErrorCode;
+        let recErrorContext: string | null = current.lastErrorContext;
+        if (result.success) {
+          if (result.remoteRef && result.remoteRef !== expectedRef) {
+            throw new Error("PUBLICATION_REMOTE_REF_MISMATCH");
+          }
+          if (result.remoteCommitSha) {
+            if (result.remoteCommitSha.toLowerCase() !== current.commitSha?.toLowerCase()) {
+              recState = "blocked";
+              recErrorCode = "PUBLICATION_REMOTE_COMMIT_MISMATCH";
+              recErrorContext = `Remote ref ${expectedRef} points to ${result.remoteCommitSha}`;
+            } else {
+              recState = "pushed";
+              recPushedAt = now;
+              recErrorCode = null;
+              recErrorContext = null;
+            }
+          } else {
+            const cancelled = current.lastErrorCode === "WORK_CANCELLED_OUTCOME_UNKNOWN";
+            recState = cancelled ? "cancelled" : "approved";
+            recNextAttemptAt = cancelled ? null : now;
+            recPushedAt = null;
+            recErrorCode = cancelled ? "WORK_CANCELLED" : null;
+            recErrorContext = null;
+          }
+        } else {
+          recState = "blocked";
+          recNextAttemptAt = now + 5_000;
+        }
+        this.db
+          .prepare(
+            "UPDATE work_publications SET state=?,pushed_at=?,last_error_code=?,last_error_context=?," +
+              "next_attempt_at=?,operation_lease_until=NULL,operation_claimed_worker_id=NULL,updated_at=? " +
+              "WHERE publication_id=? AND operation_fencing=? AND operation_claimed_worker_id=?",
+          )
+          .run(
+            recState,
+            recPushedAt,
+            recErrorCode,
+            recErrorContext,
+            recNextAttemptAt,
+            now,
+            claim.publicationId,
+            claim.fencing,
+            claim.ownerWorkerId,
+          );
+        this.db.exec("COMMIT");
+        return this.getPublication(claim.publicationId);
       }
       let nextState: WorkPublicationState;
       let commitSha = current.commitSha;
@@ -731,6 +836,47 @@ export class WorkPublicationStore {
         );
       this.db.exec("COMMIT");
       return this.getPublication(claim.publicationId);
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  renewPublicationLease(
+    publicationId: string,
+    workerId: string,
+    fencing: number,
+    now = Date.now(),
+    leaseMs = 30_000,
+  ): number {
+    const owner = requiredText(workerId, 200);
+    if (!Number.isSafeInteger(fencing) || fencing < 1 || !Number.isFinite(leaseMs) || leaseMs <= 0) {
+      throw new Error("INVALID_PUBLICATION_LEASE");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.db
+        .prepare("SELECT * FROM work_publications WHERE publication_id=?")
+        .get(publicationId) as Row | undefined;
+      if (!row) throw new Error("PUBLICATION_NOT_FOUND");
+      const leaseUntil = Number(row.operation_lease_until ?? 0);
+      if (
+        String(row.owner_worker_id ?? "") !== owner ||
+        String(row.operation_claimed_worker_id ?? "") !== owner ||
+        Number(row.operation_fencing ?? 0) !== fencing ||
+        leaseUntil <= now
+      ) {
+        throw new Error("STALE_PUBLICATION_OPERATION");
+      }
+      const nextLeaseUntil = now + leaseMs;
+      const changed = this.db
+        .prepare(
+          "UPDATE work_publications SET operation_lease_until=?,updated_at=? WHERE publication_id=? AND operation_fencing=? AND operation_claimed_worker_id=?",
+        )
+        .run(nextLeaseUntil, now, publicationId, fencing, owner);
+      if (changed.changes !== 1) throw new Error("STALE_PUBLICATION_OPERATION");
+      this.db.exec("COMMIT");
+      return nextLeaseUntil;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;

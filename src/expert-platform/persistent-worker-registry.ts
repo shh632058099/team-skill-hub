@@ -3,6 +3,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { WorkerRegistration, WorkerStatus } from "./worker-registry.js";
+import type { SshTargetCapabilitySummary } from "./ssh-target-config.js";
 
 type Row = {
   id: string;
@@ -10,6 +11,9 @@ type Row = {
   status: WorkerStatus;
   last_seen_at?: number | null;
   last_expert_id?: string | null;
+  target_capabilities_json?: string | null;
+  supported_backend?: string | null;
+  supported_runtime_profiles_json?: string | null;
 };
 
 export class PersistentWorkerRegistry {
@@ -35,6 +39,15 @@ export class PersistentWorkerRegistry {
     }
     if (!columns.some((column) => column.name === "last_expert_id")) {
       this.db.exec("ALTER TABLE expert_workers ADD COLUMN last_expert_id TEXT");
+    }
+    if (!columns.some((column) => column.name === "target_capabilities_json")) {
+      this.db.exec("ALTER TABLE expert_workers ADD COLUMN target_capabilities_json TEXT NOT NULL DEFAULT '[]'");
+    }
+    if (!columns.some((column) => column.name === "supported_backend")) {
+      this.db.exec("ALTER TABLE expert_workers ADD COLUMN supported_backend TEXT");
+    }
+    if (!columns.some((column) => column.name === "supported_runtime_profiles_json")) {
+      this.db.exec("ALTER TABLE expert_workers ADD COLUMN supported_runtime_profiles_json TEXT");
     }
   }
 
@@ -80,13 +93,24 @@ export class PersistentWorkerRegistry {
       throw new Error("INVALID_WORKER_PRESENCE_WINDOW");
     }
     const row = this.db
-      .prepare("SELECT id,capabilities_json,status,last_seen_at,last_expert_id FROM expert_workers WHERE id=?")
+      .prepare(
+        "SELECT id,capabilities_json,status,last_seen_at,last_expert_id,target_capabilities_json,supported_backend,supported_runtime_profiles_json FROM expert_workers WHERE id=?",
+      )
       .get(id) as Row | undefined;
     if (!row) throw new Error("WORKER_NOT_FOUND");
     const capabilities = JSON.parse(row.capabilities_json) as unknown;
     if (!Array.isArray(capabilities) || capabilities.some((value) => typeof value !== "string")) {
       throw new Error("WORKER_RECORD_INVALID");
     }
+    const targetCapabilities = row.target_capabilities_json
+      ? (JSON.parse(row.target_capabilities_json) as SshTargetCapabilitySummary[])
+      : [];
+    const parsedProfiles = row.supported_runtime_profiles_json
+      ? (JSON.parse(row.supported_runtime_profiles_json) as unknown)
+      : [];
+    const supportedRuntimeProfiles = Array.isArray(parsedProfiles)
+      ? parsedProfiles.filter((value): value is string => typeof value === "string")
+      : [];
     const lastSeenAt = row.last_seen_at == null ? null : Number(row.last_seen_at);
     const connectionStatus =
       lastSeenAt == null ? "not_connected" : now - lastSeenAt <= heartbeatTimeoutMs ? "online" : "heartbeat_lost";
@@ -97,6 +121,93 @@ export class PersistentWorkerRegistry {
       connectionStatus,
       lastSeenAt,
       ...(row.last_expert_id ? { lastExpertId: String(row.last_expert_id) } : {}),
+      ...(targetCapabilities.length > 0 ? { targetCapabilities } : {}),
+      ...(row.supported_backend ? { supportedBackend: String(row.supported_backend) } : {}),
+      ...(supportedRuntimeProfiles.length > 0 ? { supportedRuntimeProfiles } : {}),
+    };
+  }
+
+  syncTargetCapabilities(id: string, targets: SshTargetCapabilitySummary[], now = Date.now()): void {
+    const worker = this.get(id);
+    if (worker.status !== "active") throw new Error("WORKER_NOT_ACTIVE");
+    const sanitized: SshTargetCapabilitySummary[] = targets.map((t) => ({
+      targetRef: t.targetRef,
+      targetConfigRevision: t.targetConfigRevision,
+      status: t.status,
+      clis: [...new Set(t.clis)].sort(),
+      stages: t.stages.map((s) => ({
+        id: s.id,
+        evidenceType: s.evidenceType,
+        timeoutMs: s.timeoutMs,
+        ...(s.method ? { method: { framework: s.method.framework } } : {}),
+      })),
+      updatedAt: t.updatedAt ?? now,
+      ...(t.errorCode ? { errorCode: t.errorCode } : {}),
+      ...(t.blockedReason ? { blockedReason: t.blockedReason } : {}),
+    }));
+    const seen = new Set<string>();
+    for (const t of sanitized) {
+      if (seen.has(t.targetRef)) throw new Error(`TARGET_REF_DUPLICATE: ${t.targetRef}`);
+      seen.add(t.targetRef);
+    }
+    this.db
+      .prepare("UPDATE expert_workers SET target_capabilities_json=?, last_seen_at=? WHERE id=? AND status='active'")
+      .run(JSON.stringify(sanitized), Math.trunc(now), id);
+  }
+
+  recordWorkerRuntimeCapabilities(id: string, backend?: string, runtimeProfiles?: string[]): void {
+    const normalizedBackend = backend === "claude" || backend === "codex" ? backend : null;
+    const normalizedProfiles =
+      runtimeProfiles && runtimeProfiles.length > 0
+        ? [...new Set(runtimeProfiles.map((p) => p.trim()).filter(Boolean))].sort()
+        : null;
+    if (!normalizedBackend && !normalizedProfiles) return;
+    this.db
+      .prepare(
+        "UPDATE expert_workers SET supported_backend=COALESCE(?,supported_backend), supported_runtime_profiles_json=COALESCE(?,supported_runtime_profiles_json) WHERE id=? AND status='active'",
+      )
+      .run(normalizedBackend, normalizedProfiles ? JSON.stringify(normalizedProfiles) : null, id);
+  }
+
+  findTargetOwner(
+    targetRef: string,
+    now = Date.now(),
+    heartbeatTimeoutMs = 45_000,
+  ):
+    | {
+        status: "ready";
+        workerId: string;
+        target: SshTargetCapabilitySummary;
+        connectionStatus: string;
+        workerBackend?: string | null;
+        supportedRuntimeProfiles?: string[];
+      }
+    | { status: "conflict"; workerIds: string[] }
+    | { status: "not_synced" }
+    | { status: "offline"; workerId: string; target: SshTargetCapabilitySummary }
+    | { status: "unreachable"; workerId: string; target: SshTargetCapabilitySummary } {
+    const workers = this.list(now, heartbeatTimeoutMs).filter((w) => w.status === "active");
+    const owners: Array<{ worker: WorkerRegistration; target: SshTargetCapabilitySummary }> = [];
+    for (const worker of workers) {
+      const target = (worker.targetCapabilities ?? []).find((t) => t.targetRef === targetRef);
+      if (target) owners.push({ worker, target });
+    }
+    if (owners.length === 0) return { status: "not_synced" };
+    if (owners.length > 1) return { status: "conflict", workerIds: owners.map((o) => o.worker.id) };
+    const { worker, target } = owners[0]!;
+    if (worker.connectionStatus !== "online") {
+      return { status: "offline", workerId: worker.id, target };
+    }
+    if (target.status !== "ready") {
+      return { status: "unreachable", workerId: worker.id, target };
+    }
+    return {
+      status: "ready",
+      workerId: worker.id,
+      target,
+      connectionStatus: worker.connectionStatus,
+      workerBackend: worker.supportedBackend ?? null,
+      supportedRuntimeProfiles: worker.supportedRuntimeProfiles ?? [],
     };
   }
 

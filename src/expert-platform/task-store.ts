@@ -52,7 +52,11 @@ export type DeploymentTaskSnapshot = {
     publicationPolicy?: RepositoryPublicationPolicy;
     verificationPolicy?: RepositoryVerificationPolicy;
   } | null;
-  executor: { backend: "claude" | "codex"; modelConfig: ExpertModelConfig };
+  executor: {
+    backend: "claude" | "codex";
+    modelConfig: ExpertModelConfig;
+    environment?: ExpertExecutionEnvironmentConfig;
+  };
   mcp?: {
     profileRef?: string;
     urlOverride?: string;
@@ -222,6 +226,8 @@ export interface ExpertTaskCollaborationLinkInput {
   now?: number;
 }
 
+import type { ExpertExecutionEnvironmentConfig, WorkspaceExecutionBinding } from "./ssh-target-config.js";
+
 export type Claim = {
   taskId: string;
   runId: string;
@@ -249,6 +255,14 @@ export type Claim = {
   validationSnapshot?: VerificationPolicyStep[];
   runtimeSessionId?: string | null;
   collaborationToken?: string;
+  executionEnvironment?: WorkspaceExecutionBinding | null;
+  targetRef?: string | null;
+  targetFencing?: number | null;
+  targetLeaseUntil?: number | null;
+  leaseUntil?: number | null;
+  sessionGeneration?: number | null;
+  sessionRole?: "developer" | "reviewer" | null;
+  baseCommit?: string | null;
 };
 type Row = Record<string, unknown>;
 export class ExpertTaskStore {
@@ -635,7 +649,12 @@ export class ExpertTaskStore {
     ) {
       throw new Error("INVALID_WORKSPACE_IDENTITY");
     }
-    const validationSnapshot = normalizeVerificationPolicy(input.validationSnapshot);
+    if (snapshot?.executor.environment?.kind === "ssh-target" && !input.workItemId?.trim()) {
+      throw new Error("SSH_TARGET_REQUIRES_WORK_ITEM");
+    }
+    const validationSnapshot = normalizeVerificationPolicy(input.validationSnapshot, {
+      allowInternalTargetCommand: snapshot?.executor.environment?.kind === "ssh-target",
+    });
     if (
       workLinkValues.some((value) => value !== undefined) &&
       (!input.workItemId?.trim() || !input.workAttemptId?.trim())
@@ -869,6 +888,7 @@ export class ExpertTaskStore {
       backend?: "claude" | "codex";
       runtimeProfiles: string[];
       workspacePermissionModels?: string[];
+      supportedTargetRefs?: string[];
     },
   ): Claim | null {
     if (!workerId || !Number.isFinite(now) || leaseMs <= 0) throw new Error("INVALID_REQUEST");
@@ -890,8 +910,38 @@ export class ExpertTaskStore {
       const workspaceCompatibilitySql = supportsSingleUidV2
         ? "AND (t.workspace_permission_model IS NULL OR t.workspace_permission_model IN ('shared-gid-v1','single-uid-v2'))"
         : "AND (t.workspace_permission_model IS NULL OR t.workspace_permission_model='shared-gid-v1')";
-      const compatibilitySql = schemaCompatibilitySql + "\n" + workspaceCompatibilitySql;
-      const compatibilityArgs = supportsV2 ? [compatibility!.backend!, ...profiles] : [];
+      const validTargetRefs = (compatibility?.supportedTargetRefs ?? []).filter((ref) =>
+        /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(ref),
+      );
+      const hasLeaseTable = Boolean(
+        this.db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'")
+          .get(),
+      );
+      const leaseCheckSql = hasLeaseTable
+        ? ` AND NOT EXISTS (
+            SELECT 1 FROM execution_target_leases AS etl
+            WHERE etl.target_ref = json_extract(t.deployment_snapshot_json,'$.executor.environment.targetRef')
+              AND (
+                etl.quarantined = 1
+                OR (etl.work_item_id IS NOT NULL AND (
+                  etl.work_item_id <> COALESCE(t.work_item_id, '')
+                  OR etl.worker_id <> ?
+                  OR etl.lease_until <= ?
+                ))
+              )
+          )`
+        : "";
+      const sshTargetCompatibilitySql =
+        validTargetRefs.length > 0
+          ? `AND (COALESCE(json_extract(t.deployment_snapshot_json,'$.executor.environment.kind'),'ephemeral-docker') <> 'ssh-target' OR (json_extract(t.deployment_snapshot_json,'$.executor.environment.targetRef') IN (${validTargetRefs.map(() => "?").join(",")})${leaseCheckSql}))`
+          : `AND COALESCE(json_extract(t.deployment_snapshot_json,'$.executor.environment.kind'),'ephemeral-docker') <> 'ssh-target'`;
+      const compatibilitySql = schemaCompatibilitySql + "\n" + workspaceCompatibilitySql + "\n" + sshTargetCompatibilitySql;
+      const compatibilityArgs = [
+        ...(supportsV2 ? [compatibility!.backend!, ...profiles] : []),
+        ...validTargetRefs,
+        ...(validTargetRefs.length > 0 && hasLeaseTable ? [workerId, now] : []),
+      ];
       const row = expertId
         ? (this.db
             .prepare(
@@ -1019,8 +1069,15 @@ export class ExpertTaskStore {
         environmentIdentity: row.environment_identity == null ? null : String(row.environment_identity),
         validationSnapshot: normalizeVerificationPolicy(
           row.validation_snapshot_json ? JSON.parse(String(row.validation_snapshot_json)) : [],
+          { allowInternalTargetCommand: true },
         ),
         runtimeSessionId: row.runtime_session_id == null ? null : String(row.runtime_session_id),
+        sessionGeneration: Number(sessionGeneration.generation),
+        sessionRole:
+          ["work_dag_review", "work_dag_shared_review"].includes(String(row.source_client ?? "")) ||
+          String(row.execution_workspace_access ?? "") === "read-only"
+            ? "reviewer"
+            : "developer",
         ...(collaborationToken ? { collaborationToken } : {}),
         ...(row.deployment_snapshot_json
           ? { deploymentSnapshot: JSON.parse(String(row.deployment_snapshot_json)) as DeploymentTaskSnapshot }
@@ -1569,6 +1626,13 @@ export class ExpertTaskStore {
       .prepare("SELECT * FROM expert_tasks WHERE principal_id=? AND scope=? AND idempotency_key=?")
       .get(principalId, scope, key) as Row | undefined;
     return row ? this.fromRow(row) : null;
+  }
+
+  getWorkspaceKey(taskId: string): string | null {
+    const row = this.db
+      .prepare("SELECT workspace_key FROM expert_tasks WHERE task_id = ?")
+      .get(taskId) as { workspace_key: string | null } | undefined;
+    return row?.workspace_key ?? null;
   }
 
   get(taskId: string, principalId: string, scope: string): TaskRecord {
@@ -2776,6 +2840,7 @@ export class ExpertTaskStore {
             },
       validationSnapshot: normalizeVerificationPolicy(
         row.validation_snapshot_json ? JSON.parse(String(row.validation_snapshot_json)) : [],
+        { allowInternalTargetCommand: true },
       ),
       verificationResults: normalizeVerificationEvidenceResults(
         row.verification_results_json ? JSON.parse(String(row.verification_results_json)) : [],

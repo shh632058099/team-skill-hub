@@ -1,6 +1,7 @@
 import path from "node:path";
 import { loadGitCredentialConfigs, type GitCredentialConfig } from "./repository-workspace.js";
 import { parseExpertModelCredentialEnvNames, parseExpertModelEnvNames } from "./model-credential-resolver.js";
+import { parseSshTargetsFile, type SshTargetConfig } from "./ssh-target-config.js";
 
 export interface ExpertWorkerRuntimeConfig {
   hubAddress: string;
@@ -33,6 +34,8 @@ export interface ExpertWorkerRuntimeConfig {
   tlsCaPath?: string;
   tlsCertPath?: string;
   tlsKeyPath?: string;
+  sshTargetsFile?: string;
+  sshTargets?: SshTargetConfig[];
 }
 
 function parseMcpCredentialFiles(raw: string | undefined): Record<string, string> {
@@ -190,6 +193,11 @@ export function parseExpertWorkerConfig(env: Record<string, string | undefined>)
   const tlsCaPath = env.EXPERT_TLS_CA_PATH?.trim() || undefined;
   const tlsCertPath = env.EXPERT_TLS_CERT_PATH?.trim() || undefined;
   const tlsKeyPath = env.EXPERT_TLS_KEY_PATH?.trim() || undefined;
+  const sshTargetsFile = env.EXPERT_SSH_TARGETS_FILE?.trim() || undefined;
+  let sshTargets: SshTargetConfig[] | undefined;
+  if (sshTargetsFile) {
+    sshTargets = parseSshTargetsFile(sshTargetsFile);
+  }
   const tlsConfigured = [tlsCaPath, tlsCertPath, tlsKeyPath].filter(Boolean).length;
   if (tlsConfigured !== 0 && tlsConfigured !== 3) {
     throw new Error("INVALID_WORKER_CONFIG");
@@ -256,5 +264,6 @@ export function parseExpertWorkerConfig(env: Record<string, string | undefined>)
     tlsCaPath,
     tlsCertPath,
     tlsKeyPath,
+    ...(sshTargetsFile ? { sshTargetsFile, sshTargets } : {}),
   };
 }

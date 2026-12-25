@@ -1,5 +1,22 @@
-import { readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import type { RemoteRunRecord } from "./execution-backend.js";
 import { createDockerAgentExecutor, type DockerAgentExecutorOptions } from "./docker-agent-executor.js";
+import { SshTargetExecutor, buildTargetEnvVars } from "./ssh-target-executor.js";
+import {
+  computeSshTargetConfigRevision,
+  sshTargetCapabilitySummary,
+  type SshTargetCapabilitySummary,
+  type WorkspaceExecutionBinding,
+} from "./ssh-target-config.js";
+import { buildSshVerificationEvidence, resolveWorkerTargetCommand } from "./ssh-verification-adapter.js";
+import { assertReadOnlyUnchanged, captureReadOnlySnapshot } from "./ssh-read-only-guard.js";
+import { SshCommandTransport, shellQuote } from "./remote-command-transport.js";
+import { sanitizeVerificationOutputTail, type VerificationEvidenceResult } from "./verification-policy.js";
+import { buildClaudeArgs } from "./claude-runtime.js";
+import { JsonlReader } from "./jsonl-reader.js";
+import { classifyModelFailureEvent, mapExecutionActivity, StreamResultCollector } from "./execution-activity.js";
 import { ExpertWorkerClient } from "./grpc-transport.js";
 import { runRemoteWorkerOnce, type RemoteWorkerClient } from "./remote-worker.js";
 import type { ExpertWorkerRuntimeConfig } from "./worker-runtime-config.js";
@@ -30,6 +47,7 @@ interface ClosableRemoteWorkerClient extends RemoteWorkerClient {
 export interface ExpertWorkerRuntimeDependencies {
   createClient?: (config: ExpertWorkerRuntimeConfig) => ClosableRemoteWorkerClient;
   createExecutor?: (options: DockerAgentExecutorOptions) => ReturnType<typeof createDockerAgentExecutor>;
+  createSshExecutor?: (binding: WorkspaceExecutionBinding & { kind: "ssh-target" }) => SshTargetExecutor;
   preparePublication?: (input: PrepareGitPublicationInput) => Promise<PreparedGitPublication>;
   pushPublication?: (input: PushGitPublicationInput) => Promise<PushGitPublicationResult>;
   createChangeRequestProvider?: (
@@ -53,6 +71,71 @@ export function workspacePermissionModelsForWorkerIdentity(identity: {
   return supportsSingleUidWorkspace(identity) ? ["shared-gid-v1", "single-uid-v2"] : ["shared-gid-v1"];
 }
 
+function recoveryJournalPath(repositoryRoot: string): string {
+  return path.join(repositoryRoot, "ssh-recovery-records.json");
+}
+
+function readRecoveryRecords(repositoryRoot: string): RemoteRunRecord[] {
+  const file = recoveryJournalPath(repositoryRoot);
+  if (!existsSync(file)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    return Array.isArray(parsed) ? (parsed as RemoteRunRecord[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeRecoveryRecords(repositoryRoot: string, records: RemoteRunRecord[]): void {
+  mkdirSync(repositoryRoot, { recursive: true });
+  const file = recoveryJournalPath(repositoryRoot);
+  const tmp = `${file}.tmp.${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(records, null, 2), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+function upsertRecoveryRecord(repositoryRoot: string, record: RemoteRunRecord): void {
+  const records = readRecoveryRecords(repositoryRoot);
+  const idx = records.findIndex(
+    (item) =>
+      item.targetRef === record.targetRef &&
+      item.workspaceKey === record.workspaceKey &&
+      item.runId === record.runId,
+  );
+  if (idx >= 0) records[idx] = record;
+  else records.push(record);
+  writeRecoveryRecords(repositoryRoot, records);
+}
+
+function removeRecoveryRecord(repositoryRoot: string, targetRef: string, workspaceKey: string, runId: string): void {
+  const records = readRecoveryRecords(repositoryRoot);
+  const next = records.filter(
+    (item) => !(item.targetRef === targetRef && item.workspaceKey === workspaceKey && item.runId === runId),
+  );
+  if (next.length !== records.length) {
+    writeRecoveryRecords(repositoryRoot, next);
+  }
+}
+
+export function resolveSshTargetExecutor(
+  config: ExpertWorkerRuntimeConfig,
+  binding: WorkspaceExecutionBinding & { kind: "ssh-target" },
+): SshTargetExecutor {
+  const target = (config.sshTargets ?? []).find((item) => item.targetRef === binding.targetRef);
+  if (!target) {
+    throw new Error(`SSH_TARGET_NOT_CONFIGURED: ${binding.targetRef}`);
+  }
+  const actualRevision = computeSshTargetConfigRevision(target);
+  if (actualRevision !== binding.targetConfigRevision) {
+    throw new Error("EXECUTION_BINDING_CONFIG_REVISION_MISMATCH");
+  }
+  return new SshTargetExecutor({
+    target,
+    onRegisterRunRecord: (record) => upsertRecoveryRecord(config.repositoryRoot, record),
+    onUpdateRunRecord: (record) => upsertRecoveryRecord(config.repositoryRoot, record),
+  });
+}
+
 export function createExpertWorkerRuntime(
   config: ExpertWorkerRuntimeConfig,
   dependencies: ExpertWorkerRuntimeDependencies = {},
@@ -70,6 +153,88 @@ export function createExpertWorkerRuntime(
           cleanupOrphanedExecutionEnvironmentImages(input));
   const environmentGcIntervalMs = 10 * 60 * 1000;
   let lastEnvironmentGcAt = 0;
+  let sshTargetsSynced = false;
+  const syncSshTargetsIfNeeded = async () => {
+    if (sshTargetsSynced || !config.sshTargets?.length || !client.syncTargetCapabilities) return;
+    sshTargetsSynced = true;
+    const summaries: SshTargetCapabilitySummary[] = [];
+    for (const target of config.sshTargets) {
+      const binding: WorkspaceExecutionBinding = {
+        workspaceKey: "__probe__",
+        ownerWorkerId: config.workerId,
+        kind: "ssh-target",
+        targetRef: target.targetRef,
+        targetConfigRevision: computeSshTargetConfigRevision(target),
+      };
+      try {
+        const exec = new SshTargetExecutor({
+          target,
+          onRegisterRunRecord: (record) => upsertRecoveryRecord(config.repositoryRoot, record),
+          onUpdateRunRecord: (record) => upsertRecoveryRecord(config.repositoryRoot, record),
+        });
+        const leftovers = readRecoveryRecords(config.repositoryRoot).filter(
+          (rec) => rec.targetRef === target.targetRef && rec.status !== "cleaned",
+        );
+        let recoveryBlockedReason: string | undefined;
+        for (const rec of leftovers) {
+          const stopped = await exec.inspectAndCancelRemoteRun(rec.workspaceKey, rec.runId);
+          if (stopped.confirmedStopped) {
+            await exec.cleanupWorkspace({
+              binding: {
+                workspaceKey: rec.workspaceKey,
+                ownerWorkerId: config.workerId,
+                kind: "ssh-target",
+                targetRef: rec.targetRef,
+                targetConfigRevision: computeSshTargetConfigRevision(target),
+              },
+              scope: "run",
+              runId: rec.runId,
+              managedTempDir: rec.managedTempDir,
+              removeWorkspace: false,
+            });
+            removeRecoveryRecord(config.repositoryRoot, rec.targetRef, rec.workspaceKey, rec.runId);
+          } else {
+            recoveryBlockedReason = `RECOVERY_REQUIRED: unconfirmed remote run ${rec.runId}`;
+            break;
+          }
+        }
+        if (recoveryBlockedReason) {
+          summaries.push(
+            sshTargetCapabilitySummary(target, {
+              clis: [],
+              status: "unreachable",
+              errorCode: "RECOVERY_REQUIRED",
+              blockedReason: recoveryBlockedReason,
+            }),
+          );
+          continue;
+        }
+        const probe = await exec.preflight(binding);
+        summaries.push(
+          sshTargetCapabilitySummary(target, {
+            clis: probe.clis,
+            status: probe.ok ? "ready" : "unreachable",
+            ...(probe.errorCode ? { errorCode: probe.errorCode } : {}),
+            ...(probe.message ? { blockedReason: probe.message } : {}),
+          }),
+        );
+      } catch (err) {
+        summaries.push(
+          sshTargetCapabilitySummary(target, {
+            clis: [],
+            status: "unreachable",
+            errorCode: "SSH_PROBE_FAILED",
+            blockedReason: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+    }
+    try {
+      await client.syncTargetCapabilities(config.workerId, summaries);
+    } catch {
+      sshTargetsSynced = false;
+    }
+  };
   const tls =
     config.tlsCaPath && config.tlsCertPath && config.tlsKeyPath
       ? {
@@ -91,6 +256,9 @@ export function createExpertWorkerRuntime(
         supportedBackend: config.executorBackend,
         supportedRuntimeProfiles: config.supportedRuntimeProfiles ?? [],
         supportedWorkspacePermissionModels,
+        ...(config.sshTargets?.length
+          ? { supportedTargetRefs: config.sshTargets.map((t) => t.targetRef) }
+          : {}),
       },
     );
   let modelAttemptSequenceOffset = 0;
@@ -194,13 +362,128 @@ export function createExpertWorkerRuntime(
   const pushPublication = dependencies.pushPublication ?? pushGitPublication;
   const createChangeRequestProvider = dependencies.createChangeRequestProvider ?? createGitChangeRequestProvider;
 
+  const resolveHttpsPushAuth = (credentialRef?: string): { askpassToken?: string; username?: string } => {
+    if (!credentialRef) return {};
+    const cred = config.gitCredentialConfigs[credentialRef];
+    if (!cred || cred.type !== "https-token") return {};
+    const token = process.env[cred.tokenEnv]?.trim();
+    if (!token) return {};
+    return { askpassToken: token, username: cred.username ?? "oauth2" };
+  };
+
   const runPublicationOperation = async (): Promise<boolean> => {
     if (!client.claimPublicationOperation || !client.completePublicationOperation) return false;
     const claim = await client.claimPublicationOperation(config.workerId);
     if (!claim) return false;
+    const renewTimer =
+      client.renewOperationLease && claim.targetRef && claim.targetFencing
+        ? setInterval(() => {
+            void client
+              .renewOperationLease?.({
+                workerId: config.workerId,
+                operationKind: "publication",
+                operationId: claim.publicationId,
+                operationFencing: claim.fencing,
+                targetRef: claim.targetRef,
+                targetFencing: claim.targetFencing,
+              })
+              .catch(() => {});
+          }, 10_000)
+        : undefined;
+    renewTimer?.unref();
     try {
       const snapshot = claim.executionSnapshot;
       if (!snapshot) throw new Error("PUBLICATION_EXECUTION_SNAPSHOT_MISSING");
+
+      if (snapshot.executionEnvironment?.kind === "ssh-target") {
+        const binding = snapshot.executionEnvironment;
+        const sshExecutor =
+          dependencies.createSshExecutor?.(binding) ?? resolveSshTargetExecutor(config, binding);
+        const auth = resolveHttpsPushAuth(snapshot.credentialRef);
+
+        if (claim.operation === "prepare") {
+          const approvedPaths = [
+            ...snapshot.approvedChangeSummary.changedFiles,
+            ...snapshot.approvedChangeSummary.addedFiles,
+            ...snapshot.approvedChangeSummary.deletedFiles,
+          ];
+          const prepared = await sshExecutor.preparePublication(binding, {
+            workspaceKey: binding.workspaceKey,
+            repositoryPath: ".",
+            baseCommit: claim.baseCommit,
+            branchName: claim.branchName,
+            commitMessage: claim.commitMessage,
+            authorName: claim.commitAuthorName,
+            authorEmail: claim.commitAuthorEmail,
+            commitTimestamp: claim.commitTimestamp,
+            approvedPaths,
+            expectedSummary: snapshot.approvedChangeSummary,
+            ...(snapshot.initialDirtyDigests ? { initialDirtyDigests: snapshot.initialDirtyDigests } : {}),
+          });
+          await client.completePublicationOperation(claim, {
+            success: true,
+            commitSha: prepared.commitSha,
+            treeSha: prepared.treeSha,
+            artifactRef: "publication:" + claim.publicationId,
+            pushRefspec: prepared.commitSha + ":refs/heads/" + claim.branchName,
+          });
+          return true;
+        }
+
+        if (claim.operation === "reconcile") {
+          if (!claim.commitSha) throw new Error("PUBLICATION_ARTIFACT_NOT_PREPARED");
+          const targetRef = "refs/heads/" + claim.branchName;
+          const reconciled = await sshExecutor.reconcilePublication(binding, {
+            workspaceKey: binding.workspaceKey,
+            repositoryPath: ".",
+            remoteUrl: snapshot.repositoryUrl,
+            targetRef,
+            expectedCommitSha: claim.commitSha,
+            ...auth,
+          });
+          if (reconciled.state === "matched") {
+            await client.completePublicationOperation(claim, {
+              success: true,
+              remoteCommitSha: reconciled.remoteCommitSha ?? claim.commitSha,
+              remoteRef: targetRef,
+            });
+          } else if (reconciled.state === "missing") {
+            await client.completePublicationOperation(claim, {
+              success: true,
+              remoteRef: targetRef,
+            });
+          } else if (reconciled.state === "conflict") {
+            await client.completePublicationOperation(claim, {
+              success: true,
+              remoteCommitSha: reconciled.remoteCommitSha ?? "conflict",
+              remoteRef: targetRef,
+            });
+          } else {
+            await client.completePublicationOperation(claim, {
+              success: false,
+              errorCode: reconciled.errorCode ?? "REMOTE_UNREACHABLE",
+            });
+          }
+          return true;
+        }
+
+        if (!claim.commitSha || !claim.pushRefspec) throw new Error("PUBLICATION_ARTIFACT_NOT_PREPARED");
+        const pushed = await sshExecutor.pushPublication(binding, {
+          workspaceKey: binding.workspaceKey,
+          repositoryPath: ".",
+          remoteUrl: snapshot.repositoryUrl,
+          commitSha: claim.commitSha,
+          pushRefspec: claim.pushRefspec,
+          ...auth,
+        });
+        await client.completePublicationOperation(claim, {
+          success: true,
+          remoteCommitSha: pushed.remoteCommitSha,
+          remoteRef: pushed.remoteRef,
+        });
+        return true;
+      }
+
       assertWorkspaceProcessIdentity(
         {
           permissionModel: snapshot.workspacePermissionModel,
@@ -261,6 +544,8 @@ export function createExpertWorkerRuntime(
       const errorCode = /^[A-Z][A-Z0-9_]{0,79}$/.test(raw) ? raw : "PUBLICATION_OPERATION_FAILED";
       await client.completePublicationOperation(claim, { success: false, errorCode });
       return true;
+    } finally {
+      if (renewTimer) clearInterval(renewTimer);
     }
   };
 
@@ -300,6 +585,7 @@ export function createExpertWorkerRuntime(
   return {
     runOnce: async () => {
       const now = Date.now();
+      await syncSshTargetsIfNeeded();
       if (environmentGc && now - lastEnvironmentGcAt >= environmentGcIntervalMs) {
         lastEnvironmentGcAt = now;
         try {
@@ -317,7 +603,38 @@ export function createExpertWorkerRuntime(
       if (client.claimWorkspaceCleanup && client.completeWorkspaceCleanup) {
         const cleanup = await client.claimWorkspaceCleanup(config.workerId);
         if (cleanup) {
+          const cleanupRenew =
+            client.renewOperationLease && cleanup.targetRef && cleanup.targetFencing
+              ? setInterval(() => {
+                  void client
+                    .renewOperationLease?.({
+                      workerId: config.workerId,
+                      operationKind: "workspace_cleanup",
+                      operationId: cleanup.workspaceId,
+                      operationFencing: cleanup.fencing,
+                      targetRef: cleanup.targetRef!,
+                      targetFencing: cleanup.targetFencing!,
+                      scope: cleanup.scope ?? "workspace",
+                      ...(cleanup.runId ? { runId: cleanup.runId } : {}),
+                    })
+                    .catch(() => {});
+                }, 10_000)
+              : undefined;
+          cleanupRenew?.unref();
           try {
+            if (cleanup.executionEnvironment?.kind === "ssh-target") {
+              const binding = cleanup.executionEnvironment;
+              const sshExecutor =
+                dependencies.createSshExecutor?.(binding) ?? resolveSshTargetExecutor(config, binding);
+              await sshExecutor.cleanupWorkspace({
+                binding,
+                scope: cleanup.scope ?? "workspace",
+                ...(cleanup.runId ? { runId: cleanup.runId } : {}),
+                removeWorkspace: false,
+              });
+              await client.completeWorkspaceCleanup(cleanup, true);
+              return true;
+            }
             if (cleanup.removeWorkspace) {
               assertWorkspaceProcessIdentity(
                 {
@@ -344,6 +661,8 @@ export function createExpertWorkerRuntime(
             const raw = error instanceof Error ? error.message : "WORKSPACE_CLEANUP_FAILED";
             const code = /^[A-Z][A-Z0-9_]{0,79}$/.test(raw) ? raw : "WORKSPACE_CLEANUP_FAILED";
             await client.completeWorkspaceCleanup(cleanup, false, code);
+          } finally {
+            if (cleanupRenew) clearInterval(cleanupRenew);
           }
           return true;
         }
@@ -354,6 +673,423 @@ export function createExpertWorkerRuntime(
         config.capability,
         async (claim, signal, modelAttempt = 1) => {
           modelAttemptSequenceOffset = (modelAttempt - 1) * 1_000_000;
+          if (claim.executionEnvironment?.kind === "ssh-target") {
+            const binding = claim.executionEnvironment;
+            const target = (config.sshTargets ?? []).find((item) => item.targetRef === binding.targetRef);
+            if (!target && !dependencies.createSshExecutor) {
+              throw new Error(`SSH_TARGET_NOT_CONFIGURED: ${binding.targetRef}`);
+            }
+            const sshExecutor =
+              dependencies.createSshExecutor?.(binding) ?? resolveSshTargetExecutor(config, binding);
+            const base = await sshExecutor.prepareWorkspace(binding, claim.runId);
+            if (claim.workspaceKey) {
+              const workspacePermissionModel = claim.workspacePermissionModel ?? "shared-gid-v1";
+              const workspaceOwnerUid = claim.workspaceOwnerUid ?? workerIdentity.uid;
+              const workspaceOwnerGid = claim.workspaceOwnerGid ?? workerIdentity.gid;
+              await onStage(
+                claim,
+                "workspace.ready",
+                JSON.stringify({
+                  workspaceKey: claim.workspaceKey,
+                  path: base.workspacePath,
+                  commitSha: base.baseCommit,
+                  permissionModel: workspacePermissionModel,
+                  ...(workspacePermissionModel === "single-uid-v2"
+                    ? { ownerUid: workspaceOwnerUid, ownerGid: workspaceOwnerGid }
+                    : { ownerUid: null, ownerGid: null }),
+                }),
+              );
+            }
+            if (client.freezeWorkspaceBase && claim.workspaceKey) {
+              try {
+                await client.freezeWorkspaceBase({
+                  workerId: config.workerId,
+                  workspaceKey: claim.workspaceKey,
+                  runId: claim.runId,
+                  fencing: claim.fencing,
+                  ...(claim.targetRef ? { targetRef: claim.targetRef } : {}),
+                  ...(claim.targetFencing ? { targetFencing: claim.targetFencing } : {}),
+                  repositoryIdentity: base.repositoryIdentity,
+                  baseCommit: base.baseCommit,
+                  branch: base.branch,
+                  detached: base.detached,
+                  initialSummaryJson: JSON.stringify({
+                    ...base.initialSummary,
+                    ...(base.initialDirtyDigests && Object.keys(base.initialDirtyDigests).length > 0
+                      ? { initialDirtyDigests: base.initialDirtyDigests }
+                      : {}),
+                  }),
+                });
+              } catch {
+                /* Best-effort freeze if workspace row isn't created yet. */
+              }
+            }
+            const envVars = buildTargetEnvVars(target ?? ({
+              targetRef: binding.targetRef,
+              host: "remote",
+              port: 22,
+              user: "worker",
+              privateKeyPath: "/dev/null",
+              knownHostsPath: "/dev/null",
+              workspacePath: base.workspacePath,
+              repositoryPath: ".",
+              stateDir: "/tmp/team-skill-hub-remote",
+              commands: [],
+              allowRoot: false,
+            }), claim.runId, binding.workspaceKey);
+
+            if (claim.executionKind === "verification" && target) {
+              const summary = await sshExecutor.collectChangeSummary(binding, base.baseCommit);
+              const subjectRevision =
+                summary.diffStat.filesChanged > 0 ? `workspace:${summary.contentRevision}` : base.baseCommit;
+              const verificationResults: VerificationEvidenceResult[] = [];
+              const steps = claim.validationSnapshot ?? [];
+              const validationPolicyHash = createHash("sha256")
+                .update(JSON.stringify(steps))
+                .digest("hex")
+                .slice(0, 16);
+              const verifierIdentity = `team-skill-hub-worker@1|policy:${validationPolicyHash}`;
+              for (const step of steps) {
+                const resolved = resolveWorkerTargetCommand(target, step);
+                const execRes = await sshExecutor.exec(binding, {
+                  cwd: resolved.cwd,
+                  argv: resolved.argv,
+                  env: envVars,
+                  timeoutMs: resolved.timeoutMs,
+                  signal,
+                  runId: claim.runId,
+                });
+                const passed = execRes.exitCode === 0 && !execRes.timedOut && !execRes.cancelled;
+                const tail = sanitizeVerificationOutputTail(
+                  [execRes.stdout, execRes.stderr].filter(Boolean).join("\n"),
+                );
+                verificationResults.push(
+                  buildSshVerificationEvidence({
+                    step,
+                    status: passed ? "passed" : "failed",
+                    exitCode: execRes.exitCode,
+                    durationMs: execRes.durationMs,
+                    errorCode: execRes.timedOut
+                      ? "VERIFICATION_TIMEOUT"
+                      : execRes.cancelled
+                        ? "VERIFICATION_CANCELLED"
+                        : passed
+                          ? null
+                          : "VERIFICATION_FAILED",
+                    outputTail: tail,
+                    binding,
+                    subjectRevision,
+                    verifierIdentity,
+                  }),
+                );
+              }
+              const allPassed = verificationResults.every((r) => r.status === "passed");
+              removeRecoveryRecord(config.repositoryRoot, binding.targetRef, binding.workspaceKey, claim.runId);
+              return {
+                result: allPassed
+                  ? `SSH verification passed (${verificationResults.length} step(s))`
+                  : `SSH verification failed`,
+                source: {
+                  repositoryUrl: base.repositoryIdentity,
+                  repositoryBranch: base.branch,
+                  commitSha: base.baseCommit,
+                },
+                verificationResults,
+                workspaceChangeSummary: summary,
+                ...(claim.runtimeSessionId ? { runtimeSessionId: claim.runtimeSessionId } : {}),
+              };
+            }
+
+            const prepareRemoteClaudeSecrets = async (): Promise<{
+              isolatedHome: string;
+              envSetupCommand: string;
+              cleanup: () => Promise<boolean>;
+            }> => {
+              const lines: string[] = [];
+              const isolatedHome = `${envVars.SKILLHUB_TMP_DIR}/home`;
+              lines.push(`mkdir -p ${shellQuote(isolatedHome)} && chmod 700 ${shellQuote(isolatedHome)}`);
+              lines.push(`export HOME=${shellQuote(isolatedHome)}`);
+              if (claim.modelConfig?.baseUrl) {
+                lines.push(`export ANTHROPIC_BASE_URL=${shellQuote(claim.modelConfig.baseUrl.replace(/\/v1\/?$/, ""))}`);
+              }
+              const allowed = new Set(claim.modelConfig?.allowedEnvNames ?? config.modelEnvNames);
+              const emitted = new Set<string>();
+              const addSecretEnv = (name: string) => {
+                if (emitted.has(name) || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return;
+                const val = process.env[name];
+                if (val && val.trim()) {
+                  lines.push(`export ${name}=${shellQuote(val)}`);
+                  emitted.add(name);
+                }
+              };
+              for (const name of allowed) addSecretEnv(name);
+              const credRef = claim.modelConfig?.credentialRef;
+              if (credRef) {
+                const envName = config.modelCredentialEnvNames[credRef];
+                if (envName) addSecretEnv(envName);
+              }
+              // Write secrets strictly via stdin to a 0600 file on remote host (never in argv/ps)
+              const secretEnvPath = await sshExecutor.writeIsolatedSecret(
+                binding,
+                claim.runId,
+                "model.env",
+                lines.join("\n") + "\n",
+              );
+              const baseSetup = target?.envSetupCommand ? `${target.envSetupCommand}; ` : "";
+              const trapSetup = `trap 'rm -f ${shellQuote(secretEnvPath)}' EXIT; source ${shellQuote(secretEnvPath)}`;
+              return {
+                isolatedHome,
+                envSetupCommand: `${baseSetup}${trapSetup}`,
+                cleanup: async () => {
+                  try {
+                    await sshExecutor.removeIsolatedFile(secretEnvPath);
+                    return true;
+                  } catch {
+                    return false;
+                  }
+                },
+              };
+            };
+
+            const prepareRemoteMcp = async (claudeArgs: string[]): Promise<() => Promise<boolean>> => {
+              const mcp = claim.deploymentSnapshot?.mcp;
+              if (!mcp) return async () => true;
+              const url = mcp.urlOverride ?? config.mcpDefaultUrl;
+              const credFile = config.mcpCredentialFiles?.[mcp.credentialRef];
+              if (!url || !credFile) return async () => true;
+              let token = "";
+              try {
+                token = readFileSync(credFile, "utf8").trim();
+              } catch {
+                return async () => true;
+              }
+              if (!token) return async () => true;
+              const mcpPayload = JSON.stringify({
+                mcpServers: {
+                  skillhub: {
+                    type: "http",
+                    url,
+                    headers: {
+                      Authorization: `Bearer ${token}`,
+                      ...(claim.collaborationToken ? { "x-skill-hub-execution-token": claim.collaborationToken } : {}),
+                    },
+                  },
+                },
+              });
+              const remoteMcpPath = await sshExecutor.writeIsolatedSecret(binding, claim.runId, "mcp.json", mcpPayload);
+              const mcpTools = (mcp.allowedTools ?? []).map((t) => `mcp__skillhub__${t}`).join(",");
+              const toolIdx = claudeArgs.indexOf("--tools");
+              if (toolIdx >= 0 && mcpTools) {
+                claudeArgs[toolIdx + 1] = `${claudeArgs[toolIdx + 1]},${mcpTools}`;
+              }
+              const sepIdx = claudeArgs.indexOf("--");
+              if (sepIdx >= 0) {
+                claudeArgs.splice(sepIdx, 0, "--mcp-config", remoteMcpPath, "--strict-mcp-config");
+              }
+              return async () => {
+                try {
+                  await sshExecutor.removeIsolatedFile(remoteMcpPath);
+                  return true;
+                } catch {
+                  return false;
+                }
+              };
+            };
+
+            const runSshClaudeStreaming = async (
+              claudeBin: string,
+              claudeArgs: string[],
+              envSetupCommand: string,
+            ): Promise<{ result: string; runtimeSessionId?: string }> => {
+              const collector = new StreamResultCollector("claude");
+              let sequence = 0;
+              let structuredErrorCode: string | undefined;
+              const pendingActivities: Promise<void>[] = [];
+              const reader = new JsonlReader((event) => {
+                collector.accept(event);
+                if (!structuredErrorCode) {
+                  structuredErrorCode = classifyModelFailureEvent(event) ?? undefined;
+                }
+                for (const activity of mapExecutionActivity("claude", event)) {
+                  const seq = ++sequence;
+                  const p = onActivity(claim, activity.kind, seq, activity.tool, activity.count, activity.details).catch(
+                    () => {},
+                  );
+                  pendingActivities.push(p);
+                }
+              });
+              let streamParseError: unknown;
+              const execRes = await sshExecutor.exec(binding, {
+                cwd: base.workspacePath,
+                argv: [claudeBin, ...claudeArgs],
+                env: envVars,
+                envSetupCommand,
+                timeoutMs: config.taskTimeoutMs,
+                signal,
+                runId: claim.runId,
+                onStdout: (chunk) => {
+                  if (streamParseError) return;
+                  try {
+                    reader.push(Buffer.from(chunk, "utf8"));
+                  } catch (err) {
+                    streamParseError = err;
+                  }
+                },
+              });
+              await Promise.allSettled(pendingActivities);
+              if (execRes.timedOut) throw new Error("EXECUTOR_TIMEOUT");
+              if (execRes.cancelled) throw new Error("EXECUTOR_CANCELLED");
+              if (execRes.exitCode !== 0) {
+                throw new Error(structuredErrorCode ?? `CLAUDE_EXECUTION_FAILED: exit=${execRes.exitCode}`);
+              }
+              if (streamParseError) throw streamParseError;
+              reader.finish();
+              const parsedResult = collector.result();
+              const observedSessionId = collector.sessionId();
+              if (claim.runtimeSessionId && observedSessionId && claim.runtimeSessionId !== observedSessionId) {
+                throw new Error("RUNTIME_SESSION_MISMATCH");
+              }
+              return {
+                result: parsedResult,
+                ...(observedSessionId ? { runtimeSessionId: observedSessionId } : {}),
+              };
+            };
+
+            const sessionRole: "developer" | "reviewer" =
+              claim.sessionRole ?? (claim.executionWorkspaceAccess === "read-only" ? "reviewer" : "developer");
+            const sessionGeneration = claim.sessionGeneration ?? 1;
+
+            if (claim.executionWorkspaceAccess === "read-only" && target) {
+              const transport = new SshCommandTransport(target);
+              const before = await captureReadOnlySnapshot(sshExecutor, transport, binding, base.repositoryPath);
+              const claudeBin = target.cliPaths?.claude ?? "claude";
+              const model = claim.modelConfig?.model ?? config.claudeModel ?? "sonnet";
+              // Reviewer ALWAYS runs without session persistence and never touches developer checkpoints (T24)
+              const claudeArgs = buildClaudeArgs(
+                claim.problem,
+                model,
+                true,
+                config.claudeMaxTurns ?? 100,
+                "read-only",
+              );
+              let cleanupMcp: () => Promise<boolean> = async () => true;
+              let claudeSecretsCleanup: () => Promise<boolean> = async () => true;
+              let cancelUnconfirmed = false;
+              try {
+                cleanupMcp = await prepareRemoteMcp(claudeArgs);
+                const claudeSecrets = await prepareRemoteClaudeSecrets();
+                claudeSecretsCleanup = claudeSecrets.cleanup;
+                const streamed = await runSshClaudeStreaming(claudeBin, claudeArgs, claudeSecrets.envSetupCommand);
+                const after = await captureReadOnlySnapshot(sshExecutor, transport, binding, base.repositoryPath);
+                assertReadOnlyUnchanged(before, after);
+                return {
+                  result: streamed.result,
+                  source: {
+                    repositoryUrl: base.repositoryIdentity,
+                    repositoryBranch: base.branch,
+                    commitSha: base.baseCommit,
+                  },
+                  workspaceChangeSummary: after.changeSummary,
+                  ...(streamed.runtimeSessionId ? { runtimeSessionId: streamed.runtimeSessionId } : {}),
+                };
+              } catch (err) {
+                if (err instanceof Error && err.message === "REMOTE_CANCEL_UNCONFIRMED") {
+                  cancelUnconfirmed = true;
+                }
+                throw err;
+              } finally {
+                const mcpCleaned = await cleanupMcp();
+                const secretsCleaned = await claudeSecretsCleanup();
+                if (!cancelUnconfirmed && mcpCleaned && secretsCleaned) {
+                  removeRecoveryRecord(config.repositoryRoot, binding.targetRef, binding.workspaceKey, claim.runId);
+                }
+              }
+            }
+
+            if (claim.executionKind === "agent" && target) {
+              const claudeBin = target.cliPaths?.claude ?? "claude";
+              const model = claim.modelConfig?.model ?? config.claudeModel ?? "sonnet";
+              const shouldPersistSession = Boolean(claim.workspaceKey) && sessionRole === "developer";
+              const isolatedHome = `${envVars.SKILLHUB_TMP_DIR}/home`;
+              const claudeArgs = buildClaudeArgs(
+                claim.problem,
+                model,
+                true,
+                config.claudeMaxTurns ?? 100,
+                "workspace-write",
+                shouldPersistSession
+                  ? { persist: true, ...(claim.runtimeSessionId ? { resumeId: claim.runtimeSessionId } : {}) }
+                  : undefined,
+              );
+              let cleanupMcp: () => Promise<boolean> = async () => true;
+              let claudeSecretsCleanup: () => Promise<boolean> = async () => true;
+              let cancelUnconfirmed = false;
+              try {
+                if (shouldPersistSession && claim.runtimeSessionId) {
+                  await sshExecutor.restoreSessionCheckpoint(binding, {
+                    role: "developer",
+                    taskId: claim.taskId,
+                    sessionGeneration,
+                    expectedSessionId: claim.runtimeSessionId,
+                    isolatedHome,
+                  });
+                }
+                cleanupMcp = await prepareRemoteMcp(claudeArgs);
+                const claudeSecrets = await prepareRemoteClaudeSecrets();
+                claudeSecretsCleanup = claudeSecrets.cleanup;
+                const streamed = await runSshClaudeStreaming(claudeBin, claudeArgs, claudeSecrets.envSetupCommand);
+                if (shouldPersistSession && streamed.runtimeSessionId) {
+                  await sshExecutor.saveSessionCheckpoint(binding, {
+                    role: "developer",
+                    taskId: claim.taskId,
+                    sessionGeneration,
+                    sessionId: streamed.runtimeSessionId,
+                    runId: claim.runId,
+                    isolatedHome,
+                  });
+                }
+                const summary = await sshExecutor.collectChangeSummary(binding, base.baseCommit);
+                return {
+                  result: streamed.result,
+                  source: {
+                    repositoryUrl: base.repositoryIdentity,
+                    repositoryBranch: base.branch,
+                    commitSha: base.baseCommit,
+                  },
+                  workspaceChangeSummary: summary,
+                  ...(streamed.runtimeSessionId
+                    ? { runtimeSessionId: streamed.runtimeSessionId }
+                    : claim.runtimeSessionId
+                      ? { runtimeSessionId: claim.runtimeSessionId }
+                      : {}),
+                };
+              } catch (err) {
+                if (err instanceof Error && err.message === "REMOTE_CANCEL_UNCONFIRMED") {
+                  cancelUnconfirmed = true;
+                }
+                throw err;
+              } finally {
+                const mcpCleaned = await cleanupMcp();
+                const secretsCleaned = await claudeSecretsCleanup();
+                if (!cancelUnconfirmed && mcpCleaned && secretsCleaned) {
+                  removeRecoveryRecord(config.repositoryRoot, binding.targetRef, binding.workspaceKey, claim.runId);
+                }
+              }
+            }
+
+            const summary = await sshExecutor.collectChangeSummary(binding, base.baseCommit);
+            removeRecoveryRecord(config.repositoryRoot, binding.targetRef, binding.workspaceKey, claim.runId);
+            return {
+              result: `SSH target ${binding.targetRef} prepared at ${base.baseCommit}`,
+              source: {
+                repositoryUrl: base.repositoryIdentity,
+                repositoryBranch: base.branch,
+                commitSha: base.baseCommit,
+              },
+              workspaceChangeSummary: summary,
+              ...(claim.runtimeSessionId ? { runtimeSessionId: claim.runtimeSessionId } : {}),
+            };
+          }
           return executor(claim, signal);
         },
         {

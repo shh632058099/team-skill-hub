@@ -368,6 +368,14 @@ export async function startServer(
       tasks,
       externalActions.listPolicies(),
       createWorkDagOrganizationPolicyProviderFromEnv(process.env),
+      (targetRef: string) => {
+        const reg = new PersistentWorkerRegistry(registryDb);
+        try {
+          return reg.findTargetOwner(targetRef, Date.now());
+        } finally {
+          reg.close();
+        }
+      },
     );
     const dagPlannerFactory = runtimeOverrides.workDagPlanner
       ? null
@@ -2610,6 +2618,15 @@ export async function startServer(
             credentialRef: z.string().optional(),
             allowedEnvNames: z.array(z.string()).min(1),
           }),
+          environment: z
+            .union([
+              z.object({ kind: z.literal("ephemeral-docker") }),
+              z.object({
+                kind: z.literal("ssh-target"),
+                targetRef: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/),
+              }),
+            ])
+            .optional(),
         })
         .optional(),
       mcp: z
@@ -2857,6 +2874,67 @@ export async function startServer(
       return expertAdminError(error, reply);
     }
   });
+  app.get("/admin/api/expert-config/ssh-targets", async (request, reply) => {
+    if (!hasAdminAccess(request)) {
+      reply.code(403);
+      return { error: "admin API access denied" };
+    }
+    try {
+      const configuredTimeout = Number(process.env.EXPERT_WORKER_HEARTBEAT_TIMEOUT_MS ?? 45_000);
+      const heartbeatTimeoutMs =
+        Number.isSafeInteger(configuredTimeout) && configuredTimeout >= 5_000 && configuredTimeout <= 300_000
+          ? configuredTimeout
+          : 45_000;
+      const now = Date.now();
+      const targets = withWorkerRegistry((registry) => {
+        const workers = registry.list(now, heartbeatTimeoutMs).filter((w) => w.status === "active");
+        const byRef = new Map<
+          string,
+          Array<{
+            workerId: string;
+            online: boolean;
+            summary: NonNullable<(typeof workers)[number]["targetCapabilities"]>[number];
+          }>
+        >();
+        for (const w of workers) {
+          const online = w.connectionStatus === "online";
+          for (const summary of w.targetCapabilities ?? []) {
+            const list = byRef.get(summary.targetRef) ?? [];
+            list.push({ workerId: w.id, online, summary });
+            byRef.set(summary.targetRef, list);
+          }
+        }
+        return [...byRef.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([targetRef, owners]) => {
+            if (owners.length > 1) {
+              return {
+                targetRef,
+                status: "conflict" as const,
+                ownerWorkerIds: owners.map((o) => o.workerId),
+                blockedReason: `TARGET_REF_CONFLICT: claimed by ${owners.map((o) => o.workerId).join(", ")}`,
+              };
+            }
+            const only = owners[0]!;
+            return {
+              targetRef,
+              ownerWorkerId: only.workerId,
+              workerOnline: only.online,
+              status: !only.online ? ("offline" as const) : only.summary.status,
+              targetConfigRevision: only.summary.targetConfigRevision,
+              clis: only.summary.clis,
+              stages: only.summary.stages,
+              updatedAt: only.summary.updatedAt,
+              ...(only.summary.blockedReason ? { blockedReason: only.summary.blockedReason } : {}),
+              ...(!only.online ? { blockedReason: `WORKER_OFFLINE: ${only.workerId}` } : {}),
+            };
+          });
+      });
+      return { targets };
+    } catch (error) {
+      return workerAdminError(error, reply);
+    }
+  });
   app.post<{ Body: ExpertDeploymentRecord }>("/admin/api/expert-config/deployments", async (request, reply) => {
     if (!hasAdminAccess(request)) {
       reply.code(403);
@@ -2888,9 +2966,21 @@ export async function startServer(
         reply.code(409);
         return { error: "EXPERT_DEPLOYMENT_ALREADY_EXISTS" };
       }
+      let sshTargetStatus: ReturnType<PersistentWorkerRegistry["findTargetOwner"]> | undefined;
+      if (parsed.data.executor?.environment?.kind === "ssh-target") {
+        const targetRef = parsed.data.executor.environment.targetRef;
+        sshTargetStatus = withWorkerRegistry((reg) => reg.findTargetOwner(targetRef, Date.now()));
+        if (sshTargetStatus.status === "conflict") {
+          reply.code(409);
+          return { error: "SSH_TARGET_CONFLICT", workerIds: sshTargetStatus.workerIds };
+        }
+      }
       withExpertStore((store) => store.putDeployment(parsed.data));
       reply.code(201);
-      return { deployment: withExpertStore((store) => store.getDeployment(parsed.data.id)) };
+      return {
+        deployment: withExpertStore((store) => store.getDeployment(parsed.data.id)),
+        ...(sshTargetStatus ? { sshTargetStatus } : {}),
+      };
     } catch (error) {
       return expertAdminError(error, reply);
     }
@@ -2917,11 +3007,23 @@ export async function startServer(
         return { error: "EXPERT_MCP_TOOL_NOT_AVAILABLE", unavailableTools: mcpValidation };
       }
       try {
+        let sshTargetStatus: ReturnType<PersistentWorkerRegistry["findTargetOwner"]> | undefined;
+        if (parsed.data.executor?.environment?.kind === "ssh-target") {
+          const targetRef = parsed.data.executor.environment.targetRef;
+          sshTargetStatus = withWorkerRegistry((reg) => reg.findTargetOwner(targetRef, Date.now()));
+          if (sshTargetStatus.status === "conflict") {
+            reply.code(409);
+            return { error: "SSH_TARGET_CONFLICT", workerIds: sshTargetStatus.workerIds };
+          }
+        }
         withExpertStore((store) => {
           store.getDeployment(request.params.id);
           store.putDeployment(parsed.data);
         });
-        return { deployment: withExpertStore((store) => store.getDeployment(request.params.id)) };
+        return {
+          deployment: withExpertStore((store) => store.getDeployment(request.params.id)),
+          ...(sshTargetStatus ? { sshTargetStatus } : {}),
+        };
       } catch (error) {
         return expertAdminError(error, reply);
       }

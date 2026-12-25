@@ -30,6 +30,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { validatePlannerGuidanceSelection, type PlannerGuidanceMetadata } from "./work-dag-playbooks.js";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
+import { ExecutionTargetLeaseStore } from "./execution-target-lease.js";
+import type { WorkspaceExecutionBinding } from "./ssh-target-config.js";
 import {
   normalizeExecutionEnvironmentBinding,
   normalizeVerificationPolicy,
@@ -371,6 +373,15 @@ export interface WorkspaceCleanupClaim {
   ownerGid: number | null;
   fencing: number;
   removeWorkspace: boolean;
+  executionEnvironment?: WorkspaceExecutionBinding | null;
+  scope?: "workspace" | "run";
+  runId?: string | null;
+  operationId?: string | null;
+  managedTempDir?: string | null;
+  targetRef?: string | null;
+  targetFencing?: number | null;
+  targetLeaseUntil?: number | null;
+  leaseUntil?: number | null;
 }
 
 export interface WorkEvidenceRecord {
@@ -1285,6 +1296,8 @@ export class WorkOrchestrationStore {
       ["environment_lease_run_id", "TEXT"],
       ["environment_lease_task_fencing", "INTEGER"],
       ["environment_lease_until", "INTEGER"],
+      ["execution_environment_json", "TEXT"],
+      ["base_commit_frozen_json", "TEXT"],
     ] as const) {
       if (!workspaceEnvironmentColumns.has(name)) {
         this.db.exec("ALTER TABLE work_workspaces ADD COLUMN " + name + " " + type);
@@ -1661,6 +1674,256 @@ export class WorkOrchestrationStore {
         "ALTER TABLE work_workspace_cleanup_requests ADD COLUMN remove_workspace INTEGER NOT NULL DEFAULT 1",
       );
     }
+    this.db.exec(
+      [
+        "CREATE TABLE IF NOT EXISTS work_run_cleanup_requests (",
+        " workspace_id TEXT NOT NULL REFERENCES work_workspaces(workspace_id) ON DELETE CASCADE,",
+        " run_id TEXT NOT NULL,",
+        " workspace_key TEXT NOT NULL,",
+        " owner_worker_id TEXT NOT NULL,",
+        " operation_kind TEXT NOT NULL DEFAULT 'task',",
+        " operation_id TEXT,",
+        " managed_temp_dir TEXT,",
+        " execution_environment_json TEXT,",
+        " status TEXT NOT NULL CHECK(status IN ('active','pending','running','succeeded','failed')),",
+        " lease_until INTEGER,",
+        " fencing INTEGER NOT NULL DEFAULT 0,",
+        " error_code TEXT,",
+        " created_at INTEGER NOT NULL,",
+        " updated_at INTEGER NOT NULL,",
+        " PRIMARY KEY(workspace_id, run_id)",
+        ");",
+        "CREATE INDEX IF NOT EXISTS idx_run_cleanup_claim ON work_run_cleanup_requests(owner_worker_id,status,lease_until);",
+      ].join("\n"),
+    );
+    new ExecutionTargetLeaseStore(this.db);
+  }
+
+  getExecutionTargetLeaseStore(): ExecutionTargetLeaseStore {
+    return new ExecutionTargetLeaseStore(this.db);
+  }
+
+  getWorkspaceExecutionBinding(workspaceKey: string): WorkspaceExecutionBinding | null {
+    const row = this.db
+      .prepare("SELECT workspace_key, owner_worker_id, execution_environment_json FROM work_workspaces WHERE workspace_key = ?")
+      .get(workspaceKey) as
+      | { workspace_key: string; owner_worker_id: string | null; execution_environment_json: string | null }
+      | undefined;
+    if (!row || !row.execution_environment_json) return null;
+    try {
+      const parsed = JSON.parse(row.execution_environment_json) as WorkspaceExecutionBinding;
+      if (parsed.workspaceKey !== row.workspace_key) return null;
+      return parsed;
+    } catch {
+      throw new Error("WORKSPACE_EXECUTION_BINDING_INVALID");
+    }
+  }
+
+  setWorkspaceExecutionBinding(binding: WorkspaceExecutionBinding): void {
+    const existing = this.db
+      .prepare("SELECT execution_environment_json FROM work_workspaces WHERE workspace_key = ?")
+      .get(binding.workspaceKey) as { execution_environment_json: string | null } | undefined;
+    if (!existing) throw new Error("WORKSPACE_NOT_FOUND");
+    if (existing.execution_environment_json) {
+      const current = JSON.parse(existing.execution_environment_json) as WorkspaceExecutionBinding;
+      if (JSON.stringify(current) !== JSON.stringify(binding)) {
+        throw new Error("WORKSPACE_EXECUTION_BINDING_CONFLICT");
+      }
+      return;
+    }
+    this.db
+      .prepare("UPDATE work_workspaces SET execution_environment_json = ?, owner_worker_id = COALESCE(owner_worker_id, ?) WHERE workspace_key = ?")
+      .run(JSON.stringify(binding), binding.ownerWorkerId, binding.workspaceKey);
+  }
+
+  freezeWorkspaceBase(input: {
+    workspaceKey: string;
+    ownerWorkerId: string;
+    runId: string;
+    repositoryIdentity: string;
+    baseCommit: string;
+    branch: string;
+    detached: boolean;
+    initialSummaryJson: string;
+    now?: number;
+  }): { alreadyFrozen: boolean; baseCommit: string; branch: string; detached: boolean; initialSummaryJson: string } {
+    const now = input.now ?? Date.now();
+    if (!/^[a-f0-9]{40,64}$/i.test(input.baseCommit)) {
+      throw new Error("INVALID_BASE_COMMIT");
+    }
+    const row = this.db
+      .prepare("SELECT owner_worker_id, base_commit, base_commit_frozen_json FROM work_workspaces WHERE workspace_key = ?")
+      .get(input.workspaceKey) as
+      | { owner_worker_id: string | null; base_commit: string | null; base_commit_frozen_json: string | null }
+      | undefined;
+    if (!row) throw new Error("WORKSPACE_NOT_FOUND");
+    if (row.owner_worker_id && row.owner_worker_id !== input.ownerWorkerId) {
+      throw new Error("WORKSPACE_OWNER_MISMATCH");
+    }
+    if (row.base_commit_frozen_json) {
+      const frozen = JSON.parse(row.base_commit_frozen_json) as {
+        baseCommit: string;
+        branch: string;
+        detached: boolean;
+        repositoryIdentity: string;
+        initialSummaryJson: string;
+        runId: string;
+      };
+      if (
+        frozen.baseCommit.toLowerCase() !== input.baseCommit.toLowerCase() ||
+        frozen.repositoryIdentity !== input.repositoryIdentity
+      ) {
+        throw new Error("WORKSPACE_BASE_CONFLICT");
+      }
+      return {
+        alreadyFrozen: true,
+        baseCommit: frozen.baseCommit,
+        branch: frozen.branch,
+        detached: frozen.detached,
+        initialSummaryJson: frozen.initialSummaryJson,
+      };
+    }
+    const record = {
+      repositoryIdentity: input.repositoryIdentity,
+      baseCommit: input.baseCommit,
+      branch: input.branch,
+      detached: input.detached,
+      initialSummaryJson: input.initialSummaryJson,
+      runId: input.runId,
+      frozenAt: now,
+    };
+    const result = this.db
+      .prepare(
+        `UPDATE work_workspaces
+         SET base_commit = COALESCE(base_commit, ?),
+             branch = COALESCE(branch, ?),
+             base_commit_frozen_json = ?,
+             last_used_at = ?
+         WHERE workspace_key = ? AND base_commit_frozen_json IS NULL`,
+      )
+      .run(input.baseCommit, input.branch, JSON.stringify(record), now, input.workspaceKey);
+    if (result.changes === 0) {
+      return this.freezeWorkspaceBase(input);
+    }
+    return {
+      alreadyFrozen: false,
+      baseCommit: input.baseCommit,
+      branch: input.branch,
+      detached: input.detached,
+      initialSummaryJson: input.initialSummaryJson,
+    };
+  }
+
+  getWorkspaceBaseFreeze(workspaceKey: string): {
+    repositoryIdentity: string;
+    baseCommit: string;
+    branch: string;
+    detached: boolean;
+    initialSummaryJson: string;
+    runId: string;
+    frozenAt: number;
+  } | null {
+    const row = this.db
+      .prepare("SELECT base_commit_frozen_json FROM work_workspaces WHERE workspace_key = ?")
+      .get(workspaceKey) as { base_commit_frozen_json: string | null } | undefined;
+    if (!row?.base_commit_frozen_json) return null;
+    try {
+      return JSON.parse(row.base_commit_frozen_json) as {
+        repositoryIdentity: string;
+        baseCommit: string;
+        branch: string;
+        detached: boolean;
+        initialSummaryJson: string;
+        runId: string;
+        frozenAt: number;
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  registerRunCleanup(input: {
+    workspaceId: string;
+    workspaceKey: string;
+    runId: string;
+    ownerWorkerId: string;
+    operationKind?: string;
+    operationId?: string;
+    managedTempDir?: string;
+    executionEnvironment?: WorkspaceExecutionBinding;
+    now?: number;
+  }): void {
+    const now = input.now ?? Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO work_run_cleanup_requests
+           (workspace_id, run_id, workspace_key, owner_worker_id, operation_kind, operation_id, managed_temp_dir, execution_environment_json, status, fencing, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?)
+         ON CONFLICT(workspace_id, run_id) DO NOTHING`,
+      )
+      .run(
+        input.workspaceId,
+        input.runId,
+        input.workspaceKey,
+        input.ownerWorkerId,
+        input.operationKind ?? "task",
+        input.operationId ?? null,
+        input.managedTempDir ?? null,
+        input.executionEnvironment ? JSON.stringify(input.executionEnvironment) : null,
+        now,
+        now,
+      );
+  }
+
+  markRunCleanupStatus(input: {
+    workspaceId: string;
+    runId: string;
+    status: "pending" | "succeeded" | "failed";
+    errorCode?: string;
+    now?: number;
+  }): void {
+    const now = input.now ?? Date.now();
+    this.db
+      .prepare(
+        `UPDATE work_run_cleanup_requests
+         SET status = ?, error_code = ?, lease_until = NULL, updated_at = ?
+         WHERE workspace_id = ? AND run_id = ?`,
+      )
+      .run(input.status, input.errorCode ?? null, now, input.workspaceId, input.runId);
+  }
+
+  listPendingRunCleanups(ownerWorkerId: string, now = Date.now()): Array<{
+    workspaceId: string;
+    runId: string;
+    workspaceKey: string;
+    ownerWorkerId: string;
+    operationKind: string;
+    operationId: string | null;
+    managedTempDir: string | null;
+    executionEnvironmentJson: string | null;
+    status: string;
+    fencing: number;
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT workspace_id, run_id, workspace_key, owner_worker_id, operation_kind, operation_id, managed_temp_dir, execution_environment_json, status, fencing
+         FROM work_run_cleanup_requests
+         WHERE owner_worker_id = ? AND (status = 'pending' OR (status = 'running' AND lease_until <= ?))
+         ORDER BY updated_at ASC`,
+      )
+      .all(ownerWorkerId, now) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      workspaceId: String(r.workspace_id),
+      runId: String(r.run_id),
+      workspaceKey: String(r.workspace_key),
+      ownerWorkerId: String(r.owner_worker_id),
+      operationKind: String(r.operation_kind),
+      operationId: r.operation_id == null ? null : String(r.operation_id),
+      managedTempDir: r.managed_temp_dir == null ? null : String(r.managed_temp_dir),
+      executionEnvironmentJson: r.execution_environment_json == null ? null : String(r.execution_environment_json),
+      status: String(r.status),
+      fencing: Number(r.fencing),
+    }));
   }
 
   getSharedReviewerConfig(): SharedReviewerConfig {
@@ -3117,7 +3380,32 @@ export class WorkOrchestrationStore {
         result.push(workspace);
         continue;
       }
-      if (workspace.cleanupPolicy === "retain") {
+      const wsBinding = this.getWorkspaceExecutionBinding(workspace.workspaceKey);
+      const isSshWorkspace = wsBinding?.kind === "ssh-target";
+      if (isSshWorkspace) {
+        if (workspace.ownerWorkerId) {
+          this.db.exec("BEGIN IMMEDIATE");
+          try {
+            // SSH target workspaces NEVER delete user project directories (remove_workspace = 0 always)
+            this.db
+              .prepare(
+                "INSERT INTO work_workspace_cleanup_requests(workspace_id,workspace_key,owner_worker_id,status,remove_workspace,created_at,updated_at) VALUES(?,?,?,'pending',0,?,?) ON CONFLICT(workspace_id) DO UPDATE SET owner_worker_id=excluded.owner_worker_id,remove_workspace=0,status=CASE WHEN work_workspace_cleanup_requests.status='succeeded' THEN 'succeeded' ELSE 'pending' END,lease_until=NULL,error_code=NULL,updated_at=excluded.updated_at",
+              )
+              .run(workspace.workspaceId, workspace.workspaceKey, workspace.ownerWorkerId, now, now);
+            this.db
+              .prepare("UPDATE work_workspaces SET state='retained',last_used_at=? WHERE workspace_id=?")
+              .run(now, workspace.workspaceId);
+            this.db.exec("COMMIT");
+          } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
+          }
+        } else {
+          this.db
+            .prepare("UPDATE work_workspaces SET state='retained',last_used_at=? WHERE workspace_id=?")
+            .run(now, workspace.workspaceId);
+        }
+      } else if (workspace.cleanupPolicy === "retain") {
         if (workspace.environmentRevision > 0 && workspace.ownerWorkerId && workspace.path) {
           this.db.exec("BEGIN IMMEDIATE");
           try {
@@ -3170,24 +3458,113 @@ export class WorkOrchestrationStore {
   claimWorkspaceCleanup(workerId: string, now = Date.now(), leaseMs = 30_000): WorkspaceCleanupClaim | null {
     const normalizedWorker = requiredText(workerId, 200);
     if (!normalizedWorker || !Number.isFinite(leaseMs) || leaseMs <= 0) throw new Error("INVALID_WORKSPACE_CLEANUP");
+    const hasLeaseTable = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'")
+        .get(),
+    );
+    const hasPublicationsTable = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_publications'")
+        .get(),
+    );
+    const runLeaseFilterSql = hasLeaseTable
+      ? " AND NOT EXISTS (" +
+        "SELECT 1 FROM execution_target_leases AS etl " +
+        "WHERE etl.target_ref = json_extract(COALESCE(r.execution_environment_json, w.execution_environment_json),'$.targetRef') " +
+        "AND json_extract(COALESCE(r.execution_environment_json, w.execution_environment_json),'$.kind') = 'ssh-target' " +
+        "AND (" +
+        "etl.quarantined = 1 OR (" +
+        "etl.work_item_id IS NOT NULL AND etl.lease_until IS NOT NULL " +
+        "AND NOT (etl.work_item_id = w.work_item_id AND etl.worker_id = ? AND etl.lease_until > ?)" +
+        ")" +
+        ")" +
+        ")"
+      : "";
+    const wsLeaseFilterSql = hasLeaseTable
+      ? " AND NOT EXISTS (" +
+        "SELECT 1 FROM execution_target_leases AS etl " +
+        "WHERE etl.target_ref = json_extract(w.execution_environment_json,'$.targetRef') " +
+        "AND json_extract(w.execution_environment_json,'$.kind') = 'ssh-target' " +
+        "AND (" +
+        "etl.quarantined = 1 OR (" +
+        "etl.work_item_id IS NOT NULL AND etl.lease_until IS NOT NULL " +
+        "AND NOT (etl.work_item_id = w.work_item_id AND etl.worker_id = ? AND etl.lease_until > ?)" +
+        ")" +
+        ")" +
+        ")"
+      : "";
+    const wsNoPendingRunsSql =
+      " AND NOT EXISTS (SELECT 1 FROM work_run_cleanup_requests rc WHERE rc.workspace_id = r.workspace_id AND rc.status IN ('active','pending','running'))";
+    const wsNoActivePubSql = hasPublicationsTable
+      ? " AND NOT EXISTS (SELECT 1 FROM work_publications p WHERE p.workspace_id = r.workspace_id AND (p.state IN ('preparing','pushing') OR (p.state='blocked' AND p.last_error_code IN ('PUBLICATION_PUSH_OUTCOME_UNKNOWN','WORK_CANCELLED_OUTCOME_UNKNOWN'))))"
+      : "";
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      // Prioritize run-level cleanups first so per-run secrets are always reclaimed promptly
+      const runParams = hasLeaseTable ? [normalizedWorker, now, normalizedWorker, now] : [normalizedWorker, now];
+      const runRow = this.db
+        .prepare(
+          "SELECT r.*,w.permission_model,w.owner_uid,w.owner_gid,w.execution_environment_json AS ws_env_json FROM work_run_cleanup_requests r JOIN work_workspaces w ON w.workspace_id=r.workspace_id WHERE r.owner_worker_id=? AND (r.status='pending' OR (r.status='running' AND r.lease_until<?))" +
+            runLeaseFilterSql +
+            " ORDER BY r.created_at LIMIT 1",
+        )
+        .get(...runParams) as Row | undefined;
+      if (runRow) {
+        const fencing = Number(runRow.fencing) + 1;
+        const leaseUntil = now + leaseMs;
+        const changed = this.db
+          .prepare(
+            "UPDATE work_run_cleanup_requests SET status='running',lease_until=?,fencing=?,updated_at=? WHERE workspace_id=? AND run_id=? AND owner_worker_id=? AND fencing=?",
+          )
+          .run(leaseUntil, fencing, now, String(runRow.workspace_id), String(runRow.run_id), normalizedWorker, Number(runRow.fencing));
+        if (changed.changes !== 1) throw new Error("STALE_WORKSPACE_CLEANUP");
+        const rawEnv = runRow.execution_environment_json ?? runRow.ws_env_json;
+        const executionEnvironment = rawEnv ? (JSON.parse(String(rawEnv)) as WorkspaceExecutionBinding) : null;
+        this.db.exec("COMMIT");
+        return {
+          workspaceId: String(runRow.workspace_id),
+          workspaceKey: String(runRow.workspace_key),
+          ownerWorkerId: normalizedWorker,
+          permissionModel: String(runRow.permission_model ?? "shared-gid-v1") as WorkspacePermissionModel,
+          ownerUid: runRow.owner_uid == null ? null : Number(runRow.owner_uid),
+          ownerGid: runRow.owner_gid == null ? null : Number(runRow.owner_gid),
+          fencing,
+          removeWorkspace: false,
+          executionEnvironment,
+          scope: "run",
+          runId: String(runRow.run_id),
+          operationId: runRow.operation_id == null ? null : String(runRow.operation_id),
+          managedTempDir: runRow.managed_temp_dir == null ? null : String(runRow.managed_temp_dir),
+          leaseUntil,
+        };
+      }
+
+      const wsParams = hasLeaseTable ? [normalizedWorker, now, normalizedWorker, now] : [normalizedWorker, now];
       const row = this.db
         .prepare(
-          "SELECT r.*,w.permission_model,w.owner_uid,w.owner_gid FROM work_workspace_cleanup_requests r JOIN work_workspaces w ON w.workspace_id=r.workspace_id WHERE r.owner_worker_id=? AND (r.status='pending' OR (r.status='running' AND r.lease_until<?)) ORDER BY r.created_at LIMIT 1",
+          "SELECT r.*,w.permission_model,w.owner_uid,w.owner_gid,w.execution_environment_json FROM work_workspace_cleanup_requests r JOIN work_workspaces w ON w.workspace_id=r.workspace_id WHERE r.owner_worker_id=? AND (r.status='pending' OR (r.status='running' AND r.lease_until<?))" +
+            wsNoPendingRunsSql +
+            wsNoActivePubSql +
+            wsLeaseFilterSql +
+            " ORDER BY r.created_at LIMIT 1",
         )
-        .get(normalizedWorker, now) as Row | undefined;
+        .get(...wsParams) as Row | undefined;
       if (!row) {
         this.db.exec("COMMIT");
         return null;
       }
       const fencing = Number(row.fencing) + 1;
+      const leaseUntil = now + leaseMs;
       const changed = this.db
         .prepare(
           "UPDATE work_workspace_cleanup_requests SET status='running',lease_until=?,fencing=?,updated_at=? WHERE workspace_id=? AND owner_worker_id=? AND fencing=?",
         )
-        .run(now + leaseMs, fencing, now, String(row.workspace_id), normalizedWorker, Number(row.fencing));
+        .run(leaseUntil, fencing, now, String(row.workspace_id), normalizedWorker, Number(row.fencing));
       if (changed.changes !== 1) throw new Error("STALE_WORKSPACE_CLEANUP");
+      const executionEnvironment = row.execution_environment_json
+        ? (JSON.parse(String(row.execution_environment_json)) as WorkspaceExecutionBinding)
+        : null;
       this.db.exec("COMMIT");
       return {
         workspaceId: String(row.workspace_id),
@@ -3197,8 +3574,52 @@ export class WorkOrchestrationStore {
         ownerUid: row.owner_uid == null ? null : Number(row.owner_uid),
         ownerGid: row.owner_gid == null ? null : Number(row.owner_gid),
         fencing,
-        removeWorkspace: Number(row.remove_workspace ?? 1) !== 0,
+        removeWorkspace: executionEnvironment?.kind === "ssh-target" ? false : Number(row.remove_workspace ?? 1) !== 0,
+        executionEnvironment,
+        scope: "workspace",
+        runId: null,
+        leaseUntil,
       };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  renewWorkspaceCleanupLease(
+    workspaceId: string,
+    workerId: string,
+    fencing: number,
+    scope: "workspace" | "run" = "workspace",
+    runId?: string,
+    now = Date.now(),
+    leaseMs = 30_000,
+  ): number {
+    const normalizedWorker = requiredText(workerId, 200);
+    if (!normalizedWorker || !Number.isSafeInteger(fencing) || fencing < 1 || !Number.isFinite(leaseMs) || leaseMs <= 0) {
+      throw new Error("INVALID_WORKSPACE_CLEANUP");
+    }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const nextLeaseUntil = now + leaseMs;
+      if (scope === "run") {
+        if (!runId?.trim()) throw new Error("INVALID_WORKSPACE_CLEANUP");
+        const changed = this.db
+          .prepare(
+            "UPDATE work_run_cleanup_requests SET lease_until=?,updated_at=? WHERE workspace_id=? AND run_id=? AND owner_worker_id=? AND fencing=? AND status='running' AND lease_until>?",
+          )
+          .run(nextLeaseUntil, now, workspaceId, runId, normalizedWorker, fencing, now);
+        if (changed.changes !== 1) throw new Error("STALE_WORKSPACE_CLEANUP");
+      } else {
+        const changed = this.db
+          .prepare(
+            "UPDATE work_workspace_cleanup_requests SET lease_until=?,updated_at=? WHERE workspace_id=? AND owner_worker_id=? AND fencing=? AND status='running' AND lease_until>?",
+          )
+          .run(nextLeaseUntil, now, workspaceId, normalizedWorker, fencing, now);
+        if (changed.changes !== 1) throw new Error("STALE_WORKSPACE_CLEANUP");
+      }
+      this.db.exec("COMMIT");
+      return nextLeaseUntil;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -3212,6 +3633,8 @@ export class WorkOrchestrationStore {
     success: boolean,
     errorCode: string | null,
     now = Date.now(),
+    scope: "workspace" | "run" = "workspace",
+    runId?: string,
   ): WorkspaceRecord {
     const normalizedWorker = requiredText(workerId, 200);
     const normalizedError = errorCode?.trim() || null;
@@ -3221,9 +3644,29 @@ export class WorkOrchestrationStore {
       throw new Error("INVALID_WORKSPACE_CLEANUP");
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      if (scope === "run") {
+        if (!runId?.trim()) throw new Error("INVALID_WORKSPACE_CLEANUP");
+        const changed = this.db
+          .prepare(
+            "UPDATE work_run_cleanup_requests SET status=?,lease_until=NULL,error_code=?,updated_at=? WHERE workspace_id=? AND run_id=? AND owner_worker_id=? AND fencing=? AND status='running' AND (lease_until IS NULL OR lease_until>=?)",
+          )
+          .run(
+            success ? "succeeded" : "failed",
+            success ? null : (normalizedError ?? "WORKSPACE_CLEANUP_FAILED"),
+            now,
+            workspaceId,
+            runId,
+            normalizedWorker,
+            fencing,
+            now,
+          );
+        if (changed.changes !== 1) throw new Error("STALE_WORKSPACE_CLEANUP");
+        this.db.exec("COMMIT");
+        return this.getWorkspace(workspaceId);
+      }
       const changed = this.db
         .prepare(
-          "UPDATE work_workspace_cleanup_requests SET status=?,lease_until=NULL,error_code=?,updated_at=? WHERE workspace_id=? AND owner_worker_id=? AND fencing=? AND status='running'",
+          "UPDATE work_workspace_cleanup_requests SET status=?,lease_until=NULL,error_code=?,updated_at=? WHERE workspace_id=? AND owner_worker_id=? AND fencing=? AND status='running' AND (lease_until IS NULL OR lease_until>=?)",
         )
         .run(
           success ? "succeeded" : "failed",
@@ -3232,6 +3675,7 @@ export class WorkOrchestrationStore {
           workspaceId,
           normalizedWorker,
           fencing,
+          now,
         );
       if (changed.changes !== 1) throw new Error("STALE_WORKSPACE_CLEANUP");
       const request = this.db
@@ -4074,6 +4518,7 @@ export class WorkOrchestrationStore {
           .get(latestAttempt.task_id) as { validation_snapshot_json?: string | null } | undefined;
         const steps = normalizeVerificationPolicy(
           task?.validation_snapshot_json ? JSON.parse(task.validation_snapshot_json) : [],
+          { allowInternalTargetCommand: true },
         );
         for (const step of steps) required.add(step.evidenceType);
       }
@@ -6695,14 +7140,6 @@ export class WorkOrchestrationStore {
       }
     }
     if (contract.validity.environment === "required") {
-      if (
-        record.environmentRevision == null ||
-        !record.environmentImageRef ||
-        !record.environmentImageDigest ||
-        !record.environmentIdentity
-      ) {
-        return false;
-      }
       const latestAttempt = this.listAttempts(work.workItemId).at(-1);
       const workspace = latestAttempt
         ? this.getWorkspaceForResource(
@@ -6710,28 +7147,48 @@ export class WorkOrchestrationStore {
             canonicalResource ?? record.resourceIdentity ?? "workspace",
           )
         : null;
-      if (
-        !workspace ||
-        (workspace.environmentFailureRevision !== null &&
-          workspace.environmentFailureRevision === workspace.environmentRevision)
-      ) {
-        return false;
-      }
-      const currentImageRef =
-        workspace.environmentRevision === 0 ? workspace.environmentBaseImageRef : workspace.environmentImage;
-      const currentImageDigest =
-        workspace.environmentRevision === 0 ? workspace.environmentBaseImageDigest : workspace.environmentImageDigest;
-      const currentIdentity =
-        workspace.environmentRevision === 0 && currentImageDigest
-          ? "workspace:" + workspace.workspaceKey + "|rev:0|image:" + currentImageDigest
-          : workspace.environmentIdentity;
-      if (
-        workspace.environmentRevision !== record.environmentRevision ||
-        currentImageRef !== record.environmentImageRef ||
-        currentImageDigest !== record.environmentImageDigest ||
-        currentIdentity !== record.environmentIdentity
-      ) {
-        return false;
+      const sshBinding = workspace ? this.getWorkspaceExecutionBinding(workspace.workspaceKey) : null;
+      if (sshBinding?.kind === "ssh-target") {
+        if (
+          record.environmentRevision != null ||
+          record.environmentImageRef != null ||
+          record.environmentImageDigest != null ||
+          record.environmentIdentity !== `ssh-target:${sshBinding.targetRef}`
+        ) {
+          return false;
+        }
+      } else {
+        if (
+          record.environmentRevision == null ||
+          !record.environmentImageRef ||
+          !record.environmentImageDigest ||
+          !record.environmentIdentity
+        ) {
+          return false;
+        }
+        if (
+          !workspace ||
+          (workspace.environmentFailureRevision !== null &&
+            workspace.environmentFailureRevision === workspace.environmentRevision)
+        ) {
+          return false;
+        }
+        const currentImageRef =
+          workspace.environmentRevision === 0 ? workspace.environmentBaseImageRef : workspace.environmentImage;
+        const currentImageDigest =
+          workspace.environmentRevision === 0 ? workspace.environmentBaseImageDigest : workspace.environmentImageDigest;
+        const currentIdentity =
+          workspace.environmentRevision === 0 && currentImageDigest
+            ? "workspace:" + workspace.workspaceKey + "|rev:0|image:" + currentImageDigest
+            : workspace.environmentIdentity;
+        if (
+          workspace.environmentRevision !== record.environmentRevision ||
+          currentImageRef !== record.environmentImageRef ||
+          currentImageDigest !== record.environmentImageDigest ||
+          currentIdentity !== record.environmentIdentity
+        ) {
+          return false;
+        }
       }
     }
     return true;

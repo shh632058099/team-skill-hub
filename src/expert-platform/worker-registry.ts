@@ -1,3 +1,5 @@
+import type { SshTargetCapabilitySummary } from "./ssh-target-config.js";
+
 export type WorkerStatus = "pending" | "active" | "revoked";
 export type WorkerConnectionStatus = "not_connected" | "online" | "heartbeat_lost";
 
@@ -8,6 +10,9 @@ export interface WorkerRegistration {
   connectionStatus?: WorkerConnectionStatus;
   lastSeenAt?: number | null;
   lastExpertId?: string | null;
+  targetCapabilities?: SshTargetCapabilitySummary[];
+  supportedBackend?: string | null;
+  supportedRuntimeProfiles?: string[];
 }
 
 /**

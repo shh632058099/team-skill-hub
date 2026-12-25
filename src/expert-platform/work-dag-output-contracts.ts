@@ -17,6 +17,7 @@ import {
   type ExecutionContractSnapshot,
 } from "./capability-provider.js";
 import type { DagNodeResult } from "./work-dag-runtime.js";
+import { isSshTargetEnvironmentIdentity } from "./verification-policy.js";
 
 export const WORK_DAG_OUTPUT_CONTRACT_VERSION = "work-dag-output-contracts@2";
 const LEGACY_WORK_DAG_OUTPUT_CONTRACT_VERSION = "work-dag-output-contracts@1";
@@ -828,21 +829,28 @@ export function validateNodeOutputs(
       const environmentImageDigest =
         typeof item.environmentImageDigest === "string" ? item.environmentImageDigest.trim() : "";
       const environmentRevision = item.environmentRevision;
-      const identityMatch =
-        /^workspace:([A-Za-z0-9][A-Za-z0-9._-]{0,199})\|rev:(0|[1-9][0-9]*)\|image:(sha256:[a-f0-9]{64})$/i.exec(
-          environmentIdentity,
-        );
-      if (
-        !Number.isSafeInteger(environmentRevision) ||
-        Number(environmentRevision) < 0 ||
-        !environmentImageRef ||
-        environmentImageRef.length > 500 ||
-        !/^sha256:[a-f0-9]{64}$/i.test(environmentImageDigest) ||
-        !identityMatch ||
-        Number(identityMatch[2]) !== environmentRevision ||
-        identityMatch[3]!.toLowerCase() !== environmentImageDigest.toLowerCase()
-      ) {
-        return ["DAG_OUTPUT_EVIDENCE_ENVIRONMENT_BINDING_REQUIRED"];
+      const isValidSshBinding =
+        isSshTargetEnvironmentIdentity(environmentIdentity) &&
+        environmentRevision === undefined &&
+        !environmentImageRef &&
+        !environmentImageDigest;
+      if (!isValidSshBinding) {
+        const identityMatch =
+          /^workspace:([A-Za-z0-9][A-Za-z0-9._-]{0,199})\|rev:(0|[1-9][0-9]*)\|image:(sha256:[a-f0-9]{64})$/i.exec(
+            environmentIdentity,
+          );
+        if (
+          !Number.isSafeInteger(environmentRevision) ||
+          Number(environmentRevision) < 0 ||
+          !environmentImageRef ||
+          environmentImageRef.length > 500 ||
+          !/^sha256:[a-f0-9]{64}$/i.test(environmentImageDigest) ||
+          !identityMatch ||
+          Number(identityMatch[2]) !== environmentRevision ||
+          identityMatch[3]!.toLowerCase() !== environmentImageDigest.toLowerCase()
+        ) {
+          return ["DAG_OUTPUT_EVIDENCE_ENVIRONMENT_BINDING_REQUIRED"];
+        }
       }
     }
     if (contract.requiresSubjectBinding && !item.subjectRevision?.trim()) {
