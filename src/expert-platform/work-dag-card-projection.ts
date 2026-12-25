@@ -94,8 +94,8 @@ export interface WorkDagCardFlow {
   supersededCards: WorkDagCard[];
 }
 
-function boundedText(value: string, maximum: number): string {
-  if (maximum <= 0) return "";
+function boundedText(value: unknown, maximum: number): string {
+  if (maximum <= 0 || typeof value !== "string") return "";
   const text = value.trim();
   if (text.length <= maximum) return text;
   const suffix = "…[truncated]";
@@ -108,8 +108,8 @@ function boundedSummary(result: DagNodeResult | null, maximum: number): string |
   return boundedText(result.summary, maximum);
 }
 
-function boundedList(values: readonly string[] | undefined, maximum: number): string[] | undefined {
-  if (!values || values.length === 0) return undefined;
+function boundedList(values: unknown, maximum: number): string[] | undefined {
+  if (!Array.isArray(values) || values.length === 0) return undefined;
   const perItem = Math.max(60, Math.floor(maximum / Math.min(values.length, 6)));
   const items = values
     .slice(0, 12)

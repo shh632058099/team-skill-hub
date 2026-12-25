@@ -219,3 +219,26 @@ test("durable waiting state is projected separately from a running Agent card", 
   assert.equal(card?.waitCapability, "source_state_changed");
   assert.equal(card?.waitExpiresAt, 1000);
 });
+
+test("DAG card projection tolerates malformed non-array handoff lists and non-string items", () => {
+  const result = projectWorkDagCards(1, graph, [
+    execution("implement", 1, "succeeded", {
+      result: {
+        status: "succeeded",
+        summary: "done",
+        handoff: {
+          decision: "Keep legacy format safe",
+          assumptions: "not an array",
+          unresolved: 42,
+          risks: ["real risk", null, 123, "  "],
+          impact: { nested: true },
+        } as unknown as NonNullable<WorkDagNodeExecutionRecord["result"]>["handoff"],
+      },
+    }),
+  ]);
+  const handoff = result?.lanes[0]?.nodes[0]?.handoff;
+  assert.deepEqual(handoff, {
+    decision: "Keep legacy format safe",
+    risks: ["real risk"],
+  });
+});
