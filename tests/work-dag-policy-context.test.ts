@@ -33,6 +33,31 @@ test("generic policy context identity excludes Workflow catalog ids and fields",
   assert.equal(first.digest, second.digest);
 });
 
+test("multi-repository policy context includes verification steps from both authorized repositories", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-multi-policy-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const store = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    experts.putDeployment({ id: "multi", expertId: "dev", repositoryIds: ["a", "b"], repositories: [
+      { id: "a", url: "https://example.test/a", branch: "main", verificationPolicy: { version: 1, required: [{ id: "build-a", type: "command", argv: ["build-a"], timeoutMs: 1000, evidenceType: "build" }] } },
+      { id: "b", url: "https://example.test/b", branch: "main", verificationPolicy: { version: 1, required: [{ id: "test-b", type: "command", argv: ["test-b"], timeoutMs: 1000, evidenceType: "unit_test" }] } },
+    ], principals: ["alice"], runtimeProfile: "codex-readonly", active: true,
+      executor: { backend: "codex", modelConfig: { providerId: "router", model: "test", baseUrl: "https://example.test/v1", wireApi: "responses", allowedEnvNames: ["OPENAI_API_KEY"] } },
+      workspaceRepositories: [{ repositoryId: "a", repositoryPath: ".", editablePaths: ["src"] }, { repositoryId: "b", repositoryPath: "b", editablePaths: ["src"] }],
+    });
+    const work = store.createOrReuseWork({ principalId: "alice", scope: "team", idempotencyKey: "multi-policy", sourceType: "mcp", title: "Inspect", description: "Inspect", expertId: "dev", repositoryId: "a", deploymentId: "multi", workspaceMutationAuthorization: "forbidden" });
+    const context = new WorkDagPolicyContextResolver(store, new ExpertDispatchService(experts, tasks), experts, tasks).resolve(work, persistedPolicyContext(store, work.workItemId));
+    assert.equal(context.routingIssue, undefined);
+    assert.deepEqual(context.repository?.verificationSteps?.map((step) => step.id).sort(), ["build-a", "test-b"]);
+    assert.deepEqual(context.resourcePolicies?.["repo:a"]?.repository?.verificationSteps?.map((step) => step.id), ["build-a"]);
+    assert.deepEqual(context.resourcePolicies?.["repo:b"]?.repository?.verificationSteps?.map((step) => step.id), ["test-b"]);
+    assert.deepEqual(context.verificationSteps?.map((step) => step.id).sort(), ["build-a", "test-b"]);
+  } finally { store.close(); tasks.close(); experts.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("policy context is derived from pinned deployment and repository capabilities", () => {
   const dir = mkdtempSync(join(tmpdir(), "dag-policy-context-"));
   const file = join(dir, "runtime.db");

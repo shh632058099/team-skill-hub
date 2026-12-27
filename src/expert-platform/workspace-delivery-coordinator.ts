@@ -1,0 +1,193 @@
+import type { FrozenDeliveryBatch, WorkspaceDeliveryBatchStore } from "./workspace-delivery-batch-store.js";
+import {
+  buildDeliveryIssueCommentKey,
+  buildDeliveryIssueCommentMarker,
+  mergeManagedDeliveryDescription,
+  verifyDeliveryIssueComment,
+} from "./workspace-delivery-description.js";
+
+export interface DeliveryDescriptionTarget {
+  repositoryId: string;
+  changeRequestId: string;
+  changeRequestUrl: string;
+  managedBlock: string;
+  desiredDigest: string;
+}
+
+export interface DeliveryDescriptionAdapter {
+  readDescription(target: DeliveryDescriptionTarget): Promise<string>;
+  updateDescription(target: DeliveryDescriptionTarget, description: string): Promise<void>;
+}
+
+/**
+ * Sync batch-managed MR description regions for every repository in the batch (spec §4.2.2).
+ * Preserves user remarks, skips already-applied digests, records conflicts/failures per repo
+ * without aborting sibling repos, and reads back to confirm applied digest.
+ */
+export async function syncBatchDescriptions(input: {
+  store: WorkspaceDeliveryBatchStore;
+  batch: FrozenDeliveryBatch;
+  targets: readonly DeliveryDescriptionTarget[];
+  adapter: DeliveryDescriptionAdapter;
+  now?: number;
+}): Promise<{ allSynced: boolean; failedRepositoryIds: string[] }> {
+  const now = input.now ?? Date.now();
+  const previous = new Map(input.store.listDescriptionSyncs(input.batch.batchId).map((row) => [row.repositoryId, row]));
+  const failedRepositoryIds: string[] = [];
+
+  for (const target of input.targets) {
+    const prev = previous.get(target.repositoryId);
+    try {
+      const current = await input.adapter.readDescription(target);
+      const merged = mergeManagedDeliveryDescription({
+        currentDescription: current,
+        batchId: input.batch.batchId,
+        managedBlock: target.managedBlock,
+        ...(prev?.appliedDigest ? { expectedAppliedDigest: prev.appliedDigest } : {}),
+      });
+      if (merged.changed) {
+        await input.adapter.updateDescription(target, merged.description);
+        const readback = await input.adapter.readDescription(target);
+        if (!readback.includes(target.managedBlock)) {
+          throw new Error("MR_DESCRIPTION_READBACK_MISMATCH");
+        }
+      }
+      input.store.upsertDescriptionSync({
+        batchId: input.batch.batchId,
+        repositoryId: target.repositoryId,
+        changeRequestId: target.changeRequestId,
+        changeRequestUrl: target.changeRequestUrl,
+        desiredDigest: target.desiredDigest,
+        appliedDigest: merged.digest,
+        status: "synced",
+        lastError: null,
+        updatedAt: now,
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "MR_DESCRIPTION_SYNC_FAILED";
+      const status = message === "MR_DESCRIPTION_MANUAL_EDIT_CONFLICT" ? "conflict" : "failed";
+      input.store.upsertDescriptionSync({
+        batchId: input.batch.batchId,
+        repositoryId: target.repositoryId,
+        changeRequestId: target.changeRequestId,
+        changeRequestUrl: target.changeRequestUrl,
+        desiredDigest: target.desiredDigest,
+        appliedDigest: prev?.appliedDigest ?? null,
+        status,
+        lastError: message,
+        updatedAt: now,
+      });
+      failedRepositoryIds.push(target.repositoryId);
+    }
+  }
+
+  const allExpected = input.batch.members.every((member) => {
+    const record = input.store.listDescriptionSyncs(input.batch.batchId).find((r) => r.repositoryId === member.repositoryId);
+    return record?.status === "synced";
+  });
+  return { allSynced: allExpected && failedRepositoryIds.length === 0, failedRepositoryIds };
+}
+
+export interface DeliveryIssueAdapter {
+  findCommentByMarker(marker: string): Promise<Array<{ id: string; body: string }>>;
+  createComment(body: string, commentKey: string): Promise<{ id: string }>;
+  readComment(id: string): Promise<{ id: string; body: string }>;
+}
+
+/**
+ * Reconcile and verify the single delivery comment on the source GitLab Issue (spec §4.2.3 & P0-1).
+ * Queries by batch marker before creating so a lost create response never produces duplicate comments.
+ * Marks non-Issue sources as `exempt`.
+ */
+export async function syncBatchIssueComment(input: {
+  store: WorkspaceDeliveryBatchStore;
+  batch: FrozenDeliveryBatch;
+  source:
+    | { kind: "non-issue" }
+    | { kind: "gitlab-issue"; gitlabInstance: string; projectId: string | number; issueIid: string | number };
+  expectedMrUrls: readonly string[];
+  adapter?: DeliveryIssueAdapter;
+  now?: number;
+}): Promise<{ synced: boolean; status: "synced" | "exempt" | "blocked" | "failed"; commentId: string | null }> {
+  const now = input.now ?? Date.now();
+  if (input.source.kind === "non-issue") {
+    input.store.upsertIssueSync({
+      batchId: input.batch.batchId,
+      commentKey: `exempt:${input.batch.batchId}`,
+      commentId: null,
+      expectedUrls: [...input.expectedMrUrls],
+      status: "exempt",
+      lastError: null,
+      updatedAt: now,
+    });
+    return { synced: true, status: "exempt", commentId: null };
+  }
+  if (!input.adapter || !input.expectedMrUrls.length) {
+    throw new Error("DELIVERY_ISSUE_ADAPTER_REQUIRED");
+  }
+  const commentKey = buildDeliveryIssueCommentKey({
+    gitlabInstance: input.source.gitlabInstance,
+    projectId: input.source.projectId,
+    issueIid: input.source.issueIid,
+    deliveryBatchId: input.batch.batchId,
+  });
+  const marker = buildDeliveryIssueCommentMarker(input.batch.batchId);
+  try {
+    const existing = await input.adapter.findCommentByMarker(marker);
+    if (existing.length > 1) {
+      input.store.upsertIssueSync({
+        batchId: input.batch.batchId,
+        commentKey,
+        commentId: null,
+        expectedUrls: [...input.expectedMrUrls],
+        status: "blocked",
+        lastError: "DUPLICATE_DELIVERY_ISSUE_MARKER",
+        updatedAt: now,
+      });
+      return { synced: false, status: "blocked", commentId: null };
+    }
+    let commentId: string;
+    if (existing.length === 1) {
+      commentId = existing[0]!.id;
+    } else {
+      const body = [marker, "多仓库交付已完成，本次关联 MR：", ...input.expectedMrUrls.map((url) => `- ${url}`)].join("\n");
+      const created = await input.adapter.createComment(body, commentKey);
+      commentId = created.id;
+    }
+    const readback = await input.adapter.readComment(commentId);
+    if (!verifyDeliveryIssueComment({ body: readback.body, deliveryBatchId: input.batch.batchId, expectedMrUrls: input.expectedMrUrls })) {
+      input.store.upsertIssueSync({
+        batchId: input.batch.batchId,
+        commentKey,
+        commentId,
+        expectedUrls: [...input.expectedMrUrls],
+        status: "failed",
+        lastError: "DELIVERY_ISSUE_READBACK_MISMATCH",
+        updatedAt: now,
+      });
+      return { synced: false, status: "failed", commentId };
+    }
+    input.store.upsertIssueSync({
+      batchId: input.batch.batchId,
+      commentKey,
+      commentId,
+      expectedUrls: [...input.expectedMrUrls],
+      status: "synced",
+      lastError: null,
+      updatedAt: now,
+    });
+    return { synced: true, status: "synced", commentId };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "DELIVERY_ISSUE_SYNC_FAILED";
+    input.store.upsertIssueSync({
+      batchId: input.batch.batchId,
+      commentKey,
+      commentId: null,
+      expectedUrls: [...input.expectedMrUrls],
+      status: "failed",
+      lastError: message,
+      updatedAt: now,
+    });
+    return { synced: false, status: "failed", commentId: null };
+  }
+}

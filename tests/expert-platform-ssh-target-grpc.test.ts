@@ -14,6 +14,43 @@ import {
 } from "../src/expert-platform/grpc-transport.js";
 import type { SshTargetCapabilitySummary } from "../src/expert-platform/ssh-target-config.js";
 
+test("legacy freeze RPC refuses a v3 task even without repository-set payload", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "v3-freeze-downgrade-"));
+  const file = path.join(dir, "runtime.db");
+  const tasks = new ExpertTaskStore(file);
+  const workStore = new WorkOrchestrationStore(file);
+  const workers = new PersistentWorkerRegistry(file);
+  workers.enroll("worker", ["dev"]); workers.approve("worker");
+  const credential = workers.issueCredential("worker");
+  const server = await startExpertWorkerGrpcServer(tasks, workers, "127.0.0.1:0", { workStore });
+  const client = new ExpertWorkerClient(server.address, { workerId: "worker", credential });
+  try {
+    const work = workStore.createOrReuseWork({ principalId: "alice", scope: "team", idempotencyKey: "work", sourceType: "mcp", title: "t", description: "d" });
+    const attempt = workStore.createWorkAttempt(work.workItemId, "alice", "team", work.stateRevision, { reason: "initial", expertId: "dev", deploymentId: "dep", deploymentConfigVersion: 1 });
+    const workspace = workStore.ensureWorkspace(work.workItemId, attempt.workAttemptId, {});
+    workStore.assignWorkspaceOwner(workspace.workspaceId, "worker", "/workspace");
+    const task = tasks.submit({ principalId: "alice", scope: "team", idempotencyKey: "task", problem: "test", expertId: "dev", workspaceKey: workspace.workspaceKey, schemaVersion: 3,
+      deploymentSnapshot: { deploymentId: "dep", configVersion: 1, runtimeProfile: "dev-rw", repository: null,
+        executor: { backend: "claude", modelConfig: { providerId: "router", model: "test", baseUrl: "https://example.test/v1", wireApi: "anthropic-messages", allowedEnvNames: [] } },
+        workspaceAuthorization: { version: 1, deploymentId: "dep", configVersion: 1, repositories: [{ repository: { id: "a", url: "https://example.test/a", branch: "main" }, repositoryPath: ".", editablePaths: ["src"] }], verificationSteps: [] } } });
+    const claim = tasks.claim("worker", Date.now(), 30000, "dev", { backend: "claude", runtimeProfiles: ["dev-rw"], supportedTaskSchemaVersions: [1, 2, 3] });
+    assert.equal(claim?.taskId, task.taskId);
+    assert.throws(() => workStore.freezeWorkspaceBase({ ownerWorkerId: "worker", workspaceKey: workspace.workspaceKey, runId: claim!.runId,
+      repositoryIdentity: "/workspace", baseCommit: "a".repeat(40), branch: "main", detached: false, initialSummaryJson: "{}" }), /MULTI_REPO_EXECUTION_NOT_SUPPORTED/);
+    const originalLookup = tasks.hasMultiRepositoryTaskForWorkspace.bind(tasks);
+    tasks.hasMultiRepositoryTaskForWorkspace = () => false;
+    try {
+      await assert.rejects(() => client.freezeWorkspaceBase({ workerId: "worker", workspaceKey: workspace.workspaceKey, runId: claim!.runId, fencing: claim!.fencing,
+        repositoryIdentity: "/workspace", baseCommit: "a".repeat(40), branch: "main", detached: false, initialSummaryJson: "{}" }), (error: unknown) => {
+          assert.equal((error as { code: number }).code, 9);
+          assert.match(String(error), /MULTI_REPO_EXECUTION_NOT_SUPPORTED/);
+          return true;
+        });
+    } finally { tasks.hasMultiRepositoryTaskForWorkspace = originalLookup; }
+    assert.equal(workStore.getWorkspaceBaseFreeze(workspace.workspaceKey), null);
+  } finally { client.close(); await server.close(); workers.close(); workStore.close(); tasks.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("gRPC SyncTargetCapabilities, FreezeWorkspaceBase, and RenewOperationLease enforce auth and dual-layer fencing", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "ssh-grpc-"));
   const tasks = new ExpertTaskStore(path.join(dir, "tasks.db"));
@@ -107,7 +144,22 @@ test("gRPC SyncTargetCapabilities, FreezeWorkspaceBase, and RenewOperationLease 
     const baseCommit = "a".repeat(40);
     const otherCommit = "b".repeat(40);
 
-    // First freeze succeeds
+    const repositoriesJson = JSON.stringify([{ repositoryPath: ".", baseCommit, editablePaths: ["layer"] }]);
+    // Multi-repository freeze is rejected until task and target leases are transactionally fenced.
+    await assert.rejects(() => clientA.freezeWorkspaceBase({
+      workerId: "worker-a", workspaceKey: ws.workspaceKey, runId: "run-1", fencing: 1,
+      targetRef: "a2000-dev", targetFencing: lease.fencing,
+      repositoryIdentity: "https://gitlab.example/ota.git", baseCommit, branch: "feature/work",
+      detached: false, initialSummaryJson: "{}", repositoriesJson,
+    }), /MULTI_REPO_EXECUTION_NOT_SUPPORTED/);
+    assert.equal(workStore.getWorkspaceBaseFreeze(ws.workspaceKey), null);
+    assert.throws(() => workStore.freezeWorkspaceBase({
+      workspaceKey: ws.workspaceKey, ownerWorkerId: "worker-a", runId: "run-1",
+      repositoryIdentity: "https://gitlab.example/ota.git", baseCommit, branch: "feature/work",
+      detached: false, initialSummaryJson: "{}", repositoriesJson,
+    }), /MULTI_REPO_EXECUTION_NOT_SUPPORTED/);
+    assert.equal(workStore.getWorkspaceBaseFreeze(ws.workspaceKey), null);
+    // Legacy single-repository freeze remains available.
     const f1 = await clientA.freezeWorkspaceBase({
       workerId: "worker-a",
       workspaceKey: ws.workspaceKey,

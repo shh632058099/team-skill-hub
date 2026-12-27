@@ -20,7 +20,7 @@ function fixture(kind: "approval" | "wait", waitCapability = "external_ready", t
     sourceRef: "work-1",
     title: "t",
     description: "d",
-    policy: { requiredEvidence: [] },
+    policy: { requiredEvidence: [], ...(kind === "approval" ? { requiredApprovals: [{ scope: "work_completion" as const, subjectType: "workspace_revision" as const }] } : {}) },
   });
   store.ensureRequirementSnapshot(work.workItemId);
   let current = store.getWorkInternal(work.workItemId);
@@ -79,7 +79,7 @@ function fixture(kind: "approval" | "wait", waitCapability = "external_ready", t
     });
   }
   const input = store.getDagPlannerInput(work.workItemId);
-  store.submitDagProposal(
+  const proposal = store.submitDagProposal(
     {
       workItemId: work.workItemId,
       principalId: "a",
@@ -95,6 +95,7 @@ function fixture(kind: "approval" | "wait", waitCapability = "external_ready", t
     },
     20,
   );
+  assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
   return { dir, store, workId: work.workItemId };
 }
 
@@ -139,13 +140,14 @@ test("publish approval binds the prepared publication artifact, not the workspac
       sourceType: "mcp",
       title: "t",
       description: "d",
-      policy: { requiredEvidence: [] },
+      policy: { requiredEvidence: [], requiredApprovals: [{ scope: "publish_work_branch", subjectType: "publication_artifact" }] },
     });
     store.ensureRequirementSnapshot(work.workItemId);
     let current = store.getWorkInternal(work.workItemId);
     store.setCurrentSubjectRevision(work.workItemId, "a", "s", current.stateRevision, "workspace:abc", 10);
     const graph: DagGraph = {
       nodes: [
+        { id: "prepare", kind: "publication", capability: "prepare", subject: "workspace:abc", resource: null, mutates: false, requirements: [] },
         {
           id: "approval",
           kind: "approval",
@@ -156,10 +158,10 @@ test("publish approval binds the prepared publication artifact, not the workspac
           requirements: [],
         },
       ],
-      edges: [],
+      edges: [{ from: "prepare", to: "approval" }],
     };
     const input = store.getDagPlannerInput(work.workItemId);
-    store.submitDagProposal(
+    const proposal = store.submitDagProposal(
       {
         workItemId: work.workItemId,
         principalId: "a",
@@ -175,6 +177,11 @@ test("publish approval binds the prepared publication artifact, not the workspac
       },
       20,
     );
+    assert.equal(proposal.status, "accepted", JSON.stringify(proposal.decisionCodes));
+    current = store.getWorkInternal(work.workItemId);
+    let prepared = store.claimDagNode(work.workItemId, "a", "s", "prepare", "history", current.stateRevision, 1, 21, 1000);
+    prepared = store.startDagNodeExecution(prepared.nodeExecutionId, "history", prepared.fence, 22);
+    store.reconcileDagNodeResult(prepared.nodeExecutionId, "history", prepared.fence, { status: "succeeded" }, 23);
     const publications: any = {
       listPublications: () => [
         {

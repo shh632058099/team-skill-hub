@@ -28,6 +28,10 @@ import {
   type VerificationEvidenceResult,
 } from "./verification-policy.js";
 import { normalizeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
+import type { WorkspaceRepositoryBaseInfo } from "./execution-backend.js";
+import type { WorkspaceRecoveryArtifactRef, WorkspaceRecoveryArtifactStore } from "./workspace-recovery-artifact-store.js";
+import { WorkspaceRecoveryUpload } from "./workspace-recovery-upload.js";
+import { decodeWorkspaceRecoveryArtifactUpload } from "./workspace-recovery-upload-codec.js";
 
 interface RegisterWorkerRequest {
   worker_id: string;
@@ -46,6 +50,7 @@ interface ClaimTaskRequest {
   supported_runtime_profiles?: string[];
   supported_workspace_permission_models?: string[];
   supported_target_refs?: string[];
+  supported_task_schema_versions?: number[];
   supported_targets_json?: string;
 }
 interface SyncTargetCapabilitiesRequest {
@@ -69,6 +74,22 @@ interface RenewOperationLeaseResponse {
   operation_lease_until: string;
   target_lease_until: string;
 }
+interface UploadWorkspaceRecoveryArtifactRequest {
+  worker_id: string;
+  upload_id: string;
+  sequence: string;
+  chunk_bytes: Buffer;
+  final_chunk: boolean;
+  manifest_digest: string;
+  total_bytes: string;
+}
+interface UploadWorkspaceRecoveryArtifactResponse {
+  artifact_id: string;
+  manifest_digest: string;
+  created_at: string;
+  byte_length: string;
+  version: number;
+}
 interface FreezeWorkspaceBaseRequest {
   worker_id: string;
   workspace_key: string;
@@ -81,6 +102,11 @@ interface FreezeWorkspaceBaseRequest {
   branch: string;
   detached: boolean;
   initial_summary_json: string;
+  repositories_json?: string;
+  freeze_schema_version?: number;
+  recovery_upload_id?: string;
+  observed_repositories_json?: string;
+  target_config_revision?: string;
 }
 interface FreezeWorkspaceBaseResponse {
   already_frozen: boolean;
@@ -88,6 +114,9 @@ interface FreezeWorkspaceBaseResponse {
   branch: string;
   detached: boolean;
   initial_summary_json: string;
+  repositories_json?: string;
+  freeze_schema_version?: number;
+  freeze_record_json?: string;
 }
 interface ClaimTaskResponse {
   has_task: boolean;
@@ -115,6 +144,7 @@ interface ClaimTaskResponse {
   environment_image_digest?: string;
   environment_identity?: string;
   work_item_id?: string;
+  work_attempt_id?: string;
   collaboration_context_token?: string;
   execution_environment_json?: string;
   target_ref?: string;
@@ -292,6 +322,10 @@ interface WorkerServiceClient extends grpc.Client {
     metadata: grpc.Metadata,
     callback: (error: grpc.ServiceError | null, response: RenewOperationLeaseResponse) => void,
   ): grpc.ClientUnaryCall;
+  UploadWorkspaceRecoveryArtifact(
+    metadata: grpc.Metadata,
+    callback: (error: grpc.ServiceError | null, response: UploadWorkspaceRecoveryArtifactResponse) => void,
+  ): grpc.ClientWritableStream<UploadWorkspaceRecoveryArtifactRequest>;
   FreezeWorkspaceBase(
     request: FreezeWorkspaceBaseRequest,
     metadata: grpc.Metadata,
@@ -463,6 +497,9 @@ export interface GrpcServerOptions {
   workStore?: WorkOrchestrationStore;
   publicationStore?: WorkPublicationStore;
   changeRequestStore?: WorkChangeRequestStore;
+  recoveryArtifactStore?: WorkspaceRecoveryArtifactStore;
+  recoveryUploadRoot?: string;
+  recoveryUploadMaxBytes?: number;
 }
 
 export interface GrpcClientOptions {
@@ -471,6 +508,7 @@ export interface GrpcClientOptions {
   supportedRuntimeProfiles?: string[];
   supportedWorkspacePermissionModels?: Array<"shared-gid-v1" | "single-uid-v2">;
   supportedTargetRefs?: string[];
+  supportedTaskSchemaVersions?: number[];
   supportedTargetsJson?: string;
 }
 
@@ -561,13 +599,17 @@ export async function startExpertWorkerGrpcServer(
         call.request.supported_runtime_profiles ?? [],
       );
       const supportedTargetRefs = call.request.supported_target_refs ?? [];
+      const supportedTaskSchemaVersions = call.request.supported_task_schema_versions ?? [];
+      if (supportedTaskSchemaVersions.some((version) => !Number.isSafeInteger(version) || version < 1 || version > 3))
+        throw new Error("INVALID_TASK_SCHEMA_CAPABILITY");
       const compatibility =
-        supportedBackend !== undefined || advertisedWorkspacePermissionModels.length > 0 || supportedTargetRefs.length > 0
+        supportedBackend !== undefined || advertisedWorkspacePermissionModels.length > 0 || supportedTargetRefs.length > 0 || supportedTaskSchemaVersions.length > 0
           ? {
               ...(supportedBackend ? { backend: supportedBackend } : {}),
               runtimeProfiles: call.request.supported_runtime_profiles ?? [],
               workspacePermissionModels: advertisedWorkspacePermissionModels,
               ...(supportedTargetRefs.length > 0 ? { supportedTargetRefs } : {}),
+              ...(supportedTaskSchemaVersions.length > 0 ? { supportedTaskSchemaVersions } : {}),
             }
           : undefined;
       const claim = tasks.claim(call.request.worker_id, Date.now(), 30_000, call.request.expert_id, compatibility);
@@ -651,6 +693,7 @@ export async function startExpertWorkerGrpcServer(
                 environment_image_digest: claim.environmentImageDigest ?? "",
                 environment_identity: claim.environmentIdentity ?? "",
                 work_item_id: claim.workItemId ?? "",
+                work_attempt_id: claim.workAttemptId ?? "",
                 collaboration_context_token: claim.collaborationToken ?? "",
                 ...(() => {
                   const snapshotEnv = claim.deploymentSnapshot?.executor.environment;
@@ -1681,6 +1724,145 @@ export async function startExpertWorkerGrpcServer(
     }
   };
 
+  const completedRecoveryUploads = new Map<
+    string,
+    { workerId: string; uploadDigest: string; ref: WorkspaceRecoveryArtifactRef }
+  >();
+
+  const uploadWorkspaceRecoveryArtifact = (
+    call: grpc.ServerReadableStream<UploadWorkspaceRecoveryArtifactRequest, UploadWorkspaceRecoveryArtifactResponse>,
+    callback: grpc.sendUnaryData<UploadWorkspaceRecoveryArtifactResponse>,
+  ) => {
+    let workerId: string;
+    try {
+      workerId = authenticatedWorkerId(workers, call.metadata);
+    } catch (error) {
+      callback(error as grpc.ServiceError, null);
+      return;
+    }
+    const recoveryArtifactStore = options.recoveryArtifactStore;
+    const recoveryUploadRoot = options.recoveryUploadRoot;
+    if (!recoveryArtifactStore || !recoveryUploadRoot) {
+      call.resume();
+      callback(grpcError(grpc.status.FAILED_PRECONDITION, "RECOVERY_ARTIFACT_STORE_UNAVAILABLE"), null);
+      return;
+    }
+    const maxBytes = options.recoveryUploadMaxBytes ?? 64 * 1024 * 1024;
+    let upload: WorkspaceRecoveryUpload | null = null;
+    let uploadId = "";
+    let manifestDigest = "";
+    let totalBytes = -1;
+    let finalSeen = false;
+    let failed = false;
+    let replayRef: WorkspaceRecoveryArtifactRef | null = null;
+
+    const fail = (code: grpc.status, message: string) => {
+      if (failed) return;
+      failed = true;
+      upload?.abort();
+      upload = null;
+      callback(grpcError(code, message), null);
+    };
+
+    call.on("data", (chunk: UploadWorkspaceRecoveryArtifactRequest) => {
+      if (failed) return;
+      try {
+        requireIdentityMatch(workerId, chunk.worker_id);
+        if (finalSeen) {
+          fail(grpc.status.FAILED_PRECONDITION, "INVALID_RECOVERY_UPLOAD");
+          return;
+        }
+        const chunkUploadId = chunk.upload_id?.trim() ?? "";
+        const chunkDigest = chunk.manifest_digest?.trim().toLowerCase() ?? "";
+        const chunkTotal = Number(chunk.total_bytes);
+        const sequence = Number(chunk.sequence);
+        if (
+          !chunkUploadId ||
+          !/^[A-Za-z0-9._:-]{1,128}$/.test(chunkUploadId) ||
+          !/^[a-f0-9]{64}$/.test(chunkDigest) ||
+          !Number.isSafeInteger(chunkTotal) ||
+          chunkTotal < 0 ||
+          !Number.isSafeInteger(sequence) ||
+          sequence < 0
+        ) {
+          fail(grpc.status.FAILED_PRECONDITION, "INVALID_RECOVERY_UPLOAD");
+          return;
+        }
+        if (!upload && !replayRef) {
+          uploadId = chunkUploadId;
+          manifestDigest = chunkDigest;
+          totalBytes = chunkTotal;
+          const existing = completedRecoveryUploads.get(uploadId);
+          if (existing) {
+            if (existing.workerId !== workerId || existing.uploadDigest !== manifestDigest) {
+              fail(grpc.status.FAILED_PRECONDITION, "RECOVERY_UPLOAD_CONFLICT");
+              return;
+            }
+            replayRef = existing.ref;
+          } else {
+            upload = new WorkspaceRecoveryUpload(recoveryUploadRoot, {
+              totalBytes,
+              digest: manifestDigest,
+              maxBytes,
+            });
+          }
+        } else if (uploadId !== chunkUploadId || manifestDigest !== chunkDigest || totalBytes !== chunkTotal) {
+          fail(grpc.status.FAILED_PRECONDITION, "INVALID_RECOVERY_UPLOAD");
+          return;
+        }
+        if (!replayRef && upload) {
+          const bytes = Buffer.isBuffer(chunk.chunk_bytes) ? chunk.chunk_bytes : Buffer.from(chunk.chunk_bytes ?? []);
+          if (bytes.length > 0 || totalBytes > 0) {
+            upload.append(sequence, bytes);
+          }
+        }
+        if (chunk.final_chunk) {
+          finalSeen = true;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "INVALID_RECOVERY_UPLOAD";
+        fail(grpc.status.FAILED_PRECONDITION, message);
+      }
+    });
+
+    call.on("error", () => {
+      if (failed) return;
+      failed = true;
+      upload?.abort();
+      upload = null;
+    });
+
+    call.on("end", () => {
+      if (failed) return;
+      try {
+        if (!finalSeen || (!replayRef && !upload)) {
+          fail(grpc.status.FAILED_PRECONDITION, "INVALID_RECOVERY_UPLOAD");
+          return;
+        }
+        let ref: WorkspaceRecoveryArtifactRef;
+        if (replayRef) {
+          ref = replayRef;
+        } else {
+          const payloadBytes = upload!.finish();
+          upload = null;
+          const artifactInput = decodeWorkspaceRecoveryArtifactUpload(payloadBytes);
+          ref = recoveryArtifactStore.create(artifactInput);
+          completedRecoveryUploads.set(uploadId, { workerId, uploadDigest: manifestDigest, ref });
+        }
+        callback(null, {
+          artifact_id: ref.artifactId,
+          manifest_digest: ref.manifestDigest,
+          created_at: String(ref.createdAt),
+          byte_length: String(ref.byteLength),
+          version: ref.version,
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : "INVALID_RECOVERY_UPLOAD";
+        fail(grpc.status.FAILED_PRECONDITION, message);
+      }
+    });
+  };
+
   const freezeWorkspaceBase: UnaryHandler<FreezeWorkspaceBaseRequest, FreezeWorkspaceBaseResponse> = (
     call,
     callback,
@@ -1691,6 +1873,54 @@ export async function startExpertWorkerGrpcServer(
       if (!options.workStore) {
         throw grpcError(grpc.status.FAILED_PRECONDITION, "WORK_STORE_UNAVAILABLE");
       }
+      const freezeSchemaVersion = Number(call.request.freeze_schema_version ?? 0);
+      if (freezeSchemaVersion !== 0) {
+        if (freezeSchemaVersion !== 1) {
+          throw grpcError(grpc.status.FAILED_PRECONDITION, "UNSUPPORTED_FREEZE_SCHEMA_VERSION");
+        }
+        if (!options.recoveryArtifactStore) {
+          throw grpcError(grpc.status.FAILED_PRECONDITION, "RECOVERY_ARTIFACT_STORE_UNAVAILABLE");
+        }
+        const uploadId = call.request.recovery_upload_id?.trim() ?? "";
+        const completed = completedRecoveryUploads.get(uploadId);
+        if (!uploadId || !completed || completed.workerId !== workerId) {
+          throw grpcError(grpc.status.FAILED_PRECONDITION, "WORKSPACE_RECOVERY_ARTIFACT_REQUIRED");
+        }
+        let baselines: WorkspaceRepositoryBaseInfo[];
+        try {
+          const parsed = JSON.parse(call.request.observed_repositories_json ?? "");
+          if (!Array.isArray(parsed) || parsed.length === 0) {
+            throw new Error("INVALID_OBSERVED_REPOSITORIES");
+          }
+          baselines = parsed as WorkspaceRepositoryBaseInfo[];
+        } catch {
+          throw grpcError(grpc.status.FAILED_PRECONDITION, "INVALID_OBSERVED_REPOSITORIES");
+        }
+        const result = options.workStore.freezeAuthorizedWorkspaceBaseline({
+          workerId,
+          workspaceKey: call.request.workspace_key,
+          runId: call.request.run_id,
+          taskFencing: Number(call.request.fencing),
+          targetRef: call.request.target_ref?.trim() ?? "",
+          targetFencing: Number(call.request.target_fencing ?? 0),
+          targetConfigRevision: call.request.target_config_revision?.trim() ?? "",
+          baselines,
+          recoveryArtifactStore: options.recoveryArtifactStore,
+          recoveryArtifact: completed.ref,
+        });
+        const first = result.record.repositories[0]?.baseline;
+        callback(null, {
+          already_frozen: result.alreadyFrozen,
+          base_commit: first?.baseCommit ?? "",
+          branch: first?.branch ?? "",
+          detached: first?.detached ?? false,
+          initial_summary_json: first ? JSON.stringify(first.initialSummary) : "{}",
+          repositories_json: JSON.stringify(result.record.repositories.map((item) => item.baseline)),
+          freeze_schema_version: 1,
+          freeze_record_json: JSON.stringify(result.record),
+        });
+        return;
+      }
       const targetRef = call.request.target_ref?.trim() ?? "";
       if (targetRef) {
         const targetFencing = Number(call.request.target_fencing ?? 0);
@@ -1699,6 +1929,9 @@ export async function startExpertWorkerGrpcServer(
           workerId,
           fencing: targetFencing,
         });
+      }
+      if (call.request.repositories_json || tasks.hasMultiRepositoryTaskForWorkspace(call.request.workspace_key)) {
+        throw grpcError(grpc.status.FAILED_PRECONDITION, "MULTI_REPO_EXECUTION_NOT_SUPPORTED");
       }
       const result = options.workStore.freezeWorkspaceBase({
         workspaceKey: call.request.workspace_key,
@@ -1716,6 +1949,7 @@ export async function startExpertWorkerGrpcServer(
         branch: result.branch,
         detached: result.detached,
         initial_summary_json: result.initialSummaryJson,
+        repositories_json: result.repositoriesJson ?? "",
       });
     } catch (error) {
       if (error && typeof error === "object" && "code" in error) {
@@ -1725,7 +1959,12 @@ export async function startExpertWorkerGrpcServer(
       const message = error instanceof Error ? error.message : "FREEZE_WORKSPACE_BASE_FAILED";
       const code =
         message === "WORKSPACE_BASE_CONFLICT" ||
+        message === "MULTI_REPO_EXECUTION_NOT_SUPPORTED" ||
         message === "WORKSPACE_OWNER_MISMATCH" ||
+        message.startsWith("WORKSPACE_FREEZE_") ||
+        message.startsWith("WORKSPACE_BASELINE_") ||
+        message.startsWith("WORKSPACE_RECOVERY_") ||
+        message.startsWith("INVALID_WORKSPACE_") ||
         message.startsWith("TARGET_LEASE_") ||
         message.startsWith("TARGET_QUARANTINED")
           ? grpc.status.FAILED_PRECONDITION
@@ -1744,6 +1983,7 @@ export async function startExpertWorkerGrpcServer(
     ClaimTask: claimTask,
     RenewLease: renewLease,
     RenewOperationLease: renewOperationLease,
+    UploadWorkspaceRecoveryArtifact: uploadWorkspaceRecoveryArtifact,
     FreezeWorkspaceBase: freezeWorkspaceBase,
     CompleteTask: completeTask,
     FailTask: failTask,
@@ -1826,11 +2066,16 @@ function parseClaimDeploymentSnapshot(value: string): DeploymentTaskSnapshot {
   } catch {
     throw new Error("INVALID_CLAIM_DEPLOYMENT_SNAPSHOT");
   }
+  const hasValidMultiRepoAuth =
+    result?.repository === null &&
+    result.workspaceAuthorization?.version === 1 &&
+    Array.isArray(result.workspaceAuthorization.repositories) &&
+    result.workspaceAuthorization.repositories.length > 0;
   if (
     !result ||
     !result.deploymentId ||
     !Number.isSafeInteger(result.configVersion) ||
-    !result.repository ||
+    (!result.repository && !hasValidMultiRepoAuth) ||
     !result.executor ||
     !["claude", "codex"].includes(result.executor.backend)
   )
@@ -1876,6 +2121,7 @@ export class ExpertWorkerClient {
   private readonly supportedRuntimeProfiles: string[];
   private readonly supportedWorkspacePermissionModels: Array<"shared-gid-v1" | "single-uid-v2">;
   private readonly supportedTargetRefs: string[];
+  private readonly supportedTaskSchemaVersions: number[];
   private readonly supportedTargetsJson: string;
 
   constructor(address: string, identity: { workerId: string; credential: string }, options: GrpcClientOptions = {}) {
@@ -1894,6 +2140,7 @@ export class ExpertWorkerClient {
     this.supportedRuntimeProfiles = options.supportedRuntimeProfiles ?? [];
     this.supportedWorkspacePermissionModels = options.supportedWorkspacePermissionModels ?? [];
     this.supportedTargetRefs = options.supportedTargetRefs ?? [];
+    this.supportedTaskSchemaVersions = options.supportedTaskSchemaVersions ?? [1, 2];
     this.supportedTargetsJson = options.supportedTargetsJson ?? "";
   }
 
@@ -1940,6 +2187,34 @@ export class ExpertWorkerClient {
     );
   }
 
+  uploadWorkspaceRecoveryArtifact(request: {
+    workerId: string;
+    uploadId: string;
+    manifestDigest: string;
+    totalBytes: number;
+    chunks: Buffer[];
+  }): Promise<UploadWorkspaceRecoveryArtifactResponse> {
+    return new Promise((resolve, reject) => {
+      const stream = this.client.UploadWorkspaceRecoveryArtifact(this.metadata, (error, response) => {
+        if (error) reject(error);
+        else resolve(response);
+      });
+      const chunks = request.chunks.length > 0 ? request.chunks : [Buffer.alloc(0)];
+      chunks.forEach((chunk, index) => {
+        stream.write({
+          worker_id: request.workerId,
+          upload_id: request.uploadId,
+          sequence: String(index),
+          chunk_bytes: chunk,
+          final_chunk: index === chunks.length - 1,
+          manifest_digest: request.manifestDigest,
+          total_bytes: String(request.totalBytes),
+        });
+      });
+      stream.end();
+    });
+  }
+
   freezeWorkspaceBase(request: {
     workerId: string;
     workspaceKey: string;
@@ -1952,6 +2227,11 @@ export class ExpertWorkerClient {
     branch: string;
     detached: boolean;
     initialSummaryJson: string;
+    repositoriesJson?: string;
+    freezeSchemaVersion?: number;
+    recoveryUploadId?: string;
+    observedRepositoriesJson?: string;
+    targetConfigRevision?: string;
   }): Promise<FreezeWorkspaceBaseResponse> {
     return unary((callback) =>
       this.client.FreezeWorkspaceBase(
@@ -1967,6 +2247,11 @@ export class ExpertWorkerClient {
           branch: request.branch,
           detached: request.detached,
           initial_summary_json: request.initialSummaryJson,
+          repositories_json: request.repositoriesJson ?? "",
+          freeze_schema_version: request.freezeSchemaVersion ?? 0,
+          recovery_upload_id: request.recoveryUploadId ?? "",
+          observed_repositories_json: request.observedRepositoriesJson ?? "",
+          target_config_revision: request.targetConfigRevision ?? "",
         },
         this.metadata,
         callback,
@@ -1985,6 +2270,7 @@ export class ExpertWorkerClient {
           supported_runtime_profiles: this.supportedRuntimeProfiles,
           supported_workspace_permission_models: this.supportedWorkspacePermissionModels,
           supported_target_refs: this.supportedTargetRefs,
+          supported_task_schema_versions: this.supportedTaskSchemaVersions,
           supported_targets_json: this.supportedTargetsJson,
         },
         this.metadata,
@@ -2018,6 +2304,7 @@ export class ExpertWorkerClient {
         : {}),
       ...(response.workspace_key ? { workspaceKey: response.workspace_key } : {}),
       ...(response.work_item_id ? { workItemId: response.work_item_id } : {}),
+      ...(response.work_attempt_id ? { workAttemptId: response.work_attempt_id } : {}),
       ...(response.collaboration_context_token ? { collaborationToken: response.collaboration_context_token } : {}),
       ...(Number(response.environment_revision) > 0 &&
       response.environment_image &&

@@ -8,6 +8,8 @@ export interface TransportExecRequest {
   envSetupCommand?: string;
   stdin?: string;
   timeoutMs?: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
   signal?: AbortSignal;
   onStdout?: (chunk: string) => void;
   onStderr?: (chunk: string) => void;
@@ -92,6 +94,9 @@ export class SshCommandTransport implements RemoteCommandTransport {
   constructor(private readonly target: SshTargetConfig) {}
 
   async exec(req: TransportExecRequest): Promise<TransportExecResult> {
+    for (const limit of [req.maxStdoutBytes, req.maxStderrBytes]) {
+      if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) throw new Error("INVALID_REMOTE_OUTPUT_LIMIT");
+    }
     const start = Date.now();
     const remoteCmd = buildRemoteShellCommand({
       cwd: req.cwd,
@@ -105,6 +110,9 @@ export class SshCommandTransport implements RemoteCommandTransport {
       let stderr = "";
       let timedOut = false;
       let cancelled = false;
+      let outputExceeded = false;
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
       let settled = false;
 
       const child = spawn("ssh", args, { stdio: ["pipe", "pipe", "pipe"] });
@@ -115,7 +123,7 @@ export class SshCommandTransport implements RemoteCommandTransport {
         if (timer) clearTimeout(timer);
         if (req.signal && onAbort) req.signal.removeEventListener("abort", onAbort);
         resolve({
-          exitCode,
+          exitCode: outputExceeded ? null : exitCode,
           stdout,
           stderr,
           durationMs: Date.now() - start,
@@ -154,12 +162,24 @@ export class SshCommandTransport implements RemoteCommandTransport {
           : undefined;
       timer?.unref();
 
+      const stopOnOverflow = () => {
+        if (outputExceeded) return;
+        outputExceeded = true;
+        child.kill("SIGTERM");
+        setTimeout(() => { if (!settled) child.kill("SIGKILL"); }, 3_000).unref();
+      };
       child.stdout.on("data", (chunk: Buffer) => {
+        if (outputExceeded) return;
+        stdoutBytes += chunk.length;
+        if (req.maxStdoutBytes !== undefined && stdoutBytes > req.maxStdoutBytes) { stopOnOverflow(); return; }
         const text = chunk.toString("utf8");
         stdout += text;
         req.onStdout?.(text);
       });
       child.stderr.on("data", (chunk: Buffer) => {
+        if (outputExceeded) return;
+        stderrBytes += chunk.length;
+        if (req.maxStderrBytes !== undefined && stderrBytes > req.maxStderrBytes) { stopOnOverflow(); return; }
         const text = chunk.toString("utf8");
         stderr += text;
         req.onStderr?.(text);

@@ -275,20 +275,134 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
       add("review", "review");
     }
 
-    if (needsPublication) {
-      add("publication", "prepare");
-      if (approvalCapabilities.has("publish_work_branch")) {
-        add("approval", "publish_work_branch", { resource: null });
+    const repoResources = Object.keys(input.policyContext.resourcePolicies ?? {})
+      .filter((key) => key.startsWith("repo:"))
+      .sort();
+    const changedReposFact = input.runtime.facts["workspace.changed_repositories"];
+    const changedRepoSet =
+      typeof changedReposFact === "string" && changedReposFact.trim().length > 0
+        ? new Set(
+            changedReposFact
+              .split(",")
+              .map((item) => item.trim())
+              .filter((item) => item.length > 0)
+              .map((item) => (item.startsWith("repo:") ? item : `repo:${item}`)),
+          )
+        : null;
+    const isMultiRepoDelivery = repoResources.length > 1;
+    const deliveryResources = isMultiRepoDelivery
+      ? changedRepoSet && changedRepoSet.size > 0
+        ? repoResources.filter((key) => changedRepoSet.has(key))
+        : repoResources
+      : [];
+
+    if (isMultiRepoDelivery && (needsPublication || needsChangeRequest)) {
+      const reviewNode = previous as DagNode | null;
+      let approvalNode: DagNode | null = null;
+      const prepareNodes: DagNode[] = [];
+      const pushNodes: DagNode[] = [];
+
+      if (needsPublication) {
+        for (const repoResource of deliveryResources) {
+          const repoSubject = subjectForResource(input.runtime, repoResource) ?? input.runtime.subject;
+          const prepareNode: DagNode = {
+            id: "publication:r" + revision + ":" + ++sequence,
+            kind: "publication",
+            capability: "prepare",
+            subject: repoSubject,
+            resource: repoResource,
+            mutates: false,
+            requirements: [],
+          };
+          nodes.push(prepareNode);
+          if (reviewNode) edges.push({ from: reviewNode.id, to: prepareNode.id });
+          prepareNodes.push(prepareNode);
+        }
+
+        if (approvalCapabilities.has("publish_work_branch")) {
+          approvalNode = {
+            id: "approval:r" + revision + ":" + ++sequence,
+            kind: "approval",
+            capability: "publish_work_branch",
+            subject: input.runtime.subject,
+            resource: null,
+            mutates: false,
+            requirements: [],
+          };
+          nodes.push(approvalNode);
+          for (const prep of prepareNodes) edges.push({ from: prep.id, to: approvalNode.id });
+        }
+
+        for (let idx = 0; idx < deliveryResources.length; idx += 1) {
+          const repoResource = deliveryResources[idx]!;
+          const prep = prepareNodes[idx]!;
+          const repoSubject = subjectForResource(input.runtime, repoResource) ?? input.runtime.subject;
+          const pushNode: DagNode = {
+            id: "publication:r" + revision + ":" + ++sequence,
+            kind: "publication",
+            capability: "push",
+            subject: repoSubject,
+            resource: repoResource,
+            mutates: false,
+            requirements: [],
+          };
+          nodes.push(pushNode);
+          edges.push({ from: approvalNode ? approvalNode.id : prep.id, to: pushNode.id });
+          pushNodes.push(pushNode);
+        }
       }
-      add("publication", "push");
-    }
 
-    if (approvalCapabilities.has("work_completion")) {
-      add("approval", "work_completion", { resource: null });
-    }
+      if (approvalCapabilities.has("work_completion")) {
+        const completionApproval: DagNode = {
+          id: "approval:r" + revision + ":" + ++sequence,
+          kind: "approval",
+          capability: "work_completion",
+          subject: input.runtime.subject,
+          resource: null,
+          mutates: false,
+          requirements: [],
+        };
+        nodes.push(completionApproval);
+        for (const upstream of pushNodes.length > 0 ? pushNodes : reviewNode ? [reviewNode] : []) {
+          edges.push({ from: upstream.id, to: completionApproval.id });
+        }
+      }
 
-    if (needsChangeRequest) {
-      add("change_request", "create");
+      if (needsChangeRequest) {
+        for (let idx = 0; idx < deliveryResources.length; idx += 1) {
+          const repoResource = deliveryResources[idx]!;
+          const pushNode = pushNodes[idx];
+          const repoSubject = subjectForResource(input.runtime, repoResource) ?? input.runtime.subject;
+          const crNode: DagNode = {
+            id: "change_request:r" + revision + ":" + ++sequence,
+            kind: "change_request",
+            capability: "create",
+            subject: repoSubject,
+            resource: repoResource,
+            mutates: false,
+            requirements: [],
+          };
+          nodes.push(crNode);
+          if (pushNode) edges.push({ from: pushNode.id, to: crNode.id });
+          else if (reviewNode) edges.push({ from: reviewNode.id, to: crNode.id });
+        }
+      }
+    } else {
+      if (needsPublication) {
+        add("publication", "prepare");
+        if (approvalCapabilities.has("publish_work_branch")) {
+          add("approval", "publish_work_branch", { resource: null });
+        }
+        add("publication", "push");
+      }
+
+      if (approvalCapabilities.has("work_completion")) {
+        add("approval", "work_completion", { resource: null });
+      }
+
+      if (needsChangeRequest) {
+        add("change_request", "create");
+      }
     }
 
     if (nodes.length === 0 && needsAttempt && !input.work.activeWorkAttemptId) {

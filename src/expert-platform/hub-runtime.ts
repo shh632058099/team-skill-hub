@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import { ExpertTaskStore } from "./task-store.js";
 import { PersistentWorkerRegistry } from "./persistent-worker-registry.js";
 import { startExpertWorkerGrpcServer } from "./grpc-transport.js";
@@ -7,6 +7,7 @@ import { ExpertStore } from "./expert-store.js";
 import { WorkOrchestrationStore } from "./work-orchestration-store.js";
 import { WorkPublicationStore } from "./work-publication-store.js";
 import { WorkChangeRequestStore } from "./work-change-request-store.js";
+import { WorkspaceRecoveryArtifactStore } from "./workspace-recovery-artifact-store.js";
 
 export async function startExpertHubRuntimeFromEnv(
   env: Record<string, string | undefined>,
@@ -46,11 +47,22 @@ export async function startExpertHubRuntimeFromEnv(
     ) {
       throw new Error("INVALID_WORKER_BOOTSTRAP_CONFIG");
     }
+    const recoveryRoot =
+      env.EXPERT_RECOVERY_ARTIFACT_ROOT?.trim() ||
+      path.join(path.dirname(runtimeDb), "workspace-recovery-artifacts");
+    const recoveryUploadRoot =
+      env.EXPERT_RECOVERY_UPLOAD_ROOT?.trim() ||
+      path.join(path.dirname(runtimeDb), "workspace-recovery-uploads");
+    mkdirSync(recoveryUploadRoot, { recursive: true, mode: 0o700 });
+    const recoveryArtifactStore = new WorkspaceRecoveryArtifactStore(recoveryRoot);
+
     const server = await startExpertWorkerGrpcServer(tasks, workers, grpcAddress, {
       experts,
       workStore,
       publicationStore,
       changeRequestStore,
+      recoveryArtifactStore,
+      recoveryUploadRoot,
       ...(bootstrapToken ? { bootstrapToken } : {}),
       bootstrapAutoApprove,
       bootstrapAllowedCapabilities,

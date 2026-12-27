@@ -2,8 +2,19 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   normalizeVerificationPolicy,
+  mergeVerificationPolicies,
   selectVerificationPolicySteps,
 } from "../src/expert-platform/verification-policy.js";
+
+test("repository verification policies merge identical steps and reject conflicting definitions", () => {
+  const build = { id: "build", type: "command", argv: ["make"], timeoutMs: 30000, evidenceType: "build" };
+  const unit = { id: "unit", type: "command", argv: ["ctest"], timeoutMs: 30000, evidenceType: "unit_test" };
+  const merged = mergeVerificationPolicies([[build, unit], [{ ...build, argv: ["make"] }]]);
+  assert.deepEqual(merged.map((step) => step.id), ["build", "unit"]);
+  assert.equal(merged[1]?.method?.framework, "ctest");
+  assert.equal(mergeVerificationPolicies([[build, build]]).length, 1);
+  assert.throws(() => mergeVerificationPolicies([[build], [{ ...build, argv: ["ninja"] }]]), /VERIFICATION_POLICY_CONFLICT/);
+});
 
 test("verification policy records CTest method independently from unit-test evidence", () => {
   const [step] = normalizeVerificationPolicy([

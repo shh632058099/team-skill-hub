@@ -2605,6 +2605,11 @@ export async function startServer(
         .max(100)
         .optional()
         .default([]),
+      workspaceRepositories: z.array(z.object({
+        repositoryId: z.string().trim().min(1).max(200),
+        repositoryPath: z.string().min(1).max(4096),
+        editablePaths: z.array(z.string().min(1).max(4096)).min(1).max(100),
+      }).strict()).min(1).max(100).optional(),
       principals: z.array(z.string().trim().min(1).max(200)).max(100),
       runtimeProfile: z.enum(RUNTIME_PROFILE_IDS),
       executor: z
@@ -3017,8 +3022,14 @@ export async function startServer(
           }
         }
         withExpertStore((store) => {
-          store.getDeployment(request.params.id);
-          store.putDeployment(parsed.data);
+          const current = store.getDeployment(request.params.id);
+          // Older clients omit this field; omission must not silently remove a security scope.
+          store.putDeployment({
+            ...parsed.data,
+            ...(parsed.data.workspaceRepositories === undefined && current.workspaceRepositories !== undefined
+              ? { workspaceRepositories: current.workspaceRepositories }
+              : {}),
+          });
         });
         return {
           deployment: withExpertStore((store) => store.getDeployment(request.params.id)),

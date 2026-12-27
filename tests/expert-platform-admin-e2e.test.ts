@@ -468,6 +468,25 @@ test("Admin expert configuration UI manages definitions and execution configurat
       urlDeploymentBody.deployment.repositories[0]?.verificationPolicy?.required.map((step) => step.evidenceType),
       ["build", "unit_test"],
     );
+    const scopedDeploymentBody = {
+      id: "scoped-deployment", expertId: "ota",
+      repositories: [{ url: "https://github.com/example/ota-firmware.git", branch: "main" }],
+      principals: ["team-a"], runtimeProfile: "claude-workspace-write", active: true,
+      executor: { backend: "claude", modelConfig: { providerId: "router", model: "test-model", baseUrl: "https://router.example/v1", wireApi: "anthropic-messages", credentialRef: "bst-router", allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"] } },
+      workspaceRepositories: [{ repositoryId: urlDeploymentBody.deployment.repositoryIds[0], repositoryPath: ".", editablePaths: ["src"] }],
+    };
+    const scopedDeployment = await fetch(base + "/admin/api/expert-config/deployments", {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(scopedDeploymentBody),
+    });
+    assert.equal(scopedDeployment.status, 201);
+    const { workspaceRepositories: _scope, ...legacyUpdate } = scopedDeploymentBody;
+    const updatedScopedDeployment = await fetch(base + "/admin/api/expert-config/deployments/scoped-deployment", {
+      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(legacyUpdate),
+    });
+    assert.equal(updatedScopedDeployment.status, 200);
+    const updatedScopedBody = await updatedScopedDeployment.json() as { deployment: { workspaceRepositories: unknown } };
+    assert.deepEqual(updatedScopedBody.deployment.workspaceRepositories, scopedDeploymentBody.workspaceRepositories);
+
     const alternateRerunDeployment = await fetch(base + "/admin/api/expert-config/deployments", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1208,6 +1227,8 @@ test("Admin expert configuration UI manages definitions and execution configurat
     });
     assert.equal(deletedMigratedLegacyDeployment.status, 200);
 
+    const deletedScopedDeployment = await fetch(base + "/admin/api/expert-config/deployments/scoped-deployment", { method: "DELETE" });
+    assert.equal(deletedScopedDeployment.status, 200);
     const deletedDefinition = await fetch(base + "/admin/api/expert-config/definitions/ota", { method: "DELETE" });
     assert.equal(deletedDefinition.status, 200);
     assert.equal((await deletedDefinition.json()).deleted, true);

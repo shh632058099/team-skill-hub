@@ -35,6 +35,9 @@ import {
 } from "./git-change-request-provider.js";
 import type { ChangeRequestProvider } from "./change-request-provider.js";
 import { assertWorkspaceProcessIdentity, supportsSingleUidWorkspace } from "./workspace-process-identity.js";
+import { encodeWorkspaceRecoveryArtifactUpload } from "./workspace-recovery-upload-codec.js";
+import { computeWorkspaceSubjectRevision } from "./workspace-subject-revision.js";
+import { validateWorkspaceDelta } from "./workspace-delta-guard.js";
 import {
   cleanupExecutionEnvironmentImages,
   cleanupOrphanedExecutionEnvironmentImages,
@@ -209,6 +212,17 @@ export function createExpertWorkerRuntime(
           );
           continue;
         }
+        if (target.editablePaths !== undefined && !config.enableMultiRepoExecution) {
+          summaries.push(
+            sshTargetCapabilitySummary(target, {
+              clis: [],
+              status: "misconfigured",
+              errorCode: "MULTI_REPO_EXECUTION_NOT_SUPPORTED",
+              blockedReason: "Multi-repository isolation and baseline support are not yet available on this worker",
+            }),
+          );
+          continue;
+        }
         const probe = await exec.preflight(binding);
         summaries.push(
           sshTargetCapabilitySummary(target, {
@@ -256,6 +270,7 @@ export function createExpertWorkerRuntime(
         supportedBackend: config.executorBackend,
         supportedRuntimeProfiles: config.supportedRuntimeProfiles ?? [],
         supportedWorkspacePermissionModels,
+        supportedTaskSchemaVersions: config.enableMultiRepoExecution ? [1, 2, 3] : [1, 2],
         ...(config.sshTargets?.length
           ? { supportedTargetRefs: config.sshTargets.map((t) => t.targetRef) }
           : {}),
@@ -402,14 +417,22 @@ export function createExpertWorkerRuntime(
         const auth = resolveHttpsPushAuth(snapshot.credentialRef);
 
         if (claim.operation === "prepare") {
+          const isSubRepo = Boolean(snapshot.repositoryPath && snapshot.repositoryPath !== ".");
+          const effectiveSummary = isSubRepo
+            ? await sshExecutor.collectChangeSummary(
+                binding,
+                claim.baseCommit,
+                path.posix.resolve(snapshot.workspacePath, snapshot.repositoryPath!),
+              )
+            : snapshot.approvedChangeSummary;
           const approvedPaths = [
-            ...snapshot.approvedChangeSummary.changedFiles,
-            ...snapshot.approvedChangeSummary.addedFiles,
-            ...snapshot.approvedChangeSummary.deletedFiles,
+            ...effectiveSummary.changedFiles,
+            ...effectiveSummary.addedFiles,
+            ...effectiveSummary.deletedFiles,
           ];
           const prepared = await sshExecutor.preparePublication(binding, {
             workspaceKey: binding.workspaceKey,
-            repositoryPath: ".",
+            repositoryPath: snapshot.repositoryPath ?? ".",
             baseCommit: claim.baseCommit,
             branchName: claim.branchName,
             commitMessage: claim.commitMessage,
@@ -417,8 +440,10 @@ export function createExpertWorkerRuntime(
             authorEmail: claim.commitAuthorEmail,
             commitTimestamp: claim.commitTimestamp,
             approvedPaths,
-            expectedSummary: snapshot.approvedChangeSummary,
-            ...(snapshot.initialDirtyDigests ? { initialDirtyDigests: snapshot.initialDirtyDigests } : {}),
+            expectedSummary: effectiveSummary,
+            ...(snapshot.initialDirtyDigests && !isSubRepo
+              ? { initialDirtyDigests: snapshot.initialDirtyDigests }
+              : {}),
           });
           await client.completePublicationOperation(claim, {
             success: true,
@@ -435,8 +460,9 @@ export function createExpertWorkerRuntime(
           const targetRef = "refs/heads/" + claim.branchName;
           const reconciled = await sshExecutor.reconcilePublication(binding, {
             workspaceKey: binding.workspaceKey,
-            repositoryPath: ".",
+            repositoryPath: snapshot.repositoryPath ?? ".",
             remoteUrl: snapshot.repositoryUrl,
+            remoteName: snapshot.allowedPushRemote || "origin",
             targetRef,
             expectedCommitSha: claim.commitSha,
             ...auth,
@@ -470,8 +496,9 @@ export function createExpertWorkerRuntime(
         if (!claim.commitSha || !claim.pushRefspec) throw new Error("PUBLICATION_ARTIFACT_NOT_PREPARED");
         const pushed = await sshExecutor.pushPublication(binding, {
           workspaceKey: binding.workspaceKey,
-          repositoryPath: ".",
+          repositoryPath: snapshot.repositoryPath ?? ".",
           remoteUrl: snapshot.repositoryUrl,
+          remoteName: snapshot.allowedPushRemote || "origin",
           commitSha: claim.commitSha,
           pushRefspec: claim.pushRefspec,
           ...auth,
@@ -673,15 +700,29 @@ export function createExpertWorkerRuntime(
         config.capability,
         async (claim, signal, modelAttempt = 1) => {
           modelAttemptSequenceOffset = (modelAttempt - 1) * 1_000_000;
+          const multiRepoAuth = claim.deploymentSnapshot?.workspaceAuthorization;
+          const isMultiRepoTask = multiRepoAuth !== undefined;
+          if (isMultiRepoTask && !config.enableMultiRepoExecution) {
+            throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
+          }
           if (claim.executionEnvironment?.kind === "ssh-target") {
             const binding = claim.executionEnvironment;
             const target = (config.sshTargets ?? []).find((item) => item.targetRef === binding.targetRef);
             if (!target && !dependencies.createSshExecutor) {
               throw new Error(`SSH_TARGET_NOT_CONFIGURED: ${binding.targetRef}`);
             }
+            if (target?.editablePaths !== undefined && !config.enableMultiRepoExecution) {
+              throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
+            }
             const sshExecutor =
               dependencies.createSshExecutor?.(binding) ?? resolveSshTargetExecutor(config, binding);
             const base = await sshExecutor.prepareWorkspace(binding, claim.runId);
+            if (base.repositories !== undefined && !config.enableMultiRepoExecution) {
+              throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
+            }
+            if (isMultiRepoTask && (!base.repositories || base.repositories.length === 0)) {
+              throw new Error("WORKSPACE_BASELINE_REPOSITORIES_MISSING");
+            }
             if (claim.workspaceKey) {
               const workspacePermissionModel = claim.workspacePermissionModel ?? "shared-gid-v1";
               const workspaceOwnerUid = claim.workspaceOwnerUid ?? workerIdentity.uid;
@@ -700,28 +741,113 @@ export function createExpertWorkerRuntime(
                 }),
               );
             }
-            if (client.freezeWorkspaceBase && claim.workspaceKey) {
+            if (
+              isMultiRepoTask &&
+              claim.workspaceKey &&
+              !claim.baseCommit &&
+              claim.executionKind === "agent" &&
+              claim.executionWorkspaceAccess !== "read-only"
+            ) {
+              if (!client.uploadWorkspaceRecoveryArtifact || !client.freezeWorkspaceBase || !target || !claim.workItemId || !claim.workAttemptId) {
+                throw new Error("WORKSPACE_FREEZE_PREREQUISITES_MISSING");
+              }
+              const transport = new SshCommandTransport(target);
+              const repoAuthList = multiRepoAuth!.repositories;
+              const uploadRepos = [];
+              const observedBaselines = [];
+              for (const authRepo of repoAuthList) {
+                const observed = base.repositories!.find((r) => r.repositoryPath === authRepo.repositoryPath);
+                if (!observed) throw new Error("WORKSPACE_BASELINE_AUTHORIZATION_MISMATCH");
+                const idxRes = await transport.exec({ argv: ["base64", "-w0", `${observed.repositoryIdentity}/.git/index`] });
+                if (idxRes.exitCode !== 0 || idxRes.timedOut || idxRes.cancelled) {
+                  throw new Error("WORKSPACE_RECOVERY_INDEX_CAPTURE_FAILED");
+                }
+                const indexBytes = Buffer.from(idxRes.stdout.trim(), "base64");
+                const rawIndexDigest = createHash("sha256").update(indexBytes).digest("hex");
+                const entries = [];
+                for (const [relPath, digestVal] of Object.entries(observed.initialDirtyDigests ?? {})) {
+                  if (digestVal === "DELETED") {
+                    entries.push({ pathBytes: Buffer.from(relPath, "utf8"), baselineState: "absent" as const });
+                  } else {
+                    const fRes = await transport.exec({ argv: ["base64", "-w0", `${observed.repositoryIdentity}/${relPath}`] });
+                    if (fRes.exitCode !== 0) throw new Error("WORKSPACE_RECOVERY_FILE_CAPTURE_FAILED");
+                    const content = Buffer.from(fRes.stdout.trim(), "base64");
+                    const mode = digestVal.startsWith("100755:") ? 0o100755 : 0o100644;
+                    entries.push({ pathBytes: Buffer.from(relPath, "utf8"), baselineState: "present" as const, type: "file" as const, mode, content });
+                  }
+                }
+                uploadRepos.push({
+                  repositoryId: authRepo.repository.id,
+                  repositoryPath: authRepo.repositoryPath,
+                  baseCommit: observed.baseCommit,
+                  branch: observed.branch,
+                  detached: observed.detached,
+                  indexBytes,
+                  entries,
+                });
+                observedBaselines.push({ ...observed, rawIndexDigest });
+              }
+              const payload = encodeWorkspaceRecoveryArtifactUpload({
+                physicalWorkspaceId: base.workspacePath,
+                workItemId: claim.workItemId,
+                workAttemptId: claim.workAttemptId,
+                workspaceKey: claim.workspaceKey,
+                repositories: uploadRepos,
+              });
+              const uploadId = `${claim.runId}:${claim.fencing}`;
+              const chunkSize = 512 * 1024;
+              const chunks: Buffer[] = [];
+              for (let off = 0; off < payload.length; off += chunkSize) {
+                chunks.push(payload.subarray(off, Math.min(off + chunkSize, payload.length)));
+              }
+              await client.uploadWorkspaceRecoveryArtifact({
+                workerId: config.workerId,
+                uploadId,
+                manifestDigest: createHash("sha256").update(payload).digest("hex"),
+                totalBytes: payload.length,
+                chunks,
+              });
+              // Multi-repo freeze is mandatory: never catch-and-ignore failures!
+              await client.freezeWorkspaceBase({
+                workerId: config.workerId,
+                workspaceKey: claim.workspaceKey,
+                runId: claim.runId,
+                fencing: claim.fencing,
+                ...(claim.targetRef ? { targetRef: claim.targetRef } : {}),
+                ...(claim.targetFencing ? { targetFencing: claim.targetFencing } : {}),
+                targetConfigRevision: binding.targetConfigRevision,
+                repositoryIdentity: base.repositoryIdentity,
+                baseCommit: base.baseCommit,
+                branch: base.branch,
+                detached: base.detached,
+                initialSummaryJson: "{}",
+                freezeSchemaVersion: 1,
+                recoveryUploadId: uploadId,
+                observedRepositoriesJson: JSON.stringify(observedBaselines),
+              });
+            } else if (client.freezeWorkspaceBase && claim.workspaceKey) {
               try {
                 await client.freezeWorkspaceBase({
-                  workerId: config.workerId,
-                  workspaceKey: claim.workspaceKey,
-                  runId: claim.runId,
-                  fencing: claim.fencing,
-                  ...(claim.targetRef ? { targetRef: claim.targetRef } : {}),
-                  ...(claim.targetFencing ? { targetFencing: claim.targetFencing } : {}),
-                  repositoryIdentity: base.repositoryIdentity,
-                  baseCommit: base.baseCommit,
-                  branch: base.branch,
-                  detached: base.detached,
-                  initialSummaryJson: JSON.stringify({
-                    ...base.initialSummary,
-                    ...(base.initialDirtyDigests && Object.keys(base.initialDirtyDigests).length > 0
-                      ? { initialDirtyDigests: base.initialDirtyDigests }
-                      : {}),
-                  }),
+                workerId: config.workerId,
+                workspaceKey: claim.workspaceKey,
+                runId: claim.runId,
+                fencing: claim.fencing,
+                ...(claim.targetRef ? { targetRef: claim.targetRef } : {}),
+                ...(claim.targetFencing ? { targetFencing: claim.targetFencing } : {}),
+                repositoryIdentity: base.repositoryIdentity,
+                baseCommit: base.baseCommit,
+                branch: base.branch,
+                detached: base.detached,
+                initialSummaryJson: JSON.stringify({
+                  ...base.initialSummary,
+                  ...(base.initialDirtyDigests && Object.keys(base.initialDirtyDigests).length
+                    ? { initialDirtyDigests: base.initialDirtyDigests }
+                    : {}),
+                }),
+                  ...(base.repositories ? { repositoriesJson: JSON.stringify(base.repositories) } : {}),
                 });
               } catch {
-                /* Best-effort freeze if workspace row isn't created yet. */
+                // Preserve the legacy single-repository behavior until its freeze contract is migrated.
               }
             }
             const envVars = buildTargetEnvVars(target ?? ({
@@ -740,6 +866,31 @@ export function createExpertWorkerRuntime(
 
             if (claim.executionKind === "verification" && target) {
               const summary = await sshExecutor.collectChangeSummary(binding, base.baseCommit);
+              const computeVerificationSubject = async (): Promise<string> => {
+                if (!isMultiRepoTask || !base.repositories?.length) {
+                  return summary.diffStat.filesChanged > 0 ? `workspace:${summary.contentRevision}` : base.baseCommit;
+                }
+                const repos = [];
+                for (const authRepo of multiRepoAuth!.repositories) {
+                  const observed = base.repositories.find((r) => r.repositoryPath === authRepo.repositoryPath)!;
+                  const repoSummary = await sshExecutor.collectChangeSummary(binding, observed.baseCommit, observed.repositoryIdentity);
+                  repos.push({
+                    repositoryId: authRepo.repository.id,
+                    repositoryPath: authRepo.repositoryPath,
+                    baseCommit: observed.baseCommit,
+                    headCommit: observed.baseCommit,
+                    baselineDigest: createHash("sha256").update(JSON.stringify(observed.initialSummary)).digest("hex"),
+                    indexDigest: observed.indexDigest,
+                    contentRevision: repoSummary.contentRevision,
+                  });
+                }
+                return computeWorkspaceSubjectRevision({
+                  environmentIdentity: `ssh-target:${binding.targetRef}:${binding.targetConfigRevision}`,
+                  verificationConfigRevision: createHash("sha256").update(JSON.stringify(claim.validationSnapshot ?? [])).digest("hex").slice(0, 16),
+                  repositories: repos,
+                });
+              };
+              const driftSubject = await computeVerificationSubject();
               const subjectRevision =
                 summary.diffStat.filesChanged > 0 ? `workspace:${summary.contentRevision}` : base.baseCommit;
               const verificationResults: VerificationEvidenceResult[] = [];
@@ -782,6 +933,10 @@ export function createExpertWorkerRuntime(
                     verifierIdentity,
                   }),
                 );
+              }
+              const afterSubject = await computeVerificationSubject();
+              if (afterSubject !== driftSubject) {
+                throw new Error("VERIFICATION_SUBJECT_DRIFT");
               }
               const allPassed = verificationResults.every((r) => r.status === "passed");
               removeRecoveryRecord(config.repositoryRoot, binding.targetRef, binding.workspaceKey, claim.runId);
@@ -961,7 +1116,14 @@ export function createExpertWorkerRuntime(
 
             if (claim.executionWorkspaceAccess === "read-only" && target) {
               const transport = new SshCommandTransport(target);
-              const before = await captureReadOnlySnapshot(sshExecutor, transport, binding, base.repositoryPath);
+              const repoPaths =
+                isMultiRepoTask && base.repositories?.length
+                  ? base.repositories.map((r) => r.repositoryIdentity)
+                  : [base.repositoryPath];
+              const beforeSnapshots = [];
+              for (const rp of repoPaths) {
+                beforeSnapshots.push(await captureReadOnlySnapshot(sshExecutor, transport, binding, rp));
+              }
               const claudeBin = target.cliPaths?.claude ?? "claude";
               const model = claim.modelConfig?.model ?? config.claudeModel ?? "sonnet";
               // Reviewer ALWAYS runs without session persistence and never touches developer checkpoints (T24)
@@ -980,8 +1142,12 @@ export function createExpertWorkerRuntime(
                 const claudeSecrets = await prepareRemoteClaudeSecrets();
                 claudeSecretsCleanup = claudeSecrets.cleanup;
                 const streamed = await runSshClaudeStreaming(claudeBin, claudeArgs, claudeSecrets.envSetupCommand);
-                const after = await captureReadOnlySnapshot(sshExecutor, transport, binding, base.repositoryPath);
-                assertReadOnlyUnchanged(before, after);
+                const afterSnapshots = [];
+                for (let i = 0; i < repoPaths.length; i++) {
+                  const afterSnap = await captureReadOnlySnapshot(sshExecutor, transport, binding, repoPaths[i]!);
+                  assertReadOnlyUnchanged(beforeSnapshots[i]!, afterSnap);
+                  afterSnapshots.push(afterSnap);
+                }
                 return {
                   result: streamed.result,
                   source: {
@@ -989,12 +1155,17 @@ export function createExpertWorkerRuntime(
                     repositoryBranch: base.branch,
                     commitSha: base.baseCommit,
                   },
-                  workspaceChangeSummary: after.changeSummary,
+                  workspaceChangeSummary: afterSnapshots[0]!.changeSummary,
                   ...(streamed.runtimeSessionId ? { runtimeSessionId: streamed.runtimeSessionId } : {}),
                 };
               } catch (err) {
                 if (err instanceof Error && err.message === "REMOTE_CANCEL_UNCONFIRMED") {
                   cancelUnconfirmed = true;
+                } else {
+                  for (let i = 0; i < repoPaths.length; i++) {
+                    const afterSnap = await captureReadOnlySnapshot(sshExecutor, transport, binding, repoPaths[i]!);
+                    assertReadOnlyUnchanged(beforeSnapshots[i]!, afterSnap);
+                  }
                 }
                 throw err;
               } finally {
@@ -1049,6 +1220,26 @@ export function createExpertWorkerRuntime(
                   });
                 }
                 const summary = await sshExecutor.collectChangeSummary(binding, base.baseCommit);
+                if (isMultiRepoTask && base.repositories?.length) {
+                  const deltaScopes = [];
+                  for (const authRepo of multiRepoAuth!.repositories) {
+                    const observed = base.repositories.find((r) => r.repositoryPath === authRepo.repositoryPath)!;
+                    const repoSummary = await sshExecutor.collectChangeSummary(binding, observed.baseCommit, observed.repositoryIdentity);
+                    const changedPaths = [...repoSummary.changedFiles, ...repoSummary.addedFiles, ...repoSummary.deletedFiles];
+                    const nested = base.repositories
+                      .filter((other) => other.repositoryPath !== authRepo.repositoryPath && (authRepo.repositoryPath === "." || other.repositoryPath.startsWith(`${authRepo.repositoryPath}/`)))
+                      .map((other) => authRepo.repositoryPath === "." ? other.repositoryPath : other.repositoryPath.slice(authRepo.repositoryPath.length + 1));
+                    deltaScopes.push({
+                      repositoryId: authRepo.repository.id,
+                      editablePaths: authRepo.editablePaths,
+                      protectedPaths: Object.keys(observed.initialDirtyDigests ?? {}),
+                      changedPaths,
+                      stagedPaths: [],
+                      nestedRepositoryPaths: nested,
+                    });
+                  }
+                  validateWorkspaceDelta(deltaScopes, 500);
+                }
                 return {
                   result: streamed.result,
                   source: {

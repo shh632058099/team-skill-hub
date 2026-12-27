@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
+import { normalizeEditablePaths } from "./workspace-editable-paths.js";
 import type { VerificationPolicyStep } from "./verification-policy.js";
 
 export const SSH_TARGET_REF_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
@@ -61,6 +62,7 @@ export interface SshTargetConfig {
   knownHostsPath: string;
   workspacePath: string;
   repositoryPath: string;
+  editablePaths?: string[];
   buildDir?: string;
   tmpDir?: string;
   sharedCacheDir?: string;
@@ -267,7 +269,18 @@ export function parseSshTargetsJson(rawJson: string): SshTargetConfig[] {
     const privateKeyPath = requireAbsolutePath(r.privateKeyPath, `targets[${r.targetRef}].privateKeyPath`);
     const knownHostsPath = requireAbsolutePath(r.knownHostsPath, `targets[${r.targetRef}].knownHostsPath`);
     const workspacePath = requireAbsolutePath(r.workspacePath, `targets[${r.targetRef}].workspacePath`);
-    const repositoryPath = normalizeRelativeRepoPath(r.repositoryPath, r.targetRef);
+    if (r.editablePaths !== undefined && r.repositoryPath !== undefined) {
+      throw new Error(`INVALID_SSH_TARGET_CONFIG: targets[${r.targetRef}].repositoryPath and editablePaths are mutually exclusive`);
+    }
+    const repositoryPath = r.editablePaths === undefined ? normalizeRelativeRepoPath(r.repositoryPath, r.targetRef) : ".";
+    let editablePaths: string[] | undefined;
+    if (r.editablePaths !== undefined) {
+      try {
+        editablePaths = normalizeEditablePaths(r.editablePaths);
+      } catch {
+        throw new Error(`INVALID_SSH_TARGET_CONFIG: targets[${r.targetRef}].editablePaths must be a non-empty list of relative paths`);
+      }
+    }
     const buildDir = optionalAbsolutePath(r.buildDir, `targets[${r.targetRef}].buildDir`);
     const tmpDir = optionalAbsolutePath(r.tmpDir, `targets[${r.targetRef}].tmpDir`);
     const sharedCacheDir = optionalAbsolutePath(r.sharedCacheDir, `targets[${r.targetRef}].sharedCacheDir`);
@@ -302,6 +315,7 @@ export function parseSshTargetsJson(rawJson: string): SshTargetConfig[] {
       knownHostsPath,
       workspacePath,
       repositoryPath,
+      ...(editablePaths ? { editablePaths } : {}),
       ...(buildDir ? { buildDir } : {}),
       ...(tmpDir ? { tmpDir } : {}),
       ...(sharedCacheDir ? { sharedCacheDir } : {}),
@@ -331,6 +345,7 @@ export function computeSshTargetConfigRevision(target: SshTargetConfig): string 
     user: target.user,
     workspacePath: target.workspacePath,
     repositoryPath: target.repositoryPath,
+    ...(target.editablePaths ? { editablePaths: normalizeEditablePaths(target.editablePaths) } : {}),
     buildDir: target.buildDir ?? null,
     tmpDir: target.tmpDir ?? null,
     sharedCacheDir: target.sharedCacheDir ?? null,

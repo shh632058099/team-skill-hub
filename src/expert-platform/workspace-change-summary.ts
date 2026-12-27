@@ -219,11 +219,20 @@ export async function computeWorkspaceChangeSummary(
   const tracked = parseNameStatus(
     await runGit(root, ["diff", "--name-status", "-z", "--no-renames", baseCommit, "--"]),
   );
-  const untracked = (await runGit(root, ["ls-files", "--others", "--exclude-standard", "-z"]))
+  const untrackedEntries = (await runGit(root, ["ls-files", "--others", "--exclude-standard", "-z"]))
     .toString("utf8")
     .split("\0")
-    .filter(Boolean)
-    .map(validateRelativePath);
+    .filter(Boolean);
+  const untracked: string[] = [];
+  for (const entry of untrackedEntries) {
+    const relative = validateRelativePath(entry);
+    if (entry.endsWith("/")) {
+      const directory = path.resolve(root, relative);
+      const gitRoot = await runGit(directory, ["rev-parse", "--show-toplevel"]);
+      if (await realpath(gitRoot.toString("utf8").trim()) === await realpath(directory)) continue;
+    }
+    untracked.push(relative);
+  }
 
   const byPath = new Map<string, "A" | "M" | "D">();
   for (const item of tracked) {

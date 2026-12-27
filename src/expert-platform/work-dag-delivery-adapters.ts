@@ -391,7 +391,7 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
       facts: [{ key: "change_request.created", value: true }],
       artifacts: [
         {
-          artifactId: "change-request:" + request.provider + ":" + request.externalId,
+          artifactId: "change-request:" + request.changeRequestId,
           type: "change_request",
           ref: request.url!,
           subjectRevision: publication.sourceSubjectRevision,

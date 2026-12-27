@@ -1,6 +1,126 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createExpertWorkerRuntime } from "../src/expert-platform/worker-daemon.js";
+import { computeSshTargetConfigRevision, type SshTargetConfig } from "../src/expert-platform/ssh-target-config.js";
+
+test("daemon rejects a multi-repository authorization before Docker or SSH execution", async () => {
+  let executed = false;
+  let failed = "";
+  const runtime = createExpertWorkerRuntime({
+    hubAddress: "hub:7443", workerId: "worker-1", workerCredential: "credential", capability: "dev",
+    sourcePath: "/source", repositoryRoot: "/tmp/test-worker", sharedTempRoot: "/tmp/test-worker/tmp",
+    gitCredentialConfigs: {}, dockerImage: "worker", dockerNetwork: "egress", dockerSeccompProfile: "default",
+    modelEnvNames: [], modelCredentialEnvNames: {}, heartbeatMs: 1000, pollMs: 50, taskTimeoutMs: 60_000,
+  }, {
+    createClient: () => ({
+      claimTask: async () => ({ workerId: "worker-1", taskId: "task-1", runId: "run-1", fencing: 1, problem: "develop", deploymentSnapshot: {
+        deploymentId: "dep", configVersion: 1, runtimeProfile: "dev-rw", repository: null,
+        executor: { backend: "claude", modelConfig: { providerId: "router", model: "test", baseUrl: "https://example.test", wireApi: "anthropic-messages", allowedEnvNames: [] } },
+        workspaceAuthorization: { version: 1, deploymentId: "dep", configVersion: 1, repositories: [{ repository: { id: "a", url: "https://example.test/a", branch: "main" }, repositoryPath: ".", editablePaths: ["src"] }], verificationSteps: [] },
+      } }),
+      renewLease: async () => undefined, completeTask: async () => undefined,
+      failTask: async (_claim, error) => { failed = String(error); }, close: () => undefined,
+    }),
+    createExecutor: () => async () => { executed = true; return "unexpected"; },
+  });
+  try {
+    assert.equal(await runtime.runOnce(), true);
+    assert.equal(executed, false);
+    assert.match(failed, /MULTI_REPO_EXECUTION_NOT_SUPPORTED/);
+  } finally { runtime.close(); }
+});
+
+test("daemon fails closed before preparing an unsupported multi-repository workspace", async () => {
+  const target: SshTargetConfig = {
+    targetRef: "multi",
+    host: "host",
+    port: 22,
+    user: "builder",
+    privateKeyPath: "/key",
+    knownHostsPath: "/known-hosts",
+    workspacePath: "/workspace",
+    repositoryPath: ".",
+    editablePaths: ["app", "bsp/layer"],
+    stateDir: "/state",
+    commands: [],
+    allowRoot: false,
+  };
+  let executorCreated = false;
+  let failed = "";
+  const runtime = createExpertWorkerRuntime(
+    {
+      hubAddress: "hub:7443", workerId: "worker-1", workerCredential: "credential", capability: "dev",
+      sourcePath: "/source", repositoryRoot: "/tmp/test-worker", sharedTempRoot: "/tmp/test-worker/tmp",
+      gitCredentialConfigs: {}, dockerImage: "worker", dockerNetwork: "egress", dockerSeccompProfile: "default",
+      modelEnvNames: [], modelCredentialEnvNames: {}, heartbeatMs: 1000, pollMs: 50, taskTimeoutMs: 60_000,
+      sshTargets: [target],
+    },
+    {
+      createClient: () => ({
+        claimTask: async () => ({
+          workerId: "worker-1", taskId: "task-1", runId: "run-1", fencing: 1, problem: "develop",
+          workspaceKey: "ws-1",
+          executionEnvironment: {
+            kind: "ssh-target", targetRef: "multi", targetConfigRevision: computeSshTargetConfigRevision(target),
+            workspaceKey: "ws-1", ownerWorkerId: "worker-1",
+          },
+        }),
+        renewLease: async () => undefined,
+        completeTask: async () => { throw new Error("must not complete"); },
+        failTask: async (_claim, error) => { failed = String(error); },
+        close: () => undefined,
+      }),
+      createExecutor: () => async () => "unused",
+      createSshExecutor: () => { executorCreated = true; throw new Error("must not create SSH executor"); },
+    },
+  );
+  try {
+    assert.equal(await runtime.runOnce(), true);
+    assert.equal(executorCreated, false);
+    assert.match(failed, /MULTI_REPO_EXECUTION_NOT_SUPPORTED/);
+  } finally {
+    runtime.close();
+  }
+});
+
+test("daemon rejects multi-repository preparation returned by an injected executor", async () => {
+  let failed = "";
+  let freezeCalled = false;
+  const runtime = createExpertWorkerRuntime(
+    {
+      hubAddress: "hub:7443", workerId: "worker-1", workerCredential: "credential", capability: "dev",
+      sourcePath: "/source", repositoryRoot: "/tmp/test-worker", sharedTempRoot: "/tmp/test-worker/tmp",
+      gitCredentialConfigs: {}, dockerImage: "worker", dockerNetwork: "egress", dockerSeccompProfile: "default",
+      modelEnvNames: [], modelCredentialEnvNames: {}, heartbeatMs: 1000, pollMs: 50, taskTimeoutMs: 60_000,
+    },
+    {
+      createClient: () => ({
+        claimTask: async () => ({
+          workerId: "worker-1", taskId: "task-1", runId: "run-1", fencing: 1, problem: "develop",
+          workspaceKey: "ws-1",
+          executionEnvironment: {
+            kind: "ssh-target", targetRef: "multi", targetConfigRevision: "revision",
+            workspaceKey: "ws-1", ownerWorkerId: "worker-1",
+          },
+        }),
+        renewLease: async () => undefined,
+        freezeWorkspaceBase: async () => { freezeCalled = true; throw new Error("unfenced"); },
+        completeTask: async () => { throw new Error("must not complete"); },
+        failTask: async (_claim, error) => { failed = String(error); },
+        close: () => undefined,
+      }),
+      createExecutor: () => async () => "unused",
+      createSshExecutor: () => ({ prepareWorkspace: async () => ({ repositories: [] }) }) as never,
+    },
+  );
+  try {
+    assert.equal(await runtime.runOnce(), true);
+    assert.equal(freezeCalled, false);
+    assert.match(failed, /MULTI_REPO_EXECUTION_NOT_SUPPORTED/);
+  } finally {
+    runtime.close();
+  }
+});
 
 test("daemon composes client, Docker executor and one worker iteration", async () => {
   const calls: string[] = [];

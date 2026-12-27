@@ -673,13 +673,28 @@ export function obligationState(
   context: DagContext,
   executions: readonly DagExecution[] = [],
 ): DagObligationState {
-  const condition = evaluatePredicate(
+  let condition = evaluatePredicate(
     obligation.condition,
     context,
     executions,
     obligation.resource,
     "requirement_condition",
   );
+  if (
+    condition === "unknown" &&
+    obligation.resource !== undefined &&
+    obligation.resource !== "workspace" &&
+    obligation.condition.kind === "fact" &&
+    obligation.condition.key === "workspace.changed"
+  ) {
+    condition = evaluatePredicate(
+      obligation.condition,
+      context,
+      executions,
+      "workspace",
+      "requirement_condition",
+    );
+  }
   if (condition === false) return "inactive";
   if (condition === "unknown") return "unresolved_condition";
   return evaluatePredicate(

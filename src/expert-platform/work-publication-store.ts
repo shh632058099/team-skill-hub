@@ -14,11 +14,12 @@ export interface PublicationExecutionSnapshot {
   workspaceOwnerUid?: number | null;
   workspaceOwnerGid?: number | null;
   executionEnvironment?: WorkspaceExecutionBinding;
+  repositoryPath?: string;
   repositoryUrl: string;
   defaultBranch: string;
   branchPrefix: string;
   protectedBranches: string[];
-  allowedPushRemote: "origin";
+  allowedPushRemote: string;
   credentialRef?: string;
   expectedContentRevision: string;
   approvedChangeSummary: WorkspaceChangeSummary;
@@ -85,7 +86,7 @@ export interface WorkPublicationRecord {
   commitSha: string | null;
   treeSha: string | null;
   artifactRef: string | null;
-  pushRemoteName: "origin";
+  pushRemoteName: string;
   pushRefspec: string | null;
   ownerWorkerId: string;
   commitTimestamp: number;
@@ -214,7 +215,7 @@ export class WorkPublicationStore {
         "  commit_sha TEXT,",
         "  tree_sha TEXT,",
         "  artifact_ref TEXT,",
-        "  push_remote_name TEXT NOT NULL CHECK(push_remote_name='origin'),",
+        "  push_remote_name TEXT NOT NULL CHECK(length(push_remote_name) > 0),",
         "  push_refspec TEXT,",
         "  owner_worker_id TEXT NOT NULL,",
         "  commit_timestamp INTEGER NOT NULL,",
@@ -264,7 +265,11 @@ export class WorkPublicationStore {
         notnull: number;
       }>
     ).find((row) => row.name === "push_refspec");
-    if (pushInfo?.notnull === 1) {
+    const tableSqlRow = this.db
+      .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='work_publications'")
+      .get() as { sql?: string } | undefined;
+    const hasLegacyOriginCheck = Boolean(tableSqlRow?.sql?.includes("push_remote_name='origin'"));
+    if (pushInfo?.notnull === 1 || hasLegacyOriginCheck) {
       this.db.exec("BEGIN IMMEDIATE");
       try {
         this.db.exec(
@@ -285,7 +290,7 @@ export class WorkPublicationStore {
             "  commit_sha TEXT,",
             "  tree_sha TEXT,",
             "  artifact_ref TEXT,",
-            "  push_remote_name TEXT NOT NULL CHECK(push_remote_name='origin'),",
+            "  push_remote_name TEXT NOT NULL CHECK(length(push_remote_name) > 0),",
             "  push_refspec TEXT,",
             "  owner_worker_id TEXT NOT NULL,",
             "  commit_timestamp INTEGER NOT NULL,",
@@ -358,7 +363,7 @@ export class WorkPublicationStore {
       normalized.publicationPolicyRevision < 1 ||
       (normalized.repositoryIdentityRevision !== null &&
         (!Number.isSafeInteger(normalized.repositoryIdentityRevision) || normalized.repositoryIdentityRevision < 1)) ||
-      normalized.pushRemoteName !== "origin" ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(normalized.pushRemoteName) ||
       !Number.isSafeInteger(normalized.commitTimestamp) ||
       normalized.commitTimestamp <= 0
     ) {
@@ -418,7 +423,7 @@ export class WorkPublicationStore {
         null,
         null,
         null,
-        "origin",
+        normalized.pushRemoteName,
         normalized.pushRefspec,
         normalized.ownerWorkerId,
         normalized.commitTimestamp,
@@ -978,7 +983,7 @@ export class WorkPublicationStore {
       commitSha: row.commit_sha == null ? null : String(row.commit_sha),
       treeSha: row.tree_sha == null ? null : String(row.tree_sha),
       artifactRef: row.artifact_ref == null ? null : String(row.artifact_ref),
-      pushRemoteName: "origin",
+      pushRemoteName: String(row.push_remote_name),
       pushRefspec: row.push_refspec == null ? null : String(row.push_refspec),
       ownerWorkerId: String(row.owner_worker_id),
       commitTimestamp: Number(row.commit_timestamp),

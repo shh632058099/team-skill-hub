@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ExpertModelConfig, RepositoryPublicationPolicy, RepositoryVerificationPolicy } from "./expert-store.js";
+import type { ExpertModelConfig, ExpertSourceRepository, RepositoryPublicationPolicy, RepositoryVerificationPolicy } from "./expert-store.js";
 import {
   normalizeExecutionEnvironmentBinding,
   normalizeVerificationEvidenceResults,
@@ -12,6 +12,7 @@ import {
   type VerificationPolicyStep,
 } from "./verification-policy.js";
 import { normalizeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
+import { normalizeEditablePaths } from "./workspace-editable-paths.js";
 import { sanitizeModelOutputPreview } from "./execution-activity.js";
 import {
   evaluateSessionPressure,
@@ -57,6 +58,13 @@ export type DeploymentTaskSnapshot = {
     modelConfig: ExpertModelConfig;
     environment?: ExpertExecutionEnvironmentConfig;
   };
+  workspaceAuthorization?: {
+    version: 1;
+    deploymentId: string;
+    configVersion: number;
+    repositories: Array<{ repository: ExpertSourceRepository; repositoryPath: string; editablePaths: string[] }>;
+    verificationSteps: VerificationPolicyStep[];
+  };
   mcp?: {
     profileRef?: string;
     urlOverride?: string;
@@ -65,6 +73,35 @@ export type DeploymentTaskSnapshot = {
     required: boolean;
   };
 };
+
+function isWorkspaceAuthorizationSnapshot(value: unknown, deploymentId: string, configVersion: number): value is NonNullable<DeploymentTaskSnapshot["workspaceAuthorization"]> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const authorization = value as Record<string, unknown>;
+  if (authorization.version !== 1 || authorization.deploymentId !== deploymentId || authorization.configVersion !== configVersion) return false;
+  if (!Array.isArray(authorization.repositories) || authorization.repositories.length === 0 || !Array.isArray(authorization.verificationSteps)) return false;
+  const ids = new Set<string>();
+  const roots = new Set<string>();
+  for (const entry of authorization.repositories) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
+    const item = entry as Record<string, unknown>;
+    const repository = item.repository;
+    if (!repository || typeof repository !== "object" || Array.isArray(repository) || !Array.isArray(item.editablePaths)) return false;
+    const id = (repository as Record<string, unknown>).id;
+    const root = item.repositoryPath;
+    if (typeof id !== "string" || !id.trim() || typeof root !== "string" || ids.has(id) || roots.has(root) || item.editablePaths.length === 0) return false;
+    try {
+      const scopes = item.editablePaths as string[];
+      const normalizedRoots = normalizeEditablePaths([root]);
+      const normalizedScopes = normalizeEditablePaths(scopes);
+      const hasControl = (value: string) => [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+      if (normalizedRoots[0] !== root || normalizedScopes.length !== scopes.length ||
+          normalizedScopes.some((scope, index) => scope !== scopes[index]) || hasControl(root) || scopes.some(hasControl)) return false;
+    } catch { return false; }
+    ids.add(id);
+    roots.add(root);
+  }
+  return true;
+}
 
 export type TaskExecutionKind = "agent" | "verification";
 export type TaskWorkspaceAccess = "read-only" | "read-write";
@@ -235,6 +272,7 @@ export type Claim = {
   fencing: number;
   problem: string;
   workItemId?: string | null;
+  workAttemptId?: string | null;
   executionKind?: TaskExecutionKind;
   executionWorkspaceAccess?: TaskWorkspaceAccess | null;
   repositoryId?: string | null;
@@ -587,12 +625,14 @@ export class ExpertTaskStore {
         !Number.isSafeInteger(snapshot.configVersion) ||
         snapshot.configVersion < 1 ||
         !snapshot.executor ||
-        !snapshot.repository ||
-        snapshot.repository.id !== repositoryId ||
-        schemaVersion !== 2)
+        (schemaVersion === 2 && (!snapshot.repository || snapshot.repository.id !== repositoryId)) ||
+        (schemaVersion === 3 && snapshot.repository !== null && snapshot.repository.id !== repositoryId) ||
+        ![2, 3].includes(schemaVersion))
     )
       throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
-    if (!snapshot && schemaVersion === 2) throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
+    if (!snapshot && schemaVersion !== 1) throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
+    if (schemaVersion === 3 && (!snapshot || !isWorkspaceAuthorizationSnapshot(snapshot.workspaceAuthorization, snapshot.deploymentId, snapshot.configVersion))) throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
+    if (schemaVersion === 2 && snapshot?.workspaceAuthorization) throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
     if (
       (selectionMode !== "explicit" && selectionMode !== "auto") ||
       (executionKind !== "agent" && executionKind !== "verification") ||
@@ -889,23 +929,39 @@ export class ExpertTaskStore {
       runtimeProfiles: string[];
       workspacePermissionModels?: string[];
       supportedTargetRefs?: string[];
+      supportedTaskSchemaVersions?: number[];
     },
   ): Claim | null {
     if (!workerId || !Number.isFinite(now) || leaseMs <= 0) throw new Error("INVALID_REQUEST");
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const profiles = compatibility?.runtimeProfiles ?? [];
+      const advertisedSchemaVersions = compatibility?.supportedTaskSchemaVersions ?? [1, 2];
+      const validSchemaAdvertisement = advertisedSchemaVersions.length > 0 &&
+        advertisedSchemaVersions.every((version) => Number.isSafeInteger(version) && version >= 1 && version <= 3);
       const supportsV2 =
-        compatibility?.backend !== undefined &&
+        validSchemaAdvertisement && compatibility?.backend !== undefined &&
         ["claude", "codex"].includes(compatibility.backend) &&
         profiles.length > 0 &&
         profiles.every((profile) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(profile));
+      const supportsV3 = supportsV2 && advertisedSchemaVersions.includes(3);
+      const schemaV2Sql = `(t.schema_version = 2 AND
+        json_extract(t.deployment_snapshot_json,'$.executor.backend') = ? AND
+        json_extract(t.deployment_snapshot_json,'$.runtimeProfile') IN (${profiles.map(() => "?").join(",")}))`;
+      const schemaV3Sql = supportsV3
+        ? `(t.schema_version = 3 AND json_extract(t.deployment_snapshot_json,'$.executor.backend') = ? AND
+            json_extract(t.deployment_snapshot_json,'$.runtimeProfile') IN (${profiles.map(() => "?").join(",")}) AND
+            json_type(t.deployment_snapshot_json,'$.workspaceAuthorization')='object' AND
+            json_extract(t.deployment_snapshot_json,'$.workspaceAuthorization.version')=1 AND
+            json_extract(t.deployment_snapshot_json,'$.workspaceAuthorization.deploymentId')=json_extract(t.deployment_snapshot_json,'$.deploymentId') AND
+            json_extract(t.deployment_snapshot_json,'$.workspaceAuthorization.configVersion')=json_extract(t.deployment_snapshot_json,'$.configVersion') AND
+            json_type(t.deployment_snapshot_json,'$.workspaceAuthorization.repositories')='array' AND
+            json_array_length(t.deployment_snapshot_json,'$.workspaceAuthorization.repositories') > 0 AND
+            json_type(t.deployment_snapshot_json,'$.workspaceAuthorization.verificationSteps')='array')`
+        : "0=1";
       const schemaCompatibilitySql = supportsV2
-        ? `AND (t.schema_version < 2 OR
-            (t.schema_version = 2 AND
-              json_extract(t.deployment_snapshot_json,'$.executor.backend') = ? AND
-              json_extract(t.deployment_snapshot_json,'$.runtimeProfile') IN (${profiles.map(() => "?").join(",")})))`
-        : "AND t.schema_version < 2";
+        ? `AND (t.schema_version = 1 OR ${schemaV2Sql} OR ${schemaV3Sql})`
+        : "AND t.schema_version = 1";
       const supportsSingleUidV2 = compatibility?.workspacePermissionModels?.includes("single-uid-v2") === true;
       const workspaceCompatibilitySql = supportsSingleUidV2
         ? "AND (t.workspace_permission_model IS NULL OR t.workspace_permission_model IN ('shared-gid-v1','single-uid-v2'))"
@@ -939,6 +995,7 @@ export class ExpertTaskStore {
       const compatibilitySql = schemaCompatibilitySql + "\n" + workspaceCompatibilitySql + "\n" + sshTargetCompatibilitySql;
       const compatibilityArgs = [
         ...(supportsV2 ? [compatibility!.backend!, ...profiles] : []),
+        ...(supportsV3 ? [compatibility!.backend!, ...profiles] : []),
         ...validTargetRefs,
         ...(validTargetRefs.length > 0 && hasLeaseTable ? [workerId, now] : []),
       ];
@@ -1053,6 +1110,7 @@ export class ExpertTaskStore {
         fencing,
         problem: claimProblem,
         workItemId: row.work_item_id == null ? null : String(row.work_item_id),
+        workAttemptId: row.work_attempt_id == null ? null : String(row.work_attempt_id),
         executionKind: (row.execution_kind ?? "agent") as TaskExecutionKind,
         executionWorkspaceAccess:
           row.execution_workspace_access == null
@@ -1264,16 +1322,31 @@ export class ExpertTaskStore {
       if (workspaceChangeSummary && (!source?.commitSha || workspaceChangeSummary.baseCommit !== source.commitSha)) {
         throw new Error("WORKSPACE_CHANGE_BASE_MISMATCH");
       }
-      const expectedVerificationSubject =
-        workspaceChangeSummary && workspaceChangeSummary.diffStat.filesChanged > 0
-          ? `workspace:${workspaceChangeSummary.contentRevision}`
-          : source?.commitSha;
-      if (
-        verificationResults.length > 0 &&
-        (!expectedVerificationSubject ||
-          verificationResults.some((item) => item.subjectRevision !== expectedVerificationSubject))
-      ) {
-        throw new Error("VERIFICATION_SUBJECT_MISMATCH");
+      const taskSchemaRow = this.db
+        .prepare("SELECT schema_version FROM expert_tasks WHERE task_id=?")
+        .get(claim.taskId) as { schema_version: number } | undefined;
+      const isMultiRepoSchema = Number(taskSchemaRow?.schema_version ?? 1) === 3;
+      if (verificationResults.length > 0) {
+        if (isMultiRepoSchema) {
+          const compositeSubject = verificationResults[0]!.subjectRevision;
+          if (
+            !/^workspace:[a-f0-9]{64}$/.test(compositeSubject) ||
+            verificationResults.some((item) => item.subjectRevision !== compositeSubject)
+          ) {
+            throw new Error("VERIFICATION_SUBJECT_MISMATCH");
+          }
+        } else {
+          const expectedVerificationSubject =
+            workspaceChangeSummary && workspaceChangeSummary.diffStat.filesChanged > 0
+              ? `workspace:${workspaceChangeSummary.contentRevision}`
+              : source?.commitSha;
+          if (
+            !expectedVerificationSubject ||
+            verificationResults.some((item) => item.subjectRevision !== expectedVerificationSubject)
+          ) {
+            throw new Error("VERIFICATION_SUBJECT_MISMATCH");
+          }
+        }
       }
       const changed = this.db
         .prepare(
@@ -2632,6 +2705,10 @@ export class ExpertTaskStore {
       workAttemptId: row.work_attempt_id == null ? null : String(row.work_attempt_id),
       events,
     };
+  }
+
+  hasMultiRepositoryTaskForWorkspace(workspaceKey: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM expert_tasks WHERE workspace_key=? AND schema_version=3 AND status IN ('queued','running') LIMIT 1`).get(workspaceKey));
   }
 
   getActiveClaimTask(claim: Claim, now = Date.now()): TaskRecord {

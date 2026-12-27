@@ -244,6 +244,25 @@ export function normalizeVerificationPolicy(
   });
 }
 
+/** Union independently validated policies while rejecting ambiguous step identifiers. */
+export function mergeVerificationPolicies(
+  policies: readonly (readonly VerificationPolicyStep[])[],
+  options?: { allowInternalTargetCommand?: boolean },
+): VerificationPolicyStep[] {
+  const unique = new Map<string, VerificationPolicyStep>();
+  for (const policy of policies) {
+    for (const raw of policy) {
+      const step = normalizeVerificationPolicy([raw], options)[0]!;
+      const existing = unique.get(step.id);
+      if (existing && JSON.stringify(existing) !== JSON.stringify(step)) {
+        throw new Error("VERIFICATION_POLICY_CONFLICT");
+      }
+      if (!existing) unique.set(step.id, step);
+    }
+  }
+  return [...unique.values()];
+}
+
 export function isSshTargetEnvironmentIdentity(identity: string, expectedTargetRef?: string): boolean {
   const match = /^ssh-target:([A-Za-z0-9][A-Za-z0-9._-]{0,99})$/.exec(identity.trim());
   if (!match) return false;

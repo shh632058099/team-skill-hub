@@ -3,10 +3,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { normalizeVerificationPolicy, type VerificationPolicyStep } from "./verification-policy.js";
 import { resolveRuntimeProfilePolicy } from "./runtime-profile-policy.js";
-import {
-  normalizeExpertExecutionEnvironment,
-  type ExpertExecutionEnvironmentConfig,
-} from "./ssh-target-config.js";
+import { normalizeEditablePaths } from "./workspace-editable-paths.js";
+import { normalizeExpertExecutionEnvironment, type ExpertExecutionEnvironmentConfig } from "./ssh-target-config.js";
 
 export interface ExpertModelConfig {
   providerId: string;
@@ -71,11 +69,18 @@ export interface ExpertSourceRepository {
   verificationPolicy?: RepositoryVerificationPolicy;
 }
 
+export interface WorkspaceRepositoryAuthorization {
+  repositoryId: string;
+  repositoryPath: string;
+  editablePaths: string[];
+}
+
 export interface ExpertDeploymentRecord {
   id: string;
   expertId: string;
   repositoryIds: string[];
   repositories?: ExpertSourceRepository[];
+  workspaceRepositories?: WorkspaceRepositoryAuthorization[];
   principals: string[];
   runtimeProfile: string;
   active: boolean;
@@ -108,6 +113,7 @@ type DeploymentRow = {
   expert_id: string;
   repository_ids_json: string;
   repositories_json?: string;
+  workspace_repositories_json?: string;
   principals_json: string;
   runtime_profile: string;
   active: number;
@@ -122,6 +128,44 @@ function stringArray(value: string): string[] {
     throw new Error("EXPERT_RECORD_INVALID");
   }
   return parsed;
+}
+
+function normalizeWorkspaceRepositories(
+  value: unknown,
+  repositories: ExpertSourceRepository[],
+): WorkspaceRepositoryAuthorization[] {
+  if (!Array.isArray(value) || value.length === 0) throw new Error("INVALID_EXPERT_DEPLOYMENT");
+  const ids = new Set<string>();
+  const roots = new Set<string>();
+  return value.map((entry: unknown) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("INVALID_EXPERT_DEPLOYMENT");
+    const item = entry as Record<string, unknown>;
+    if (
+      Object.keys(item).some((key) => !["repositoryId", "repositoryPath", "editablePaths"].includes(key)) ||
+      typeof item.repositoryId !== "string" ||
+      repositories.filter((repository) => repository.id === item.repositoryId).length !== 1 ||
+      typeof item.repositoryPath !== "string"
+    )
+      throw new Error("INVALID_EXPERT_DEPLOYMENT");
+    let root: string;
+    let editablePaths: string[];
+    try {
+      const hasControl = (value: string) => [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+      if (hasControl(item.repositoryPath) ||
+          !Array.isArray(item.editablePaths) ||
+          item.editablePaths.some((entry: unknown) => typeof entry !== "string" || hasControl(entry))) {
+        throw new Error("INVALID_EDITABLE_PATH");
+      }
+      root = normalizeEditablePaths([item.repositoryPath])[0]!.replace(/\/$/, "") || ".";
+      editablePaths = normalizeEditablePaths(item.editablePaths);
+    } catch {
+      throw new Error("INVALID_EXPERT_DEPLOYMENT");
+    }
+    if (ids.has(item.repositoryId) || roots.has(root)) throw new Error("INVALID_EXPERT_DEPLOYMENT");
+    ids.add(item.repositoryId);
+    roots.add(root);
+    return { repositoryId: item.repositoryId, repositoryPath: root, editablePaths };
+  });
 }
 
 function isValidModelConfig(config: ExpertModelConfig): boolean {
@@ -224,6 +268,10 @@ export class ExpertStore {
     if (!deploymentColumns.some((column) => column.name === "repositories_json")) {
       this.db.exec("ALTER TABLE expert_deployments ADD COLUMN repositories_json TEXT NOT NULL DEFAULT '[]'");
     }
+    if (!deploymentColumns.some((column) => column.name === "workspace_repositories_json"))
+      this.db.exec(
+        "ALTER TABLE expert_deployments ADD COLUMN workspace_repositories_json TEXT NOT NULL DEFAULT 'null'",
+      );
     if (!deploymentColumns.some((column) => column.name === "executor_json"))
       this.db.exec("ALTER TABLE expert_deployments ADD COLUMN executor_json TEXT NOT NULL DEFAULT 'null'");
     if (!deploymentColumns.some((column) => column.name === "mcp_json"))
@@ -346,7 +394,13 @@ export class ExpertStore {
       )
     )
       return false;
-    if (policy.allowedPushRemote !== "origin" || policy.allowForcePush !== false || policy.allowDeleteRef !== false)
+    if (
+      typeof policy.allowedPushRemote !== "string" ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(policy.allowedPushRemote) ||
+      policy.allowedPushRemote.includes("..") ||
+      policy.allowForcePush !== false ||
+      policy.allowDeleteRef !== false
+    )
       return false;
     if (policy.credentialRef !== undefined && (!policy.credentialRef.trim() || policy.credentialRef.length > 200))
       return false;
@@ -386,6 +440,7 @@ export class ExpertStore {
       ) ||
       deployment.principals.some((item) => !item.trim()) ||
       !deployment.runtimeProfile.trim() ||
+      (deployment.workspaceRepositories !== undefined && deployment.executor === undefined) ||
       (deployment.executor !== undefined &&
         (!deployment.executor.modelConfig ||
           !isValidModelConfig(deployment.executor.modelConfig) ||
@@ -411,14 +466,18 @@ export class ExpertStore {
     ) {
       throw new Error("INVALID_EXPERT_DEPLOYMENT");
     }
+    const workspaceRepositories =
+      deployment.workspaceRepositories === undefined
+        ? undefined
+        : normalizeWorkspaceRepositories(deployment.workspaceRepositories, deployment.repositories ?? []);
     if (!this.db.prepare("SELECT 1 FROM expert_definitions WHERE id=?").get(deployment.expertId)) {
       throw new Error("EXPERT_NOT_FOUND");
     }
     this.db
       .prepare(
         `
-      INSERT INTO expert_deployments(id,expert_id,repository_ids_json,repositories_json,principals_json,runtime_profile,active,executor_json,mcp_json,config_version)
-      VALUES(?,?,?,?,?,?,?,?,?,1)
+      INSERT INTO expert_deployments(id,expert_id,repository_ids_json,repositories_json,principals_json,runtime_profile,active,executor_json,mcp_json,workspace_repositories_json,config_version)
+      VALUES(?,?,?,?,?,?,?,?,?,?,1)
       ON CONFLICT(id) DO UPDATE SET
         expert_id=excluded.expert_id,
         repository_ids_json=excluded.repository_ids_json,
@@ -428,6 +487,7 @@ export class ExpertStore {
         active=excluded.active,
         executor_json=excluded.executor_json,
         mcp_json=excluded.mcp_json,
+        workspace_repositories_json=excluded.workspace_repositories_json,
         config_version=expert_deployments.config_version+1
     `,
       )
@@ -443,6 +503,7 @@ export class ExpertStore {
         deployment.active ? 1 : 0,
         JSON.stringify(deployment.executor ?? null),
         JSON.stringify(deployment.mcp ?? null),
+        JSON.stringify(workspaceRepositories ?? null),
       );
   }
 
@@ -479,6 +540,14 @@ export class ExpertStore {
       expertId: row.expert_id,
       repositoryIds: stringArray(row.repository_ids_json),
       repositories: row.repositories_json ? (JSON.parse(row.repositories_json) as ExpertSourceRepository[]) : [],
+      ...(row.workspace_repositories_json && row.workspace_repositories_json !== "null"
+        ? {
+            workspaceRepositories: normalizeWorkspaceRepositories(
+              JSON.parse(row.workspace_repositories_json),
+              row.repositories_json ? (JSON.parse(row.repositories_json) as ExpertSourceRepository[]) : [],
+            ),
+          }
+        : {}),
       principals: stringArray(row.principals_json),
       runtimeProfile: row.runtime_profile,
       active: row.active === 1,
@@ -488,7 +557,9 @@ export class ExpertStore {
       ...(row.mcp_json && row.mcp_json !== "null"
         ? { mcp: JSON.parse(row.mcp_json) as NonNullable<ExpertDeploymentRecord["mcp"]> }
         : {}),
-      ...(row.config_version !== undefined && row.executor_json && row.executor_json !== "null"
+      ...(row.config_version !== undefined &&
+      ((row.executor_json && row.executor_json !== "null") ||
+        (row.workspace_repositories_json && row.workspace_repositories_json !== "null"))
         ? { configVersion: row.config_version }
         : {}),
     };
@@ -501,6 +572,14 @@ export class ExpertStore {
       expertId: row.expert_id,
       repositoryIds: stringArray(row.repository_ids_json),
       repositories: row.repositories_json ? (JSON.parse(row.repositories_json) as ExpertSourceRepository[]) : [],
+      ...(row.workspace_repositories_json && row.workspace_repositories_json !== "null"
+        ? {
+            workspaceRepositories: normalizeWorkspaceRepositories(
+              JSON.parse(row.workspace_repositories_json),
+              row.repositories_json ? (JSON.parse(row.repositories_json) as ExpertSourceRepository[]) : [],
+            ),
+          }
+        : {}),
       principals: stringArray(row.principals_json),
       runtimeProfile: row.runtime_profile,
       active: row.active === 1,
@@ -510,7 +589,9 @@ export class ExpertStore {
       ...(row.mcp_json && row.mcp_json !== "null"
         ? { mcp: JSON.parse(row.mcp_json) as NonNullable<ExpertDeploymentRecord["mcp"]> }
         : {}),
-      ...(row.config_version !== undefined && row.executor_json && row.executor_json !== "null"
+      ...(row.config_version !== undefined &&
+      ((row.executor_json && row.executor_json !== "null") ||
+        (row.workspace_repositories_json && row.workspace_repositories_json !== "null"))
         ? { configVersion: row.config_version }
         : {}),
     }));

@@ -7,6 +7,122 @@ import { ExpertDispatchService, resolveSkillHubAllowedHosts } from "../src/exper
 import { ExpertStore } from "../src/expert-platform/expert-store.js";
 import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
 
+test("deployment persists explicitly scoped workspace repository authorizations", () => {
+  const experts = new ExpertStore(":memory:");
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    const deployment = {
+      id: "multi",
+      expertId: "dev",
+      repositoryIds: ["a", "b"],
+      repositories: [
+        { id: "a", url: "https://example.org/a.git", branch: "main" },
+        { id: "b", url: "https://example.org/b.git", branch: "main" },
+      ],
+      principals: ["alice"],
+      runtimeProfile: "runtime-v2",
+      active: true,
+      executor: {
+        backend: "claude" as const,
+        modelConfig: {
+          providerId: "router",
+          model: "test-model",
+          baseUrl: "https://example.org/v1",
+          wireApi: "anthropic-messages" as const,
+          allowedEnvNames: ["ANTHROPIC_API_KEY"],
+        },
+      },
+      workspaceRepositories: [
+        { repositoryId: "a", repositoryPath: ".", editablePaths: ["layer"] },
+        { repositoryId: "b", repositoryPath: "bsp", editablePaths: ["meta"] },
+      ],
+    };
+    experts.putDeployment(deployment);
+    assert.deepEqual(experts.getDeployment("multi").workspaceRepositories, deployment.workspaceRepositories);
+    assert.deepEqual(experts.listDeployments()[0]?.workspaceRepositories, deployment.workspaceRepositories);
+    const tasks = new ExpertTaskStore(":memory:");
+    try {
+      const dispatch = new ExpertDispatchService(experts, tasks);
+      const resolved = dispatch.resolve({
+        principalId: "alice",
+        scope: "test",
+        sourceClient: "test",
+        sourceSessionId: "session",
+        problem: "dev",
+        expertId: "dev",
+        repositoryId: "a",
+        selectionMode: "explicit",
+      });
+      assert.deepEqual(resolved.workspaceAuthorization?.repositories.map(({ repository }) => repository.id), ["a", "b"]);
+      const task = dispatch.submit({ principalId: "alice", scope: "test", idempotencyKey: "multi-submit", problem: "dev", expertId: "dev", repositoryId: "a", selectionMode: "explicit" });
+      assert.equal(task.schemaVersion, 3);
+      assert.deepEqual(task.deploymentSnapshot?.workspaceAuthorization?.repositories.map(({ repository }) => repository.id), ["a", "b"]);
+      assert.equal(tasks.claim("legacy", 100), null);
+      assert.throws(() => dispatch.resolveForSharedReviewer({
+        principalId: "alice", scope: "test", sourceClient: "test", sourceSessionId: "session", problem: "review", repositoryId: "a",
+      }, "multi"), /RUNTIME_PROFILE_MISMATCH/);
+      experts.putDeployment({ ...deployment, id: "multi-ro", runtimeProfile: "codex-readonly" });
+      const reviewed = dispatch.resolveForSharedReviewer({
+        principalId: "alice", scope: "test", sourceClient: "test", sourceSessionId: "session", problem: "review", repositoryId: "a",
+      }, "multi-ro");
+      assert.deepEqual(reviewed.workspaceAuthorization?.repositories.map(({ repository }) => repository.id), ["a", "b"]);
+      assert.equal(reviewed.deploymentSnapshot?.repository, null);
+    } finally {
+      tasks.close();
+    }
+    assert.throws(
+      () => experts.putDeployment({ ...deployment, executor: undefined }),
+      /INVALID_EXPERT_DEPLOYMENT/,
+    );
+    assert.throws(
+      () =>
+        experts.putDeployment({
+          ...deployment,
+          workspaceRepositories: [{ repositoryId: "unknown", repositoryPath: ".", editablePaths: ["layer"] }],
+        }),
+      /INVALID_EXPERT_DEPLOYMENT/,
+    );
+    assert.throws(
+      () =>
+        experts.putDeployment({
+          ...deployment,
+          workspaceRepositories: [deployment.workspaceRepositories[0]!, deployment.workspaceRepositories[0]!],
+        }),
+      /INVALID_EXPERT_DEPLOYMENT/,
+    );
+    assert.throws(
+      () =>
+        experts.putDeployment({
+          ...deployment,
+          workspaceRepositories: [{ repositoryId: "a", repositoryPath: "../outside", editablePaths: ["."] }],
+        }),
+      /INVALID_EXPERT_DEPLOYMENT/,
+    );
+    assert.throws(
+      () =>
+        experts.putDeployment({
+          ...deployment,
+          workspaceRepositories: [{ repositoryId: "a", repositoryPath: ".", editablePaths: ["../outside"] }],
+        }),
+      /INVALID_EXPERT_DEPLOYMENT/,
+    );
+    assert.throws(
+      () =>
+        experts.putDeployment({
+          ...deployment,
+          workspaceRepositories: [
+            { repositoryId: "a", repositoryPath: ".", editablePaths: ["layer"] },
+            { repositoryId: "b", repositoryPath: "./", editablePaths: ["meta"] },
+          ],
+        }),
+      /INVALID_EXPERT_DEPLOYMENT/,
+    );
+    assert.deepEqual(experts.getDeployment("multi").workspaceRepositories, deployment.workspaceRepositories);
+  } finally {
+    experts.close();
+  }
+});
+
 test("V2 deployment snapshots are immutable, capability-gated and part of deduplication identity", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "expert-v2-snapshot-"));
   const db = path.join(dir, "runtime.sqlite");
@@ -43,6 +159,7 @@ test("V2 deployment snapshots are immutable, capability-gated and part of dedupl
       id: "d2",
       executor: { backend: "codex", modelConfig: { ...modelConfig, model: "review-model-b" } },
     });
+    assert.throws(() => tasks.submit({ principalId: "alice", scope: "test", idempotencyKey: "unknown-version", problem: "review", schemaVersion: 3 }), /INVALID_DEPLOYMENT_SNAPSHOT/);
     const dispatch = new ExpertDispatchService(experts, tasks);
     const input = {
       principalId: "alice",

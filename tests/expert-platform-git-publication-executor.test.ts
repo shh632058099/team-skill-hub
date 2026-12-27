@@ -159,6 +159,22 @@ test("prepare publication fails closed on stale content, base, remote, extra rem
   }
 });
 
+test("publication rejects an unauthorized push URL before network access", async () => {
+  const fixture = makeRepo();
+  try {
+    const other = path.join(fixture.root, "other.git");
+    execFileSync("git", ["init", "--bare", other]);
+    git(fixture.repo, ["remote", "set-url", "--push", "origin", other]);
+    await assert.rejects(() => pushGitPublication({
+      workspacePath: fixture.repo, repositoryUrl: fixture.remote,
+      branchName: "skillhub/work/safe", branchPrefix: "skillhub/work/", defaultBranch: "main",
+      protectedBranches: ["main"], commitSha: fixture.baseCommit, allowedPushRemote: "origin",
+    }), /PUBLICATION_REPOSITORY_MISMATCH/);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
 test("controlled push is single-ref, idempotent, and rejects conflicting remote state", async () => {
   const fixture = makeRepo();
   try {

@@ -6,6 +6,7 @@ import { computeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./wo
 import { validatePublicationBranch } from "./publication-policy.js";
 import type { GitCredentialConfig } from "./repository-workspace.js";
 import { isLocalHttpGitRepositoryUrl } from "./source-repository.js";
+import { verifyPublicationRemote } from "./workspace-publication-remote.js";
 
 export interface PublicationCommitMetadata {
   authorName: string;
@@ -21,6 +22,7 @@ export interface PrepareGitPublicationInput {
   approvedChangeSummary: WorkspaceChangeSummary;
   baseCommit: string;
   repositoryUrl: string;
+  remoteName?: string;
   branchName: string;
   branchPrefix: string;
   defaultBranch: string;
@@ -37,12 +39,13 @@ export interface PreparedGitPublication {
 export interface PushGitPublicationInput {
   workspacePath: string;
   repositoryUrl: string;
+  remoteName?: string;
   branchName: string;
   branchPrefix: string;
   defaultBranch: string;
   protectedBranches: readonly string[];
   commitSha: string;
-  allowedPushRemote: "origin";
+  allowedPushRemote: string;
   credentialRef?: string;
   credentials?: Readonly<Record<string, GitCredentialConfig>>;
   runGit?: (
@@ -176,7 +179,8 @@ function parseRemoteHead(stdout: string, expectedRef: string): string | null {
 }
 
 export async function pushGitPublication(input: PushGitPublicationInput): Promise<PushGitPublicationResult> {
-  if (input.allowedPushRemote !== "origin") throw new Error("PUBLICATION_NOT_ALLOWED");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(input.allowedPushRemote)) throw new Error("PUBLICATION_NOT_ALLOWED");
+  const remoteName = input.allowedPushRemote;
   const branchName = validatePublicationBranch({
     branchName: input.branchName,
     branchPrefix: input.branchPrefix,
@@ -244,13 +248,14 @@ export async function pushGitPublication(input: PushGitPublicationInput): Promis
         .split(/\r?\n/)
         .map((item) => item.trim())
         .filter(Boolean);
-      if (remoteNames.length !== 1 || remoteNames[0] !== "origin") {
+      if (remoteName === "origin" ? (remoteNames.length !== 1 || remoteNames[0] !== "origin") : !remoteNames.includes(remoteName)) {
         throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
       }
-      const origin = await runPushGit(input, ["remote", "get-url", "origin"], env);
-      if (origin.code !== 0 || origin.stdout.trim() !== input.repositoryUrl) {
-        throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
-      }
+      await verifyPublicationRemote({
+        remoteName,
+        authorizedUrl: input.repositoryUrl,
+        run: (args) => runPushGit(input, args, env),
+      });
       const localCommit = await runPushGit(input, ["cat-file", "-e", commitSha + "^{commit}"], env);
       if (localCommit.code !== 0) throw new Error("PUBLICATION_ARTIFACT_NOT_PREPARED");
       const localRef = await runPushGit(input, ["show-ref", "--verify", "--hash", targetRef], env);
@@ -259,7 +264,7 @@ export async function pushGitPublication(input: PushGitPublicationInput): Promis
       }
     }
 
-    const remoteBefore = await runPushGit(input, ["ls-remote", "--heads", "origin", targetRef], env);
+    const remoteBefore = await runPushGit(input, ["ls-remote", "--heads", remoteName, targetRef], env);
     if (remoteBefore.code !== 0) throw new Error("PUBLICATION_PUSH_FAILED");
     const existingSha = parseRemoteHead(remoteBefore.stdout, targetRef);
     if (existingSha === commitSha) {
@@ -269,14 +274,14 @@ export async function pushGitPublication(input: PushGitPublicationInput): Promis
 
     let pushed: { stdout: string; stderr: string; code: number };
     try {
-      pushed = await runPushGit(input, ["push", "--porcelain", "origin", refspec], env);
+      pushed = await runPushGit(input, ["push", "--porcelain", remoteName, refspec], env);
     } catch {
       throw new Error("PUBLICATION_PUSH_OUTCOME_UNKNOWN");
     }
 
     let remoteAfter: { stdout: string; stderr: string; code: number };
     try {
-      remoteAfter = await runPushGit(input, ["ls-remote", "--heads", "origin", targetRef], env);
+      remoteAfter = await runPushGit(input, ["ls-remote", "--heads", remoteName, targetRef], env);
     } catch {
       throw new Error("PUBLICATION_PUSH_OUTCOME_UNKNOWN");
     }
@@ -325,13 +330,20 @@ export async function prepareGitPublication(input: PrepareGitPublicationInput): 
     throw new Error("PUBLICATION_SOURCE_STALE");
   if (current.diffStat.filesChanged === 0) throw new Error("PUBLICATION_CONTENT_MISMATCH");
 
+  const remoteName = input.remoteName ?? "origin";
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(remoteName)) throw new Error("PUBLICATION_NOT_ALLOWED");
   const remotes = (await runGit(input.workspacePath, ["remote"])).stdout
     .split(/\r?\n/)
     .map((item) => item.trim())
     .filter(Boolean);
-  if (remotes.length !== 1 || remotes[0] !== "origin") throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
-  const originUrl = (await runGit(input.workspacePath, ["remote", "get-url", "origin"])).stdout.trim();
-  if (originUrl !== input.repositoryUrl) throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
+  if (remoteName === "origin" ? (remotes.length !== 1 || remotes[0] !== "origin") : !remotes.includes(remoteName)) {
+    throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
+  }
+  await verifyPublicationRemote({
+    remoteName,
+    authorizedUrl: input.repositoryUrl,
+    run: (args) => runGit(input.workspacePath, args),
+  });
 
   const changedPaths = [...current.changedFiles, ...current.addedFiles, ...current.deletedFiles].sort();
   await assertNoContentTransformAttributes(input.workspacePath, changedPaths);

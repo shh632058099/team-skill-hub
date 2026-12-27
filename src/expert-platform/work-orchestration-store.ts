@@ -31,6 +31,12 @@ import { validatePlannerGuidanceSelection, type PlannerGuidanceMetadata } from "
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { ExecutionTargetLeaseStore } from "./execution-target-lease.js";
+import type { WorkspaceRepositoryBaseInfo } from "./execution-backend.js";
+import type { WorkspaceAuthorizationSnapshot } from "./workspace-authorization-snapshot.js";
+import { buildWorkspaceBaselineFreezeRecord, type WorkspaceBaselineFreezeRecord } from "./workspace-baseline-freeze-store.js";
+import { resolveWorkspaceFreezeClaim } from "./workspace-freeze-claim.js";
+import type { WorkspaceFreezeFence } from "./workspace-freeze-fence.js";
+import type { WorkspaceRecoveryArtifactRef, WorkspaceRecoveryArtifactStore } from "./workspace-recovery-artifact-store.js";
 import type { WorkspaceExecutionBinding } from "./ssh-target-config.js";
 import {
   normalizeExecutionEnvironmentBinding,
@@ -1582,6 +1588,10 @@ export class WorkOrchestrationStore {
         this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_lease_task_fencing INTEGER");
       if (!columns.has("environment_lease_until"))
         this.db.exec("ALTER TABLE work_workspaces ADD COLUMN environment_lease_until INTEGER");
+      if (!columns.has("ownership"))
+        this.db.exec(
+          "ALTER TABLE work_workspaces ADD COLUMN ownership TEXT NOT NULL DEFAULT 'platform-managed' CHECK(ownership IN ('platform-managed','external'))",
+        );
       this.db.exec(
         "CREATE INDEX IF NOT EXISTS idx_work_workspace_attempt_resource ON work_workspaces(work_attempt_id,resource_key)",
       );
@@ -1616,12 +1626,13 @@ export class WorkOrchestrationStore {
           " environment_image TEXT, environment_image_digest TEXT, environment_identity TEXT,",
           " environment_packages_json TEXT NOT NULL DEFAULT '[]', environment_updated_at INTEGER,",
           " environment_lease_worker_id TEXT, environment_lease_run_id TEXT, environment_lease_task_fencing INTEGER, environment_lease_until INTEGER,",
+          " environment_failure_revision INTEGER, environment_failure_code TEXT, environment_failure_at INTEGER, execution_environment_json TEXT, base_commit_frozen_json TEXT,",
           " state TEXT NOT NULL CHECK(state IN ('allocating','ready','in_use','retained','cleaning','removed','failed')),",
           " cleanup_policy TEXT NOT NULL CHECK(cleanup_policy IN ('on_terminal','retain')),",
           " created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,",
           " UNIQUE(work_attempt_id,resource_key)",
           ");",
-          "INSERT INTO work_workspaces_v3(workspace_id,workspace_key,work_item_id,work_attempt_id,resource_key,repository_id,owner_worker_id,permission_model,owner_uid,owner_gid,path,repository_url,branch,base_commit,state,cleanup_policy,created_at,last_used_at) " +
+          "INSERT INTO work_workspaces_v3(workspace_id,workspace_key,work_item_id,work_attempt_id,resource_key,repository_id,owner_worker_id,permission_model,owner_uid,owner_gid,path,repository_url,branch,base_commit,environment_revision,environment_base_image,environment_base_digest,environment_image,environment_image_digest,environment_identity,environment_packages_json,environment_updated_at,environment_lease_worker_id,environment_lease_run_id,environment_lease_task_fencing,environment_lease_until,environment_failure_revision,environment_failure_code,environment_failure_at,execution_environment_json,base_commit_frozen_json,state,cleanup_policy,created_at,last_used_at) " +
             "SELECT workspace_id,workspace_key,work_item_id,work_attempt_id," +
             resourceExpr +
             "," +
@@ -1632,7 +1643,7 @@ export class WorkOrchestrationStore {
             ownerUidExpr +
             "," +
             ownerGidExpr +
-            ",path,repository_url,branch,base_commit,state,cleanup_policy,created_at,last_used_at FROM work_workspaces;",
+            ",path,repository_url,branch,base_commit,environment_revision,environment_base_image,environment_base_digest,environment_image,environment_image_digest,environment_identity,environment_packages_json,environment_updated_at,environment_lease_worker_id,environment_lease_run_id,environment_lease_task_fencing,environment_lease_until,environment_failure_revision,environment_failure_code,environment_failure_at,execution_environment_json,base_commit_frozen_json,state,cleanup_policy,created_at,last_used_at FROM work_workspaces;",
           "DROP TABLE work_workspaces;",
           "ALTER TABLE work_workspaces_v3 RENAME TO work_workspaces;",
           "CREATE INDEX IF NOT EXISTS idx_work_workspace_attempt_resource ON work_workspaces(work_attempt_id,resource_key);",
@@ -1745,12 +1756,35 @@ export class WorkOrchestrationStore {
     branch: string;
     detached: boolean;
     initialSummaryJson: string;
+    repositoriesJson?: string;
     now?: number;
-  }): { alreadyFrozen: boolean; baseCommit: string; branch: string; detached: boolean; initialSummaryJson: string } {
+  }): { alreadyFrozen: boolean; baseCommit: string; branch: string; detached: boolean; initialSummaryJson: string; repositoriesJson?: string } {
+    // This legacy store method cannot atomically validate task and target leases.
+    // Reject repository sets here as well as at the RPC boundary until a fenced
+    // multi-repository freeze is implemented.
+    if (input.repositoriesJson !== undefined) throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
     const now = input.now ?? Date.now();
     if (!/^[a-f0-9]{40,64}$/i.test(input.baseCommit)) {
       throw new Error("INVALID_BASE_COMMIT");
     }
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const taskTable = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='expert_tasks'").get();
+      if (taskTable && this.db.prepare("SELECT 1 FROM expert_tasks WHERE workspace_key=? AND schema_version=3 AND status IN ('queued','running') LIMIT 1").get(input.workspaceKey))
+        throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
+      const result = this.freezeWorkspaceBaseInTransaction(input, now);
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  private freezeWorkspaceBaseInTransaction(input: {
+    workspaceKey: string; ownerWorkerId: string; runId: string; repositoryIdentity: string;
+    baseCommit: string; branch: string; detached: boolean; initialSummaryJson: string; repositoriesJson?: string;
+  }, now: number): { alreadyFrozen: boolean; baseCommit: string; branch: string; detached: boolean; initialSummaryJson: string; repositoriesJson?: string } {
     const row = this.db
       .prepare("SELECT owner_worker_id, base_commit, base_commit_frozen_json FROM work_workspaces WHERE workspace_key = ?")
       .get(input.workspaceKey) as
@@ -1767,11 +1801,13 @@ export class WorkOrchestrationStore {
         detached: boolean;
         repositoryIdentity: string;
         initialSummaryJson: string;
+        repositoriesJson?: string;
         runId: string;
       };
       if (
         frozen.baseCommit.toLowerCase() !== input.baseCommit.toLowerCase() ||
-        frozen.repositoryIdentity !== input.repositoryIdentity
+        frozen.repositoryIdentity !== input.repositoryIdentity ||
+        Boolean(frozen.repositoriesJson) !== Boolean(input.repositoriesJson)
       ) {
         throw new Error("WORKSPACE_BASE_CONFLICT");
       }
@@ -1781,6 +1817,7 @@ export class WorkOrchestrationStore {
         branch: frozen.branch,
         detached: frozen.detached,
         initialSummaryJson: frozen.initialSummaryJson,
+        ...(frozen.repositoriesJson ? { repositoriesJson: frozen.repositoriesJson } : {}),
       };
     }
     const record = {
@@ -1789,6 +1826,7 @@ export class WorkOrchestrationStore {
       branch: input.branch,
       detached: input.detached,
       initialSummaryJson: input.initialSummaryJson,
+      ...(input.repositoriesJson ? { repositoriesJson: input.repositoriesJson } : {}),
       runId: input.runId,
       frozenAt: now,
     };
@@ -1803,7 +1841,7 @@ export class WorkOrchestrationStore {
       )
       .run(input.baseCommit, input.branch, JSON.stringify(record), now, input.workspaceKey);
     if (result.changes === 0) {
-      return this.freezeWorkspaceBase(input);
+      throw new Error("WORKSPACE_BASE_CONFLICT");
     }
     return {
       alreadyFrozen: false,
@@ -1811,7 +1849,93 @@ export class WorkOrchestrationStore {
       branch: input.branch,
       detached: input.detached,
       initialSummaryJson: input.initialSummaryJson,
+      ...(input.repositoriesJson ? { repositoriesJson: input.repositoriesJson } : {}),
     };
+  }
+
+  freezeAuthorizedWorkspaceBaseline(input: {
+    workerId: string;
+    workspaceKey: string;
+    runId: string;
+    taskFencing: number;
+    targetRef: string;
+    targetFencing: number;
+    targetConfigRevision: string;
+    baselines: readonly WorkspaceRepositoryBaseInfo[];
+    recoveryArtifactStore: WorkspaceRecoveryArtifactStore;
+    recoveryArtifact: WorkspaceRecoveryArtifactRef;
+    now?: number;
+  }): { alreadyFrozen: boolean; record: WorkspaceBaselineFreezeRecord } {
+    if (this.db.isTransaction) throw new Error("WORKSPACE_FREEZE_TRANSACTION_ACTIVE");
+    const now = input.now ?? Date.now();
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const claim = resolveWorkspaceFreezeClaim(this.db, {
+        runId: input.runId,
+        workerId: input.workerId,
+        taskFencing: input.taskFencing,
+        workspaceKey: input.workspaceKey,
+        now,
+      });
+      let pinnedSnapshot: unknown;
+      try { pinnedSnapshot = JSON.parse(claim.snapshotJson); }
+      catch { throw new Error("WORKSPACE_BASELINE_AUTHORIZATION_MISMATCH"); }
+      const pinned = pinnedSnapshot as {
+        deploymentId?: unknown;
+        configVersion?: unknown;
+        workspaceAuthorization?: unknown;
+        executor?: { environment?: { kind?: unknown; targetRef?: unknown } };
+      } | null;
+      if (
+        !pinned ||
+        typeof pinned !== "object" ||
+        pinned.deploymentId !== claim.deploymentId ||
+        Number(pinned.configVersion) !== claim.deploymentConfigVersion ||
+        pinned.executor?.environment?.kind !== "ssh-target" ||
+        pinned.executor.environment.targetRef !== input.targetRef ||
+        !pinned.workspaceAuthorization ||
+        typeof pinned.workspaceAuthorization !== "object"
+      ) {
+        throw new Error("WORKSPACE_BASELINE_AUTHORIZATION_MISMATCH");
+      }
+      const workspaceRow = this.db
+        .prepare("SELECT path FROM work_workspaces WHERE workspace_key=? AND work_item_id=?")
+        .get(input.workspaceKey, claim.workItemId) as { path: string | null } | undefined;
+      const workspaceRoot = workspaceRow?.path ?? "";
+      if (!workspaceRoot || !path.posix.isAbsolute(workspaceRoot) || path.posix.normalize(workspaceRoot) !== workspaceRoot) {
+        throw new Error("WORKSPACE_FREEZE_FENCE_REJECTED");
+      }
+      const fence: WorkspaceFreezeFence = {
+        taskId: claim.taskId,
+        runId: input.runId,
+        workerId: input.workerId,
+        taskFencing: input.taskFencing,
+        workItemId: claim.workItemId,
+        workAttemptId: claim.workAttemptId,
+        workspaceKey: input.workspaceKey,
+        targetRef: input.targetRef,
+        targetConfigRevision: input.targetConfigRevision,
+        deploymentId: claim.deploymentId,
+        deploymentConfigVersion: claim.deploymentConfigVersion,
+        targetFencing: input.targetFencing,
+        now,
+      };
+      const result = buildWorkspaceBaselineFreezeRecord(this.db, {
+        fence,
+        snapshot: pinned.workspaceAuthorization as WorkspaceAuthorizationSnapshot,
+        baselines: input.baselines,
+        workspaceRoot,
+        recoveryArtifact: {
+          store: input.recoveryArtifactStore,
+          reference: input.recoveryArtifact,
+        },
+      });
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   getWorkspaceBaseFreeze(workspaceKey: string): {
@@ -1820,6 +1944,14 @@ export class WorkOrchestrationStore {
     branch: string;
     detached: boolean;
     initialSummaryJson: string;
+    repositoriesJson?: string;
+    repositories?: Array<{
+      repositoryId?: string;
+      baseline?: {
+        repositoryPath?: string;
+        baseCommit?: string;
+      };
+    }>;
     runId: string;
     frozenAt: number;
   } | null {
@@ -1834,6 +1966,14 @@ export class WorkOrchestrationStore {
         branch: string;
         detached: boolean;
         initialSummaryJson: string;
+        repositoriesJson?: string;
+        repositories?: Array<{
+          repositoryId?: string;
+          baseline?: {
+            repositoryPath?: string;
+            baseCommit?: string;
+          };
+        }>;
         runId: string;
         frozenAt: number;
       };
@@ -7141,12 +7281,33 @@ export class WorkOrchestrationStore {
     }
     if (contract.validity.environment === "required") {
       const latestAttempt = this.listAttempts(work.workItemId).at(-1);
-      const workspace = latestAttempt
-        ? this.getWorkspaceForResource(
-            latestAttempt.workAttemptId,
-            canonicalResource ?? record.resourceIdentity ?? "workspace",
-          )
-        : null;
+      const resourceLookupKey = canonicalResource ?? record.resourceIdentity ?? "workspace";
+      const workspace = (() => {
+        if (!latestAttempt) return null;
+        const direct = this.getWorkspaceForResource(latestAttempt.workAttemptId, resourceLookupKey);
+        if (direct) return direct;
+        if (resourceLookupKey.startsWith("repo:")) {
+          const repoId = resourceLookupKey.slice("repo:".length);
+          const binding = latestAttempt.dispatchBinding as
+            | { workspaceAuthorization?: { repositories?: Array<{ repository?: { id?: string } }> } }
+            | undefined;
+          const authorized = Boolean(
+            binding?.workspaceAuthorization?.repositories?.some((entry) => entry.repository?.id === repoId),
+          );
+          if (authorized) {
+            if (latestAttempt.workspaceId) {
+              const shared = this.getWorkspace(latestAttempt.workspaceId);
+              if (shared && shared.state !== "removed" && shared.state !== "failed") return shared;
+            }
+            for (const candidate of [...this.listAttempts(work.workItemId)].reverse()) {
+              if (!candidate.workspaceId) continue;
+              const shared = this.getWorkspace(candidate.workspaceId);
+              if (shared && shared.state !== "removed" && shared.state !== "failed") return shared;
+            }
+          }
+        }
+        return null;
+      })();
       const sshBinding = workspace ? this.getWorkspaceExecutionBinding(workspace.workspaceKey) : null;
       if (sshBinding?.kind === "ssh-target") {
         if (

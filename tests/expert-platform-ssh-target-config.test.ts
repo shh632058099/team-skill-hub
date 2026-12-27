@@ -14,6 +14,44 @@ import {
   selectSshTargetVerificationSteps,
 } from "../src/expert-platform/ssh-target-config.js";
 import { ExecutionTargetLeaseStore } from "../src/expert-platform/execution-target-lease.js";
+import { normalizeEditablePaths } from "../src/expert-platform/workspace-editable-paths.js";
+
+test("editablePaths are normalized, versioned, and mutually exclusive with repositoryPath", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "ssh-target-editable-"));
+  try {
+    const base = {
+      targetRef: "multi-repo",
+      host: "10.0.0.20",
+      user: "builder",
+      privateKeyPath: "/etc/worker/id_ed25519",
+      knownHostsPath: "/etc/worker/known_hosts",
+      workspacePath: "/data/workspace/demo",
+    };
+    const writeTarget = (name: string, target: unknown) => {
+      const file = path.join(dir, `${name}.json`);
+      writeFileSync(file, JSON.stringify({ targets: [target] }));
+      return parseSshTargetsFile(file)[0]!;
+    };
+    const normalized = writeTarget("normalized", { ...base, editablePaths: ["bsp/meta-board", "meta-app", "bsp/./meta-board"] });
+    assert.deepEqual(normalized.editablePaths, ["bsp/meta-board", "meta-app"]);
+    assert.equal(normalized.repositoryPath, ".");
+
+    const reordered = writeTarget("reordered", { ...base, editablePaths: ["meta-app", "bsp/meta-board"] });
+    assert.equal(computeSshTargetConfigRevision(normalized), computeSshTargetConfigRevision(reordered));
+    const changed = writeTarget("changed", { ...base, editablePaths: ["meta-app"] });
+    assert.notEqual(computeSshTargetConfigRevision(normalized), computeSshTargetConfigRevision(changed));
+
+    assert.throws(() => writeTarget("empty", { ...base, editablePaths: [] }), /editablePaths/);
+    assert.throws(() => writeTarget("absolute", { ...base, editablePaths: ["/etc"] }), /editablePaths/);
+    assert.throws(() => writeTarget("escape", { ...base, editablePaths: ["../outside"] }), /editablePaths/);
+    assert.throws(
+      () => writeTarget("mixed", { ...base, repositoryPath: "repo", editablePaths: ["meta-app"] }),
+      /mutually exclusive/,
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("SSH target commands normalize argv-only with defaults for build, unitTest, integrationTest", () => {
   const normalized = normalizeSshTargetCommands({

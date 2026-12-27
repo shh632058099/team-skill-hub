@@ -23,6 +23,20 @@ export interface ExecutionCommandResult {
   cancelled: boolean;
 }
 
+export interface WorkspaceRepositoryBaseInfo {
+  repositoryPath: string;
+  repositoryIdentity: string;
+  baseCommit: string;
+  branch: string;
+  detached: boolean;
+  initialSummary: WorkspaceChangeSummary;
+  initialDirtyDigests?: Record<string, string>;
+  indexDigest: string;
+  rawIndexDigest?: string;
+  stagedPaths: string[];
+  editablePaths: string[];
+}
+
 export interface WorkspaceBaseInfo {
   workspacePath: string;
   repositoryPath: string;
@@ -32,6 +46,7 @@ export interface WorkspaceBaseInfo {
   repositoryIdentity: string;
   initialSummary: WorkspaceChangeSummary;
   initialDirtyDigests?: Record<string, string>;
+  repositories?: WorkspaceRepositoryBaseInfo[];
 }
 
 export interface RemoteRunRecord {
@@ -73,6 +88,7 @@ export interface PublicationPushRequest {
   workspaceKey: string;
   repositoryPath: string;
   remoteUrl: string;
+  remoteName?: string;
   commitSha: string;
   pushRefspec: string;
   askpassToken?: string;
@@ -90,6 +106,7 @@ export interface PublicationReconcileRequest {
   workspaceKey: string;
   repositoryPath: string;
   remoteUrl: string;
+  remoteName?: string;
   targetRef: string;
   expectedCommitSha: string;
   askpassToken?: string;

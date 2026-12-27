@@ -68,6 +68,24 @@ test("workspace change summary is deterministic and captures modified added and 
   }
 });
 
+test("workspace summary skips nested Git repositories while retaining ordinary untracked files", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "workspace-summary-nested-"));
+  const repo = path.join(dir, "repo");
+  try {
+    const baseCommit = initRepo(repo);
+    const nested = path.join(repo, "vendor");
+    execFileSync("git", ["init", "-b", "main", nested]);
+    writeFileSync(path.join(nested, "vendor.c"), "external\n");
+    mkdirSync(path.join(repo, "normal"));
+    writeFileSync(path.join(repo, "normal", "new.c"), "new\n");
+    const summary = await computeWorkspaceChangeSummary(repo, baseCommit);
+    assert.deepEqual(summary.addedFiles, ["normal/new.c"]);
+    assert.equal(summary.diffStat.filesChanged, 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("workspace change summary round-trips mixed-case canonical path ordering", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "workspace-summary-roundtrip-"));
   const repo = path.join(dir, "repo");

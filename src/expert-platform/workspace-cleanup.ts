@@ -7,6 +7,7 @@ export interface WorkspaceCleanupOptions {
   image: string;
   workerGroupId: number;
   permissionModel?: "shared-gid-v1" | "single-uid-v2";
+  ownership?: "platform-managed" | "external";
   workerUid?: number;
   runDocker?: (args: readonly string[]) => Promise<number>;
   removeDirectory?: (target: string) => Promise<void>;
@@ -78,6 +79,9 @@ export async function removeWorkspaceDirectory(
   workspaceKey: string,
   options?: WorkspaceCleanupOptions,
 ): Promise<string> {
+  if (options?.ownership === "external") {
+    throw new Error("EXTERNAL_WORKSPACE_CLEANUP_FORBIDDEN");
+  }
   if (!path.isAbsolute(repositoryRoot) || repositoryRoot === path.parse(repositoryRoot).root) {
     throw new Error("INVALID_WORKSPACE_ROOT");
   }

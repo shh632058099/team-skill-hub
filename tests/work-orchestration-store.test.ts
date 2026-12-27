@@ -492,7 +492,7 @@ test("WorkItems persist an exact generic DAG policy snapshot and backfill missin
     store = new WorkOrchestrationStore(file);
     const backfilled = store.getWorkInternal(work.workItemId);
     assert.equal(backfilled.dagRuntimePolicy.schemaVersion, 1);
-    assert.equal(backfilled.dagRuntimePolicy.maxReplans, 12);
+    assert.equal(backfilled.dagRuntimePolicy.maxReplans, 24);
     assert.deepEqual(backfilled.userRequirements, []);
     store.close();
 
@@ -1663,6 +1663,7 @@ test("workspace schema migrates old cleanup constraints without resetting the da
         " work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
         " work_attempt_id TEXT NOT NULL UNIQUE REFERENCES work_attempts(work_attempt_id) ON DELETE CASCADE,",
         " owner_worker_id TEXT, path TEXT, repository_url TEXT, branch TEXT, base_commit TEXT,",
+        " execution_environment_json TEXT, base_commit_frozen_json TEXT, environment_revision INTEGER NOT NULL DEFAULT 0,",
         " state TEXT NOT NULL CHECK(state IN ('ready','in_use','retained','removed','failed')),",
         " cleanup_policy TEXT NOT NULL CHECK(cleanup_policy='on_terminal'),",
         " created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL",
@@ -1731,6 +1732,7 @@ test("migrated default workspace inherits Work repository identity when re-ensur
         " work_item_id TEXT NOT NULL REFERENCES work_items(work_item_id) ON DELETE CASCADE,",
         " work_attempt_id TEXT NOT NULL UNIQUE REFERENCES work_attempts(work_attempt_id) ON DELETE CASCADE,",
         " owner_worker_id TEXT, path TEXT, repository_url TEXT, branch TEXT, base_commit TEXT,",
+        " execution_environment_json TEXT, base_commit_frozen_json TEXT, environment_revision INTEGER NOT NULL DEFAULT 0,",
         " state TEXT NOT NULL CHECK(state IN ('ready','in_use','retained','removed','failed')),",
         " cleanup_policy TEXT NOT NULL CHECK(cleanup_policy='on_terminal'),",
         " created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL",
@@ -1749,9 +1751,18 @@ test("migrated default workspace inherits Work repository identity when re-ensur
       10,
       10,
     );
+    db.prepare("UPDATE work_workspaces SET execution_environment_json=?, base_commit_frozen_json=?, environment_revision=? WHERE workspace_id=?")
+      .run('{"kind":"ssh-target","targetRef":"target"}', '{"freezeId":"preserved"}', 7, "legacy-workspace");
     db.close();
 
     const migrated = new WorkOrchestrationStore(file);
+    const check = new DatabaseSync(file);
+    try {
+      const row = check.prepare("SELECT execution_environment_json,base_commit_frozen_json,environment_revision FROM work_workspaces WHERE workspace_id=?").get("legacy-workspace");
+      assert.equal(row?.execution_environment_json, '{"kind":"ssh-target","targetRef":"target"}');
+      assert.equal(row?.base_commit_frozen_json, '{"freezeId":"preserved"}');
+      assert.equal(row?.environment_revision, 7);
+    } finally { check.close(); }
     const restored = migrated.ensureWorkspace(work.workItemId, attempt.workAttemptId, {});
     assert.equal(restored.workspaceId, "legacy-workspace");
     assert.equal(restored.resourceKey, "workspace");

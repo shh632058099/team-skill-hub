@@ -316,6 +316,9 @@ function asResolvedDispatch(binding: Record<string, unknown>): ResolvedDispatch 
     ...(binding.deploymentSnapshot && typeof binding.deploymentSnapshot === "object"
       ? { deploymentSnapshot: binding.deploymentSnapshot as ResolvedDispatch["deploymentSnapshot"] }
       : {}),
+    ...(binding.workspaceAuthorization && typeof binding.workspaceAuthorization === "object"
+      ? { workspaceAuthorization: binding.workspaceAuthorization as ResolvedDispatch["workspaceAuthorization"] }
+      : {}),
   };
 }
 
@@ -1149,13 +1152,36 @@ export class WorkOrchestrator {
         throw new Error("PUBLICATION_SOURCE_STALE");
       }
       const attempts = this.workStore.listAttempts(workItemId);
-      const attempt = [...attempts]
-        .reverse()
-        .find((candidate) =>
-          Boolean(this.workStore.getWorkspaceForResource(candidate.workAttemptId, target.resourceKey)),
-        );
+      const attempt =
+        [...attempts]
+          .reverse()
+          .find((candidate) => {
+            const binding = candidate.dispatchBinding ? asResolvedDispatch(candidate.dispatchBinding) : null;
+            return Boolean(
+              candidate.workspaceId &&
+                binding?.workspaceAuthorization &&
+                (!target.repositoryId ||
+                  binding.workspaceAuthorization.repositories.some(
+                    (entry) => entry.repository.id === target.repositoryId,
+                  )),
+            );
+          }) ??
+        [...attempts]
+          .reverse()
+          .find((candidate) =>
+            Boolean(this.workStore.getWorkspaceForResource(candidate.workAttemptId, target.resourceKey)),
+          );
       if (!attempt) throw new Error("PUBLICATION_WORK_ATTEMPT_NOT_READY");
-      const workspace = this.workStore.getWorkspaceForResource(attempt.workAttemptId, target.resourceKey);
+      const attemptResolved = attempt.dispatchBinding ? asResolvedDispatch(attempt.dispatchBinding) : null;
+      const multiRepoAuth = attemptResolved?.workspaceAuthorization;
+      const multiRepoEntry =
+        multiRepoAuth && target.repositoryId
+          ? multiRepoAuth.repositories.find((entry) => entry.repository.id === target.repositoryId) ?? null
+          : null;
+      const workspace =
+        (multiRepoEntry && attempt.workspaceId ? this.workStore.getWorkspace(attempt.workspaceId) : null) ??
+        this.workStore.getWorkspaceForResource(attempt.workAttemptId, target.resourceKey) ??
+        (attempt.workspaceId ? this.workStore.getWorkspace(attempt.workspaceId) : null);
       if (
         !workspace ||
         !workspace.ownerWorkerId ||
@@ -1176,23 +1202,48 @@ export class WorkOrchestrator {
             candidate.executionKind === "agent" &&
             candidate.status === "succeeded" &&
             candidate.workspaceKey === workspace.workspaceKey &&
-            candidate.repositoryId === (target.repositoryId ?? workspace.repositoryId) &&
+            (multiRepoEntry
+              ? candidate.schemaVersion === 3 || candidate.repositoryId === (target.repositoryId ?? workspace.repositoryId)
+              : candidate.repositoryId === (target.repositoryId ?? workspace.repositoryId)) &&
             candidate.workspaceChangeSummary !== null &&
-            "workspace:" + candidate.workspaceChangeSummary.contentRevision === subjectRevision,
+            (multiRepoEntry || "workspace:" + candidate.workspaceChangeSummary.contentRevision === subjectRevision),
         )
         .at(-1);
       if (!task?.workspaceChangeSummary) throw new Error("PUBLICATION_SOURCE_STALE");
       const summary = task.workspaceChangeSummary;
-      if (summary.baseCommit !== workspace.baseCommit) throw new Error("PUBLICATION_SOURCE_STALE");
-      const repository = task.deploymentSnapshot?.repository;
+      if (!multiRepoEntry && summary.baseCommit !== workspace.baseCommit) throw new Error("PUBLICATION_SOURCE_STALE");
+      const repository = multiRepoEntry?.repository ?? task.deploymentSnapshot?.repository;
       const policy = repository?.publicationPolicy;
       if (!repository || !policy) throw new Error("PUBLICATION_POLICY_MISSING");
       if (!policy.permissions.includes("prepare-commit") || !policy.permissions.includes("push-work-branch")) {
         throw new Error("PUBLICATION_NOT_ALLOWED");
       }
-      if (target.repositoryId && repository.id !== target.repositoryId) {
+      if (!multiRepoEntry && target.repositoryId && repository.id !== target.repositoryId) {
         throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
       }
+      const resolvedBaseCommit = (() => {
+        if (!multiRepoEntry) return workspace.baseCommit;
+        const freeze = this.workStore.getWorkspaceBaseFreeze(workspace.workspaceKey);
+        if (Array.isArray(freeze?.repositories)) {
+          const match = freeze.repositories.find(
+            (r) => r.repositoryId === repository.id || r.baseline?.repositoryPath === multiRepoEntry.repositoryPath,
+          );
+          if (match?.baseline?.baseCommit) return match.baseline.baseCommit;
+        }
+        if (freeze?.repositoriesJson) {
+          try {
+            const repos = JSON.parse(freeze.repositoriesJson) as Array<{
+              repositoryPath?: string;
+              baseCommit?: string;
+            }>;
+            const match = repos.find((r) => r.repositoryPath === multiRepoEntry.repositoryPath);
+            if (match?.baseCommit) return match.baseCommit;
+          } catch {
+            /* fallback to workspace.baseCommit */
+          }
+        }
+        return workspace.baseCommit;
+      })();
 
       const existingPublication = this.publications
         .listPublications(workItemId)
@@ -1221,12 +1272,12 @@ export class WorkOrchestrator {
           workAttemptId: attempt.workAttemptId,
           workspaceId: workspace.workspaceId,
           sourceSubjectRevision: subjectRevision,
-          baseCommit: workspace.baseCommit,
+          baseCommit: resolvedBaseCommit,
           repositoryId: repository.id,
           repositoryIdentityRevision: task.deploymentConfigVersion ?? attempt.deploymentConfigVersion,
           publicationPolicyRevision: policy.version,
           branchName,
-          pushRemoteName: "origin",
+          pushRemoteName: policy.allowedPushRemote || "origin",
           ownerWorkerId: workspace.ownerWorkerId,
           commitTimestamp: commitMetadata.timestamp,
           commitAuthorName: commitMetadata.authorName,
@@ -1234,6 +1285,7 @@ export class WorkOrchestrator {
           commitMessage: commitMetadata.message,
           executionSnapshot: {
             workspacePath: workspace.path,
+            ...(multiRepoEntry ? { repositoryPath: multiRepoEntry.repositoryPath } : {}),
             workspacePermissionModel: workspace.permissionModel,
             workspaceOwnerUid: workspace.ownerUid,
             workspaceOwnerGid: workspace.ownerGid,
@@ -1354,7 +1406,7 @@ export class WorkOrchestrator {
         repositoryIdentityRevision: resolved.deploymentConfigVersion,
         publicationPolicyRevision: policy.version,
         branchName,
-        pushRemoteName: "origin",
+        pushRemoteName: policy.allowedPushRemote || "origin",
         ownerWorkerId: workspace.ownerWorkerId,
         commitTimestamp: commitMetadata.timestamp,
         commitAuthorName: commitMetadata.authorName,
@@ -1432,10 +1484,12 @@ export class WorkOrchestrator {
     const attempt = this.workStore
       .listAttempts(workItemId)
       .find((item) => item.workAttemptId === publication.workAttemptId);
-    let repository = attempt?.dispatchBinding
-      ? asResolvedDispatch(attempt.dispatchBinding).deploymentSnapshot?.repository
-      : null;
-    if (target && attempt) {
+    const attemptResolved = attempt?.dispatchBinding ? asResolvedDispatch(attempt.dispatchBinding) : null;
+    const multiRepoEntry = attemptResolved?.workspaceAuthorization?.repositories.find(
+      (entry) => entry.repository.id === publication.repositoryId,
+    );
+    let repository = multiRepoEntry?.repository ?? attemptResolved?.deploymentSnapshot?.repository ?? null;
+    if (target && attempt && !multiRepoEntry) {
       const workspace = this.workStore.getWorkspace(publication.workspaceId);
       const task = this.tasks
         .listByWorkAttempt(attempt.workAttemptId, principalId, scope)
@@ -1500,7 +1554,7 @@ export class WorkOrchestrator {
     const publication = this.publications.getPublication(publicationId);
     if (publication.workItemId !== workItemId) throw new Error("PUBLICATION_WORK_MISMATCH");
     const expectedSubject = target
-      ? subjectForResource(this.workStore.getDagContext(workItemId), target.resourceKey)
+      ? (subjectForResource(this.workStore.getDagContext(workItemId), target.resourceKey) ?? work.currentSubjectRevision)
       : work.currentSubjectRevision;
     if (
       (target?.repositoryId && publication.repositoryId !== target.repositoryId) ||

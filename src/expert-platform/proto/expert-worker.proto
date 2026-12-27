@@ -8,6 +8,7 @@ service ExpertWorkerService {
   rpc ClaimTask(ClaimTaskRequest) returns (ClaimTaskResponse);
   rpc RenewLease(LeaseRequest) returns (LeaseResponse);
   rpc RenewOperationLease(RenewOperationLeaseRequest) returns (RenewOperationLeaseResponse);
+  rpc UploadWorkspaceRecoveryArtifact(stream UploadWorkspaceRecoveryArtifactRequest) returns (UploadWorkspaceRecoveryArtifactResponse);
   rpc FreezeWorkspaceBase(FreezeWorkspaceBaseRequest) returns (FreezeWorkspaceBaseResponse);
   rpc CompleteTask(CompleteTaskRequest) returns (Empty);
   rpc FailTask(FailTaskRequest) returns (Empty);
@@ -44,6 +45,24 @@ message RenewOperationLeaseResponse {
   uint64 target_lease_until = 3;
 }
 
+message UploadWorkspaceRecoveryArtifactRequest {
+  string worker_id = 1;
+  string upload_id = 2;
+  uint64 sequence = 3;
+  bytes chunk_bytes = 4;
+  bool final_chunk = 5;
+  string manifest_digest = 6;
+  uint64 total_bytes = 7;
+}
+
+message UploadWorkspaceRecoveryArtifactResponse {
+  string artifact_id = 1;
+  string manifest_digest = 2;
+  uint64 created_at = 3;
+  uint64 byte_length = 4;
+  uint32 version = 5;
+}
+
 message FreezeWorkspaceBaseRequest {
   string worker_id = 1;
   string workspace_key = 2;
@@ -56,6 +75,11 @@ message FreezeWorkspaceBaseRequest {
   string branch = 9;
   bool detached = 10;
   string initial_summary_json = 11;
+  string repositories_json = 12;
+  uint32 freeze_schema_version = 13;
+  string recovery_upload_id = 14;
+  string observed_repositories_json = 15;
+  string target_config_revision = 16;
 }
 
 message FreezeWorkspaceBaseResponse {
@@ -64,6 +88,9 @@ message FreezeWorkspaceBaseResponse {
   string branch = 3;
   bool detached = 4;
   string initial_summary_json = 5;
+  string repositories_json = 6;
+  uint32 freeze_schema_version = 7;
+  string freeze_record_json = 8;
 }
 
 message RegisterWorkerRequest {
@@ -86,6 +113,7 @@ message ClaimTaskRequest {
   repeated string supported_workspace_permission_models = 6;
   repeated string supported_target_refs = 7;
   string supported_targets_json = 8;
+  repeated uint32 supported_task_schema_versions = 9;
 }
 message ClaimTaskResponse {
   bool has_task = 1;
@@ -122,6 +150,7 @@ message ClaimTaskResponse {
   uint64 session_generation = 32;
   string session_role = 33;
   string base_commit = 34;
+  string work_attempt_id = 35;
 }
 
 message LeaseRequest {

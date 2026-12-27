@@ -12,10 +12,35 @@ export interface ReadOnlyWorkspaceSnapshot {
 }
 
 /**
- * Capture a complete read-only snapshot including HEAD, Git index tree,
+ * Capture a complete read-only snapshot including HEAD, Git index entries,
  * tracked changes, and untracked file content digests.
  * Pre-existing uncommitted modifications are allowed and become part of the baseline.
  */
+export async function captureReadOnlyIndexDigest(transport: RemoteCommandTransport, repoRealPath: string): Promise<string> {
+  const unmerged = await transport.exec({
+    cwd: repoRealPath,
+    argv: ["git", "ls-files", "--unmerged", "-z"],
+    env: { GIT_OPTIONAL_LOCKS: "0" },
+  });
+  if (unmerged.exitCode !== 0 || unmerged.timedOut || unmerged.cancelled) {
+    throw new Error(`READ_ONLY_SNAPSHOT_FAILED: git ls-files --unmerged failed (${unmerged.stderr.trim()})`);
+  }
+  if (unmerged.stdout.length > 0) throw new Error("READ_ONLY_SNAPSHOT_UNMERGED_INDEX");
+  // Hash on the target so arbitrary filename bytes never pass through UTF-8 decoding.
+  // pipefail prevents a failed Git command from being mistaken for an empty index.
+  const indexRes = await transport.exec({
+    cwd: repoRealPath,
+    argv: ["bash", "-o", "pipefail", "-c", "git ls-files --stage -z | sha256sum"],
+    env: { GIT_OPTIONAL_LOCKS: "0" },
+  });
+  if (indexRes.exitCode !== 0 || indexRes.timedOut || indexRes.cancelled) {
+    throw new Error(`READ_ONLY_SNAPSHOT_FAILED: git ls-files failed (${indexRes.stderr.trim()})`);
+  }
+  const match = /^([a-f0-9]{64})  -\r?\n$/i.exec(indexRes.stdout);
+  if (!match) throw new Error("READ_ONLY_SNAPSHOT_FAILED: invalid index digest");
+  return match[1]!;
+}
+
 export async function captureReadOnlySnapshot(
   executor: SshTargetExecutor,
   transport: RemoteCommandTransport,
@@ -23,18 +48,13 @@ export async function captureReadOnlySnapshot(
   repoRealPath: string,
 ): Promise<ReadOnlyWorkspaceSnapshot> {
   const headRes = await transport.exec({ cwd: repoRealPath, argv: ["git", "rev-parse", "HEAD"] });
-  if (headRes.exitCode !== 0) {
+  if (headRes.exitCode !== 0 || headRes.timedOut || headRes.cancelled) {
     throw new Error(`READ_ONLY_SNAPSHOT_FAILED: git rev-parse HEAD failed (${headRes.stderr.trim()})`);
   }
   const headSha = headRes.stdout.trim();
-
-  const indexRes = await transport.exec({ cwd: repoRealPath, argv: ["git", "write-tree"] });
-  if (indexRes.exitCode !== 0) {
-    throw new Error(`READ_ONLY_SNAPSHOT_FAILED: git write-tree failed (${indexRes.stderr.trim()})`);
-  }
-  const indexTreeSha = indexRes.stdout.trim();
-
-  const changeSummary = await executor.collectChangeSummary(binding, headSha);
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(headSha)) throw new Error("READ_ONLY_SNAPSHOT_FAILED: invalid HEAD");
+  const indexTreeSha = await captureReadOnlyIndexDigest(transport, repoRealPath);
+  const changeSummary = await executor.collectChangeSummary(binding, headSha, repoRealPath);
   const digest = createHash("sha256")
     .update(
       JSON.stringify({
@@ -53,10 +73,7 @@ export async function captureReadOnlySnapshot(
  * Even if filenames and git status are identical, any change in HEAD, index tree,
  * or file content throws READ_ONLY_WORKSPACE_MODIFIED.
  */
-export function assertReadOnlyUnchanged(
-  before: ReadOnlyWorkspaceSnapshot,
-  after: ReadOnlyWorkspaceSnapshot,
-): void {
+export function assertReadOnlyUnchanged(before: ReadOnlyWorkspaceSnapshot, after: ReadOnlyWorkspaceSnapshot): void {
   if (
     before.headSha.toLowerCase() !== after.headSha.toLowerCase() ||
     before.indexTreeSha.toLowerCase() !== after.indexTreeSha.toLowerCase() ||

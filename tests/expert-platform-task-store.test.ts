@@ -30,6 +30,117 @@ test("idempotent submissions preserve task identity and reject changed input", (
   }
 });
 
+test("schema v3 accepts a two-repository snapshot with workspace-relative roots", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-task-v3-submit-"));
+  const store = new ExpertTaskStore(path.join(dir, "runtime.db"));
+  try {
+    const repository = { id: "repo-a", url: "https://example.test/a.git", branch: "main" };
+    const task = store.submit({ principalId: "alice", scope: "team", idempotencyKey: "v3-submit", problem: "inspect", schemaVersion: 3,
+      deploymentSnapshot: { deploymentId: "deployment-a", configVersion: 1, runtimeProfile: "dev-rw", repository: null,
+        executor: { backend: "claude", modelConfig: { providerId: "router", model: "test", baseUrl: "https://example.test/v1", wireApi: "anthropic-messages", allowedEnvNames: [] } },
+        workspaceAuthorization: { version: 1, deploymentId: "deployment-a", configVersion: 1, verificationSteps: [], repositories: [
+          { repository, repositoryPath: ".", editablePaths: ["src"] },
+          { repository: { id: "repo-b", url: "https://example.test/b.git", branch: "main" }, repositoryPath: "nested", editablePaths: ["src"] },
+        ] } } });
+    assert.equal(task.schemaVersion, 3);
+    assert.equal(task.deploymentSnapshot?.workspaceAuthorization?.repositories.length, 2);
+    assert.equal(store.claim("legacy", 100), null);
+    const snapshot = task.deploymentSnapshot!;
+    for (const invalidRoot of ["/outside", "../outside", "nested/../outside"]) {
+      assert.throws(() => store.submit({ principalId: "alice", scope: "team", idempotencyKey: `invalid-${invalidRoot}`, problem: "inspect", schemaVersion: 3,
+        deploymentSnapshot: { ...snapshot, workspaceAuthorization: { ...snapshot.workspaceAuthorization!, repositories: [
+          { ...snapshot.workspaceAuthorization!.repositories[0]!, repositoryPath: invalidRoot },
+        ] } } }), /INVALID_DEPLOYMENT_SNAPSHOT/);
+    }
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("workers claim schema v3 only with valid v3 advertisement and authorization snapshot", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-task-schema-v3-"));
+  const file = path.join(dir, "runtime.db");
+  const store = new ExpertTaskStore(file);
+  try {
+    const task = store.submit({ principalId: "alice", scope: "team", idempotencyKey: "v3", problem: "inspect" });
+    const db = new DatabaseSync(file);
+    try {
+      db.prepare("UPDATE expert_tasks SET schema_version = 3, deployment_snapshot_json = ? WHERE task_id = ?")
+        .run(JSON.stringify({
+          deploymentId: "deployment-a",
+          configVersion: 1,
+          repository: { id: "repo-a", url: "https://example.test/repo.git", branch: "main" },
+          executor: { backend: "claude", modelConfig: {} },
+          runtimeProfile: "dev-rw",
+          workspaceAuthorization: {
+            version: 1,
+            deploymentId: "deployment-a",
+            configVersion: 1,
+            repositories: [{
+              repository: { id: "repo-a", url: "https://example.test/repo.git", branch: "main" },
+              repositoryPath: "/workspace/repo-a",
+              editablePaths: ["src"],
+            }],
+            verificationSteps: [],
+          },
+        }), task.taskId);
+    } finally {
+      db.close();
+    }
+
+    const v2Worker: { backend: "claude"; runtimeProfiles: string[]; supportedTaskSchemaVersions: number[] } = {
+      backend: "claude", runtimeProfiles: ["dev-rw"], supportedTaskSchemaVersions: [1, 2],
+    };
+    assert.equal(store.claim("v2", 100, 30_000, undefined, v2Worker), null);
+    assert.equal(store.claim("invalid-advert", 100, 30_000, undefined, {
+      ...v2Worker, supportedTaskSchemaVersions: [1, 2, 4],
+    }), null);
+    const malformedDb = new DatabaseSync(file);
+    try {
+      malformedDb.prepare("UPDATE expert_tasks SET deployment_snapshot_json = ? WHERE task_id = ?")
+        .run(JSON.stringify({ deploymentId: "deployment-a", configVersion: 1, workspaceAuthorization: { version: 1 } }), task.taskId);
+    } finally {
+      malformedDb.close();
+    }
+    assert.equal(store.claim("malformed-v3", 100, 30_000, undefined, {
+      ...v2Worker, supportedTaskSchemaVersions: [1, 2, 3],
+    }), null);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workers cannot claim unknown task schema versions even when advertising v2 compatibility", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-task-schema-fence-"));
+  const file = path.join(dir, "runtime.db");
+  const store = new ExpertTaskStore(file);
+  try {
+    const task = store.submit({ principalId: "alice", scope: "team", idempotencyKey: "future", problem: "inspect" });
+    const db = new DatabaseSync(file);
+    try {
+      db.prepare("UPDATE expert_tasks SET schema_version = 3 WHERE task_id = ?").run(task.taskId);
+    } finally {
+      db.close();
+    }
+    assert.equal(store.claim("legacy", 100), null);
+    assert.equal(store.claim("v2", 100, 30_000, undefined, {
+      backend: "claude", runtimeProfiles: ["dev-rw"],
+    }), null);
+    assert.equal(store.claim("v3", 100, 30_000, undefined, {
+      backend: "claude", runtimeProfiles: ["dev-rw"], supportedTaskSchemaVersions: [1, 2, 3],
+    }), null);
+    const db2 = new DatabaseSync(file);
+    try {
+      db2.prepare("UPDATE expert_tasks SET schema_version = 1 WHERE task_id = ?").run(task.taskId);
+    } finally {
+      db2.close();
+    }
+    assert.equal(store.claim("legacy", 100)?.taskId, task.taskId);
+  } finally {
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("workspace permission model selection is durable before owner identity is bound", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "expert-task-workspace-model-"));
   try {

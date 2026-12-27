@@ -11,20 +11,14 @@ import {
   validateSshSharedReviewerCapability,
   verifySshEvidenceBinding,
 } from "../src/expert-platform/ssh-verification-adapter.js";
-import {
-  assertReadOnlyUnchanged,
-  captureReadOnlySnapshot,
-} from "../src/expert-platform/ssh-read-only-guard.js";
+import { assertReadOnlyUnchanged, captureReadOnlyIndexDigest, captureReadOnlySnapshot } from "../src/expert-platform/ssh-read-only-guard.js";
 import {
   computeSshTargetConfigRevision,
   type SshTargetConfig,
   type WorkspaceExecutionBinding,
 } from "../src/expert-platform/ssh-target-config.js";
 import { SshTargetExecutor } from "../src/expert-platform/ssh-target-executor.js";
-import {
-  LocalGitCommandRunner,
-  RemoteGitCommandRunner,
-} from "../src/expert-platform/git-command-runner.js";
+import { LocalGitCommandRunner, RemoteGitCommandRunner } from "../src/expert-platform/git-command-runner.js";
 import type {
   RemoteCommandTransport,
   TransportExecRequest,
@@ -163,8 +157,14 @@ test("Phase 1.2: SSH verification evidence binds to ssh-target identity without 
   });
   assert.equal(ev.environmentIdentity, "ssh-target:a2000-dev");
   assert.equal(ev.environmentImageRef, undefined);
-  assert.equal(verifySshEvidenceBinding(ev, { targetRef: "a2000-dev", subjectRevision: "a".repeat(40), stepId: "build" }), true);
-  assert.equal(verifySshEvidenceBinding(ev, { targetRef: "other-target", subjectRevision: "a".repeat(40), stepId: "build" }), false);
+  assert.equal(
+    verifySshEvidenceBinding(ev, { targetRef: "a2000-dev", subjectRevision: "a".repeat(40), stepId: "build" }),
+    true,
+  );
+  assert.equal(
+    verifySshEvidenceBinding(ev, { targetRef: "other-target", subjectRevision: "a".repeat(40), stepId: "build" }),
+    false,
+  );
   assert.equal(
     verifySshEvidenceBinding(
       { ...ev, environmentImageRef: "docker.io/foo:bar" },
@@ -233,6 +233,163 @@ test("Phase 1.3: read-only snapshot allows pre-existing dirty files when unchang
     writeFileSync(path.join(repo, "app.txt"), "dirty-v2\n");
     const snap3 = await captureReadOnlySnapshot(executor, transport, binding, repo);
     assert.throws(() => assertReadOnlyUnchanged(snap1, snap3), /READ_ONLY_WORKSPACE_MODIFIED/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("read-only snapshot reads the index without write-tree and detects staged changes", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ssh-ro-index-"));
+  const repo = path.join(root, "repo");
+  const state = path.join(root, "state");
+  try {
+    execFileSync("mkdir", ["-p", repo, state]);
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo });
+    writeFileSync(path.join(repo, "app.txt"), "initial\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repo });
+    class ReadOnlyTransport extends LocalMockTransport {
+      override async exec(req: TransportExecRequest): Promise<TransportExecResult> {
+        if (req.argv.includes("write-tree")) throw new Error("read-only index cannot write");
+        return super.exec(req);
+      }
+    }
+    const target = makeTarget(repo, state);
+    const transport = new ReadOnlyTransport();
+    const executor = new SshTargetExecutor({ target, transport });
+    const binding: WorkspaceExecutionBinding = {
+      workspaceKey: "ws-1",
+      ownerWorkerId: "worker-1",
+      kind: "ssh-target",
+      targetRef: target.targetRef,
+      targetConfigRevision: computeSshTargetConfigRevision(target),
+    };
+    const before = await captureReadOnlySnapshot(executor, transport, binding, repo);
+    writeFileSync(path.join(repo, "app.txt"), "staged\n");
+    execFileSync("git", ["add", "app.txt"], { cwd: repo });
+    writeFileSync(path.join(repo, "app.txt"), "initial\n");
+    const after = await captureReadOnlySnapshot(executor, transport, binding, repo);
+    assert.throws(() => assertReadOnlyUnchanged(before, after), /READ_ONLY_WORKSPACE_MODIFIED/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("read-only index snapshot rejects digest output with trailing garbage", async () => {
+  let calls = 0;
+  const transport: RemoteCommandTransport = {
+    exec: async () => ({ exitCode: 0, stdout: ++calls === 1 ? "" : `${"a".repeat(64)}  -\nmalformed\n`, stderr: "", durationMs: 1, timedOut: false, cancelled: false }),
+    writeSecretFile: async () => {}, removeFile: async () => {},
+  };
+  await assert.rejects(() => captureReadOnlyIndexDigest(transport, "/repo"), /READ_ONLY_SNAPSHOT_FAILED/);
+});
+
+test("read-only snapshot rejects a malformed HEAD before inspecting the index", async () => {
+  let calls = 0;
+  const transport: RemoteCommandTransport = {
+    exec: async () => { calls++; return { exitCode: 0, stdout: "not-a-commit\n", stderr: "", durationMs: 1, timedOut: false, cancelled: false }; },
+    writeSecretFile: async () => {}, removeFile: async () => {},
+  };
+  await assert.rejects(() => captureReadOnlySnapshot({} as SshTargetExecutor, transport, {} as WorkspaceExecutionBinding, "/repo"), /READ_ONLY_SNAPSHOT_FAILED/);
+  assert.equal(calls, 1);
+});
+
+test("read-only snapshot rejects an interrupted HEAD inspection", async () => {
+  const transport: RemoteCommandTransport = {
+    exec: async () => ({ exitCode: 0, stdout: `${"a".repeat(40)}\n`, stderr: "", durationMs: 1, timedOut: true, cancelled: false }),
+    writeSecretFile: async () => {}, removeFile: async () => {},
+  };
+  let calls = 0;
+  const original = transport.exec;
+  transport.exec = (request) => { calls++; return original(request); };
+  await assert.rejects(() => captureReadOnlySnapshot({} as SshTargetExecutor, transport, {} as WorkspaceExecutionBinding, "/repo"), /READ_ONLY_SNAPSHOT_FAILED/);
+  assert.equal(calls, 1);
+});
+
+test("read-only index snapshot rejects interrupted Git inspection", async () => {
+  for (const failedCall of [1, 2]) {
+    let calls = 0;
+    const transport: RemoteCommandTransport = {
+      exec: async () => ({ exitCode: 0, stdout: ++calls === 1 ? "" : `${"a".repeat(64)}  -\n`, stderr: "", durationMs: 1, timedOut: calls === failedCall, cancelled: false }),
+      writeSecretFile: async () => {}, removeFile: async () => {},
+    };
+    await assert.rejects(() => captureReadOnlyIndexDigest(transport, "/repo"), /READ_ONLY_SNAPSHOT_FAILED/);
+  }
+});
+
+test("read-only snapshot rejects unmerged index entries", async () => {
+  class ConflictTransport extends LocalMockTransport {
+    override async exec(req: TransportExecRequest): Promise<TransportExecResult> {
+      if (req.argv.includes("ls-files") && req.argv.includes("--unmerged")) {
+        return { exitCode: 0, stdout: "100644 " + "a".repeat(40) + " 1\tconflict.txt\0", stderr: "", durationMs: 1, timedOut: false, cancelled: false };
+      }
+      return { exitCode: 0, stdout: "b".repeat(40) + "\n", stderr: "", durationMs: 1, timedOut: false, cancelled: false };
+    }
+  }
+  const transport = new ConflictTransport();
+  const executor = {} as SshTargetExecutor;
+  const binding = {} as WorkspaceExecutionBinding;
+  await assert.rejects(captureReadOnlySnapshot(executor, transport, binding, "/repo"), /READ_ONLY_SNAPSHOT_UNMERGED_INDEX/);
+});
+
+test("editable path parent cannot authorize a nested repository", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ssh-editable-nested-"));
+  const parent = path.join(root, "parent");
+  const nested = path.join(parent, "nested");
+  const state = path.join(root, "state");
+  try {
+    execFileSync("mkdir", ["-p", nested, state]);
+    execFileSync("git", ["init", "-b", "main"], { cwd: parent });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: parent });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: parent });
+    writeFileSync(path.join(parent, "base.txt"), "base\\n");
+    execFileSync("git", ["add", "base.txt"], { cwd: parent });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: parent });
+    execFileSync("git", ["init", "-b", "main"], { cwd: nested });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: nested });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: nested });
+    writeFileSync(path.join(nested, "tracked.txt"), "nested\\n");
+    execFileSync("git", ["add", "tracked.txt"], { cwd: nested });
+    execFileSync("git", ["commit", "-m", "nested"], { cwd: nested });
+    writeFileSync(path.join(nested, "tracked.txt"), "changed\\n");
+
+    const target = makeTarget(parent, state);
+    target.editablePaths = ["nested"];
+    const executor = new SshTargetExecutor({ target, transport: new LocalMockTransport() });
+    const summary = await executor.collectChangeSummary({
+      workspaceKey: "ws-nested",
+      ownerWorkerId: "worker-1",
+      kind: "ssh-target",
+      targetRef: target.targetRef,
+      targetConfigRevision: computeSshTargetConfigRevision(target),
+    });
+    assert.deepEqual(summary.changedFiles, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("nested Git repository is not counted as an untracked directory in parent summary", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ssh-nested-repo-"));
+  const repo = path.join(root, "repo");
+  const state = path.join(root, "state");
+  try {
+    execFileSync("mkdir", ["-p", repo, state]);
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test User"], { cwd: repo });
+    writeFileSync(path.join(repo, "base.txt"), "base\n");
+    execFileSync("git", ["add", "base.txt"], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: repo });
+    execFileSync("git", ["init", "nested"], { cwd: repo });
+    writeFileSync(path.join(repo, "new.txt"), "new\n");
+    const target = makeTarget(repo, state);
+    const executor = new SshTargetExecutor({ target, transport: new LocalMockTransport() });
+    const base = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const summary = await executor.collectChangeSummaryWithBase(repo, base);
+    assert.deepEqual(summary.addedFiles, ["new.txt"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

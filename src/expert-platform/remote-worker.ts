@@ -42,6 +42,13 @@ export type WorkspaceCleanupLease = {
 
 export interface RemoteWorkerClient {
   syncTargetCapabilities?(workerId: string, targets: SshTargetCapabilitySummary[]): Promise<unknown>;
+  uploadWorkspaceRecoveryArtifact?(request: {
+    workerId: string;
+    uploadId: string;
+    manifestDigest: string;
+    totalBytes: number;
+    chunks: Buffer[];
+  }): Promise<unknown>;
   freezeWorkspaceBase?(request: {
     workerId: string;
     workspaceKey: string;
@@ -54,6 +61,11 @@ export interface RemoteWorkerClient {
     branch: string;
     detached: boolean;
     initialSummaryJson: string;
+    repositoriesJson?: string;
+    freezeSchemaVersion?: number;
+    recoveryUploadId?: string;
+    observedRepositoriesJson?: string;
+    targetConfigRevision?: string;
   }): Promise<unknown>;
   renewOperationLease?(request: {
     workerId: string;

@@ -17,7 +17,7 @@ import {
 } from "./config-verification-provider.js";
 import {
   isSshTargetEnvironmentIdentity,
-  normalizeVerificationPolicy,
+  mergeVerificationPolicies,
   selectVerificationPolicySteps,
 } from "./verification-policy.js";
 import {
@@ -147,22 +147,17 @@ function verificationSteps(
   requiredMethod?: Readonly<Record<string, string>>,
   includeRepositoryPolicy = false,
 ): VerificationPolicyStep[] {
-  const combined = [
-    ...(policyContext.verificationSteps ?? []),
-    ...(includeRepositoryPolicy
-      ? (policyContext.repository?.verificationSteps?.length
-          ? policyContext.repository.verificationSteps
-          : (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []))
-      : []),
-  ];
-  const unique = new Map<string, VerificationPolicyStep>();
-  for (const rawStep of combined) {
-    const step = normalizeVerificationPolicy([rawStep], { allowInternalTargetCommand: true })[0]!;
-    const existing = unique.get(step.id);
-    if (existing && JSON.stringify(existing) !== JSON.stringify(step)) throw new Error("VERIFICATION_POLICY_CONFLICT");
-    unique.set(step.id, step);
-  }
-  const all = [...unique.values()];
+  const all = mergeVerificationPolicies(
+    [
+      policyContext.verificationSteps ?? [],
+      includeRepositoryPolicy
+        ? (policyContext.repository?.verificationSteps?.length
+            ? policyContext.repository.verificationSteps
+            : (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []))
+        : [],
+    ],
+    { allowInternalTargetCommand: true },
+  );
   if (capability === "verification" || capability === "all") {
     if (requiredMethod) throw new Error("VERIFICATION_METHOD_SCOPE_INVALID");
     return all;
@@ -585,7 +580,25 @@ class ExpertTaskDagAdapterBase {
   ): boolean {
     const resource = repositoryResource(context);
     if (task.repositoryId !== (resource.repositoryId ?? null)) return false;
-    const workspace = this.workspaceForAttempt(attempt, resource.resourceKey, resource.repositoryId);
+    const sharedMultiRepoWorkspace = (() => {
+      const auth = task.deploymentSnapshot?.workspaceAuthorization;
+      if (!auth?.repositories.some((entry) => entry.repository.id === task.repositoryId)) return null;
+      if (attempt.workspaceId) {
+        const direct = this.workStore.getWorkspace(attempt.workspaceId);
+        if (direct && direct.state !== "removed" && direct.state !== "failed") return direct;
+      }
+      for (const candidate of [...this.workStore.listAttempts(context.work.workItemId)].reverse()) {
+        if (candidate.workAttemptId === attempt.workAttemptId || !candidate.workspaceId) continue;
+        const ws = this.workStore.getWorkspace(candidate.workspaceId);
+        if (!ws || ws.state === "removed" || ws.state === "failed") continue;
+        if (ws.resourceKey === "workspace" || ws.repositoryId === auth.repositories[0]?.repository.id) {
+          return ws;
+        }
+      }
+      return null;
+    })();
+    const workspace =
+      this.workspaceForAttempt(attempt, resource.resourceKey, resource.repositoryId) ?? sharedMultiRepoWorkspace;
     if (!workspace) return false;
     return task.workspaceKey === workspace.workspaceKey;
   }
@@ -668,6 +681,31 @@ class ExpertTaskDagAdapterBase {
   } {
     const resource = repositoryResource(context);
     const requirementRevision = executionRequirementRevision(this.workStore, context);
+    const existingSharedMultiRepoWorkspace = (
+      currentAttempt: WorkAttemptRecord,
+      currentResolved: ResolvedDispatch,
+    ): WorkspaceRecord | null => {
+      if (
+        !currentResolved.workspaceAuthorization?.repositories.some(
+          (entry) => entry.repository.id === currentResolved.repositoryId,
+        )
+      ) {
+        return null;
+      }
+      if (currentAttempt.workspaceId) {
+        const direct = this.workStore.getWorkspace(currentAttempt.workspaceId);
+        if (direct && direct.state !== "removed" && direct.state !== "failed") return direct;
+      }
+      for (const candidate of [...this.workStore.listAttempts(context.work.workItemId)].reverse()) {
+        if (candidate.workAttemptId === currentAttempt.workAttemptId || !candidate.workspaceId) continue;
+        const ws = this.workStore.getWorkspace(candidate.workspaceId);
+        if (!ws || ws.state === "removed" || ws.state === "failed") continue;
+        if (ws.resourceKey === "workspace" || ws.repositoryId === currentResolved.workspaceAuthorization.repositories[0]?.repository.id) {
+          return ws;
+        }
+      }
+      return null;
+    };
     let attempt = this.workStore.getActiveAttempt(context.work.workItemId);
     if (attempt) {
       const resolved = this.resolve(
@@ -677,7 +715,8 @@ class ExpertTaskDagAdapterBase {
         requirementRevision,
         nodeWorkspaceAccess(context),
       );
-      if (!this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
+      const sharedWorkspace = existingSharedMultiRepoWorkspace(attempt, resolved);
+      if (!sharedWorkspace && !this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
         this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
           resourceKey: resource.resourceKey,
           repositoryId: resolved.repositoryId,
@@ -733,7 +772,8 @@ class ExpertTaskDagAdapterBase {
         dispatchBinding: resolved as unknown as Record<string, unknown>,
       },
     );
-    if (!this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
+    const sharedWorkspace = existingSharedMultiRepoWorkspace(attempt, resolved);
+    if (!sharedWorkspace && !this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
         resourceKey: resource.resourceKey,
         repositoryId: resolved.repositoryId,
@@ -758,7 +798,30 @@ class ExpertTaskDagAdapterBase {
     problem: string,
   ): TaskRecord {
     const resource = repositoryResource(context);
+    const sharedMultiRepoWorkspace = (() => {
+      if (
+        !resolved.workspaceAuthorization?.repositories.some(
+          (entry) => entry.repository.id === resolved.repositoryId,
+        )
+      ) {
+        return null;
+      }
+      if (attempt.workspaceId) {
+        const direct = this.workStore.getWorkspace(attempt.workspaceId);
+        if (direct && direct.state !== "removed" && direct.state !== "failed") return direct;
+      }
+      for (const candidate of [...this.workStore.listAttempts(context.work.workItemId)].reverse()) {
+        if (candidate.workAttemptId === attempt.workAttemptId || !candidate.workspaceId) continue;
+        const ws = this.workStore.getWorkspace(candidate.workspaceId);
+        if (!ws || ws.state === "removed" || ws.state === "failed") continue;
+        if (ws.resourceKey === "workspace" || ws.repositoryId === resolved.workspaceAuthorization.repositories[0]?.repository.id) {
+          return ws;
+        }
+      }
+      return null;
+    })();
     const workspace =
+      sharedMultiRepoWorkspace ??
       this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId) ??
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
         resourceKey: resource.resourceKey,
@@ -1254,7 +1317,10 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
           ],
         };
       }
-      const acceptedDagRevision = this.workStore.getDagRevision(context.work.workItemId, context.dagRevision);
+      const acceptedDagRevision = this.workStore.getDagRevision(
+        context.work.workItemId,
+        context.execution.createdDagRevision,
+      );
       const acceptedOutputContractSnapshot = acceptedDagRevision.outputContractSnapshot;
       const evidence = task.verificationResults.map((result) => {
         const executionContractId = `${context.node.id}:${result.stepId}`;
@@ -1474,6 +1540,14 @@ class ReviewDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecut
               requirementRevision,
               "read-only",
             );
+            const isSharedMultiRepo = Boolean(
+              resourceDispatch.workspaceAuthorization?.repositories.some(
+                (entry) => entry.repository.id === resourceDispatch.repositoryId,
+              ) && attempt.workspaceId,
+            );
+            if (isSharedMultiRepo) {
+              return this.workStore.getWorkspace(attempt.workspaceId!);
+            }
             return this.workStore.ensureWorkspace(current.workItemId, attempt.workAttemptId, {
               resourceKey: resource.resourceKey,
               repositoryId: resourceDispatch.repositoryId,

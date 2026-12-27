@@ -378,7 +378,7 @@ function effectiveRepositorySteps(
   resolved: ResolvedDispatch,
   sshTarget?: SshTargetCapabilitySummary | null,
 ): VerificationPolicyStep[] {
-  const explicit = resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [];
+  const explicit = resolved.workspaceAuthorization?.verificationSteps ?? resolved.deploymentSnapshot?.workspaceAuthorization?.verificationSteps ?? resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [];
   if (explicit.length > 0) {
     return normalizeVerificationPolicy(explicit);
   }
@@ -861,9 +861,14 @@ export class WorkDagPolicyContextResolver {
                 deploymentId: resolved.deploymentId,
                 requiredWorkspaceAccess: requiredWorkspaceAccess(work),
               });
+        const { workspaceAuthorization: _jointAuthorization, ...repositoryOnly } = repositoryResolved;
+        const repositorySnapshot = repositoryOnly.deploymentSnapshot;
+        const perRepositoryResolved = repositorySnapshot?.workspaceAuthorization
+          ? { ...repositoryOnly, deploymentSnapshot: { ...repositorySnapshot, workspaceAuthorization: undefined } }
+          : repositoryOnly;
         const resourcePolicy = resolvedResourcePolicy(
           base,
-          repositoryResolved,
+          perRepositoryResolved,
           definition.capabilities,
           this.externalActionPolicies.map((policy) => policy.capability),
           sshTarget,
@@ -886,7 +891,8 @@ export class WorkDagPolicyContextResolver {
       repository: primaryPolicy?.repository ?? null,
       deployment: primaryPolicy?.deployment ?? null,
       executorCapabilities: primaryCapabilities,
-      verificationStepContracts: base.verificationStepContracts,
+      ...(resolved.workspaceAuthorization ? { verificationSteps: configuredVerificationSteps(base, resolved, sshTarget?.summary) } : {}),
+      verificationStepContracts: resolved.workspaceAuthorization ? configuredVerificationStepContracts(base, resolved, sshTarget?.summary) : base.verificationStepContracts,
       externalActionPolicies: Object.fromEntries(
         this.externalActionPolicies
           .map((policy) => structuredClone(policy))

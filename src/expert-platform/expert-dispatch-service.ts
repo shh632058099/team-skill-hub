@@ -4,6 +4,8 @@ import type { DeploymentTaskSnapshot, ExpertTaskFeedbackInput, ExpertTaskStore, 
 import type { TaskExecutionKind } from "./task-store.js";
 import type { VerificationPolicyStep } from "./verification-policy.js";
 import { resolveRuntimeProfilePolicy } from "./runtime-profile-policy.js";
+import { createWorkspaceAuthorizationSnapshot } from "./workspace-authorization-snapshot.js";
+import type { WorkspaceAuthorizationSnapshot } from "./workspace-authorization-snapshot.js";
 
 export interface DispatchInput {
   principalId: string;
@@ -52,6 +54,7 @@ export interface ResolvedDispatch {
   deploymentConfigVersion: number;
   runtimeProfile?: string;
   deploymentSnapshot?: DeploymentTaskSnapshot;
+  workspaceAuthorization?: WorkspaceAuthorizationSnapshot;
 }
 
 export function resolveSkillHubAllowedHosts(host: string, env: NodeJS.ProcessEnv = process.env): string[] | undefined {
@@ -140,6 +143,36 @@ export class ExpertDispatchService {
     const normalizedDeploymentId = deploymentId.trim();
     const deployment = this.experts.listDeployments().find((item) => item.id === normalizedDeploymentId && item.active);
     if (!deployment) throw new Error("DEPLOYMENT_FORBIDDEN");
+    if (deployment.workspaceRepositories !== undefined) {
+      const workspaceAuthorization = createWorkspaceAuthorizationSnapshot(deployment);
+      const definition = this.experts.getDefinition(deployment.expertId);
+      if (!definition.active) throw new Error("EXPERT_UNAVAILABLE");
+      const runtimePolicy = deploymentRuntimePolicy(deployment.runtimeProfile);
+      if (!runtimePolicy || runtimePolicy.workspaceAccess !== "read-only") {
+        throw new Error("RUNTIME_PROFILE_MISMATCH");
+      }
+      const effectiveMcp = this.resolveEffectiveMcp(deployment);
+      const deploymentSnapshot: DeploymentTaskSnapshot | undefined = deployment.executor
+        ? {
+            deploymentId: deployment.id,
+            configVersion: deployment.configVersion ?? 1,
+            runtimeProfile: deployment.runtimeProfile,
+            repository: null,
+            executor: structuredClone(deployment.executor),
+            workspaceAuthorization,
+            ...(effectiveMcp ? { mcp: effectiveMcp } : {}),
+          }
+        : undefined;
+      return {
+        expertId: definition.id,
+        selectionMode: "explicit",
+        deploymentId: deployment.id,
+        deploymentConfigVersion: deployment.configVersion ?? 1,
+        runtimeProfile: deployment.runtimeProfile,
+        workspaceAuthorization,
+        ...(deploymentSnapshot ? { deploymentSnapshot } : {}),
+      };
+    }
     const definition = this.experts.getDefinition(deployment.expertId);
     if (!definition.active) throw new Error("EXPERT_UNAVAILABLE");
     const runtimePolicy = deploymentRuntimePolicy(deployment.runtimeProfile);
@@ -347,6 +380,10 @@ export class ExpertDispatchService {
         ? eligible[0]
         : undefined;
     if (!selected) throw new Error(input.deploymentId ? "DEPLOYMENT_FORBIDDEN" : "DEPLOYMENT_REQUIRED");
+    // Never let an older single-repository task snapshot silently discard workspace authorization.
+    const workspaceAuthorization = selected.workspaceRepositories !== undefined
+      ? createWorkspaceAuthorizationSnapshot(selected)
+      : undefined;
     const source = (selected.repositories ?? []).find((repository) => repository.id === configuredRepositoryId);
     if (selected.executor && !source) throw new Error("SOURCE_REPOSITORY_UNAVAILABLE");
     const effectiveMcp = this.resolveEffectiveMcp(selected);
@@ -369,6 +406,7 @@ export class ExpertDispatchService {
       deploymentConfigVersion: selected.configVersion ?? 1,
       runtimeProfile: selected.runtimeProfile,
       ...(deploymentSnapshot ? { deploymentSnapshot } : {}),
+      ...(workspaceAuthorization ? { workspaceAuthorization } : {}),
     };
   }
   submit(input: DispatchInput): TaskRecord {
@@ -444,8 +482,13 @@ export class ExpertDispatchService {
         resolved.selectionMode === "auto"
           ? autoSourceRequestSlot
           : JSON.stringify([resolved.expertId, resolved.repositoryId ?? null, resolved.deploymentId]),
-      schemaVersion: effectiveResolved.deploymentSnapshot ? 2 : 1,
-      ...(effectiveResolved.deploymentSnapshot ? { deploymentSnapshot: effectiveResolved.deploymentSnapshot } : {}),
+      schemaVersion: effectiveResolved.workspaceAuthorization ? 3 : effectiveResolved.deploymentSnapshot ? 2 : 1,
+      ...(effectiveResolved.deploymentSnapshot ? {
+        deploymentSnapshot: {
+          ...effectiveResolved.deploymentSnapshot,
+          ...(effectiveResolved.workspaceAuthorization ? { workspaceAuthorization: effectiveResolved.workspaceAuthorization } : {}),
+        },
+      } : {}),
     });
   }
 
