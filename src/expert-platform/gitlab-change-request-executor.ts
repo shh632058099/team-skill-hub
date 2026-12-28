@@ -5,8 +5,11 @@ import {
   type GitLabPipelineStatus,
 } from "./git-change-request-provider.js";
 import type { ChangeRequestResult } from "./change-request-provider.js";
-import type { WorkPublicationRecord } from "./work-publication-store.js";
+import type { WorkPublicationRecord, WorkPublicationStore } from "./work-publication-store.js";
 import type { WorkChangeRequestRecord, WorkChangeRequestStore } from "./work-change-request-store.js";
+import type { WorkspaceDeliveryBatchStore } from "./workspace-delivery-batch-store.js";
+import { syncBatchDescriptions } from "./workspace-delivery-coordinator.js";
+import { renderManagedDeliveryDescription } from "./workspace-delivery-description.js";
 
 type FetchLike = typeof fetch;
 type ChangeRequestStore = Pick<WorkChangeRequestStore, "claimForHubGitLab" | "complete">;
@@ -19,6 +22,9 @@ export interface GitLabChangeRequestExecutorOptions {
   claimantId?: string;
   fetchImpl?: FetchLike;
   requestTimeoutMs?: number;
+  deliveryBatches?: WorkspaceDeliveryBatchStore;
+  publications?: Pick<WorkPublicationStore, "listPublications">;
+  changeRequests?: Pick<WorkChangeRequestStore, "listForWork">;
 }
 
 function required(value: string, code: string): string {
@@ -35,6 +41,9 @@ export class GitLabChangeRequestExecutor {
   private readonly claimantId: string;
   private readonly fetchImpl: FetchLike;
   private readonly requestTimeoutMs: number;
+  private readonly deliveryBatches?: WorkspaceDeliveryBatchStore;
+  private readonly publications?: Pick<WorkPublicationStore, "listPublications">;
+  private readonly changeRequests?: Pick<WorkChangeRequestStore, "listForWork">;
 
   constructor(
     private readonly store: ChangeRequestStore,
@@ -51,6 +60,9 @@ export class GitLabChangeRequestExecutor {
     this.claimantId = required(options.claimantId ?? "hub:gitlab-change-request", "INVALID_CHANGE_REQUEST_CLAIMANT");
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+    this.deliveryBatches = options.deliveryBatches;
+    this.publications = options.publications;
+    this.changeRequests = options.changeRequests;
     if (!Number.isSafeInteger(this.requestTimeoutMs) || this.requestTimeoutMs < 1 || this.requestTimeoutMs > 60_000) {
       throw new Error("CHANGE_REQUEST_STATUS_TIMEOUT_INVALID");
     }
@@ -105,8 +117,96 @@ export class GitLabChangeRequestExecutor {
       return true;
     }
 
-    this.store.complete(claim, { success: true, ...result }, undefined, explicitProvider, this.originOverride);
+    const completed = this.store.complete(claim, { success: true, ...result }, undefined, explicitProvider, this.originOverride);
+    await this.syncDeliveryBatchDescriptionsIfReady(completed.workItemId).catch(() => {});
     return true;
+  }
+
+  private parseGitLabMrTarget(mrUrl: string): { apiBase: string; projectPath: string; iid: string } | null {
+    const match = mrUrl.match(/^https?:\/\/[^/]+\/(.+?)(?:\/-)?\/merge_requests\/(\d+)(?:[/?#].*)?$/i);
+    if (!match) return null;
+    const apiBase = this.originOverride ?? this.instanceOrigin;
+    return { apiBase, projectPath: encodeURIComponent(match[1]!), iid: match[2]! };
+  }
+
+  async syncDeliveryBatchDescriptionsIfReady(workItemId: string): Promise<boolean> {
+    if (!this.deliveryBatches || !this.publications || !this.changeRequests) return false;
+    const pubs = this.publications.listPublications(workItemId);
+    const attemptIds = [...new Set(pubs.map((p) => p.workAttemptId))];
+    const batch = attemptIds.map((id) => this.deliveryBatches!.get(id)).find((b) => b !== null) ?? null;
+    if (!batch || batch.members.length === 0) return false;
+    const crs = this.changeRequests.listForWork(workItemId).filter((cr) => cr.state === "created" && cr.url);
+    const crByRepo = new Map<string, WorkChangeRequestRecord>();
+    for (const member of batch.members) {
+      const pub = pubs.find(
+        (p) =>
+          p.workAttemptId === batch.workAttemptId &&
+          p.repositoryId === member.repositoryId &&
+          p.sourceSubjectRevision === batch.subjectRevision,
+      );
+      if (!pub) return false;
+      const cr = crs.find((c) => c.publicationId === pub.publicationId);
+      if (!cr?.url) return false;
+      crByRepo.set(member.repositoryId, cr);
+    }
+    const targets = batch.members.map((member) => {
+      const cr = crByRepo.get(member.repositoryId)!;
+      const relatedMrUrls = batch.members
+        .filter((other) => other.repositoryId !== member.repositoryId)
+        .map((other) => crByRepo.get(other.repositoryId)!.url!)
+        .filter(Boolean);
+      const rendered = renderManagedDeliveryDescription({
+        deliveryBatchId: batch.batchId,
+        workItemId: batch.workItemId,
+        repositoryId: member.repositoryId,
+        repositorySummary: `Target branch: ${member.targetBranch} (${member.changeSummary.diffStat.filesChanged} file(s) changed)`,
+        subjectRevision: batch.subjectRevision,
+        jointBuildSummary: "Joint workspace build passed",
+        jointTestSummary: "Joint workspace verification passed",
+        reviewSummary: "Shared cross-repository review accepted",
+        preexistingImpactSummary: "Verified in joint workspace with baseline protection",
+        relatedMrUrls,
+      });
+      return {
+        repositoryId: member.repositoryId,
+        changeRequestId: cr.changeRequestId,
+        changeRequestUrl: cr.url!,
+        managedBlock: rendered.managedBlock,
+        desiredDigest: rendered.desiredDigest,
+      };
+    });
+    const synced = await syncBatchDescriptions({
+      store: this.deliveryBatches,
+      batch,
+      targets,
+      adapter: {
+        readDescription: async (target) => {
+          const parsed = this.parseGitLabMrTarget(target.changeRequestUrl);
+          if (!parsed) throw new Error("GITLAB_MR_URL_INVALID");
+          const res = await this.fetchImpl(
+            `${parsed.apiBase}/api/v4/projects/${parsed.projectPath}/merge_requests/${parsed.iid}`,
+            { headers: { "PRIVATE-TOKEN": this.apiToken } },
+          );
+          if (!res.ok) throw new Error(`GITLAB_MR_READ_${res.status}`);
+          const body = (await res.json()) as { description?: string | null };
+          return body.description ?? "";
+        },
+        updateDescription: async (target, description) => {
+          const parsed = this.parseGitLabMrTarget(target.changeRequestUrl);
+          if (!parsed) throw new Error("GITLAB_MR_URL_INVALID");
+          const res = await this.fetchImpl(
+            `${parsed.apiBase}/api/v4/projects/${parsed.projectPath}/merge_requests/${parsed.iid}`,
+            {
+              method: "PUT",
+              headers: { "PRIVATE-TOKEN": this.apiToken, "content-type": "application/json" },
+              body: JSON.stringify({ description }),
+            },
+          );
+          if (!res.ok) throw new Error(`GITLAB_MR_UPDATE_${res.status}`);
+        },
+      },
+    });
+    return synced.allSynced;
   }
   async getStatus(record: WorkChangeRequestRecord): Promise<{ state: string; mergedAt: string | null }> {
     if (record.state !== "created" || !record.externalId || !record.url) {

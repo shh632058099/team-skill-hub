@@ -8,6 +8,7 @@ import { WorkOrchestrationStore } from "./work-orchestration-store.js";
 import { WorkPublicationStore } from "./work-publication-store.js";
 import { WorkChangeRequestStore } from "./work-change-request-store.js";
 import { WorkspaceRecoveryArtifactStore } from "./workspace-recovery-artifact-store.js";
+import { WorkspaceRestoreRecordStore } from "./workspace-restore-record-store.js";
 
 export async function startExpertHubRuntimeFromEnv(
   env: Record<string, string | undefined>,
@@ -55,6 +56,9 @@ export async function startExpertHubRuntimeFromEnv(
       path.join(path.dirname(runtimeDb), "workspace-recovery-uploads");
     mkdirSync(recoveryUploadRoot, { recursive: true, mode: 0o700 });
     const recoveryArtifactStore = new WorkspaceRecoveryArtifactStore(recoveryRoot);
+    const restoreRecordStore = new WorkspaceRestoreRecordStore(
+      path.join(path.dirname(runtimeDb), "workspace-restore-records.sqlite"),
+    );
 
     const server = await startExpertWorkerGrpcServer(tasks, workers, grpcAddress, {
       experts,
@@ -63,6 +67,7 @@ export async function startExpertHubRuntimeFromEnv(
       changeRequestStore,
       recoveryArtifactStore,
       recoveryUploadRoot,
+      restoreRecordStore,
       ...(bootstrapToken ? { bootstrapToken } : {}),
       bootstrapAutoApprove,
       bootstrapAllowedCapabilities,
@@ -81,6 +86,7 @@ export async function startExpertHubRuntimeFromEnv(
       address: server.address,
       close: async () => {
         await server.close();
+        restoreRecordStore.close();
         tasks.close();
         experts.close();
         workStore.close();

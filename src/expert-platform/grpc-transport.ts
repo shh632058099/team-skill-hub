@@ -30,6 +30,7 @@ import {
 import { normalizeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
 import type { WorkspaceRepositoryBaseInfo } from "./execution-backend.js";
 import type { WorkspaceRecoveryArtifactRef, WorkspaceRecoveryArtifactStore } from "./workspace-recovery-artifact-store.js";
+import type { WorkspaceRestoreRecordStore } from "./workspace-restore-record-store.js";
 import { WorkspaceRecoveryUpload } from "./workspace-recovery-upload.js";
 import { decodeWorkspaceRecoveryArtifactUpload } from "./workspace-recovery-upload-codec.js";
 
@@ -499,6 +500,7 @@ export interface GrpcServerOptions {
   changeRequestStore?: WorkChangeRequestStore;
   recoveryArtifactStore?: WorkspaceRecoveryArtifactStore;
   recoveryUploadRoot?: string;
+  restoreRecordStore?: WorkspaceRestoreRecordStore;
   recoveryUploadMaxBytes?: number;
 }
 
@@ -1908,6 +1910,29 @@ export async function startExpertWorkerGrpcServer(
           recoveryArtifactStore: options.recoveryArtifactStore,
           recoveryArtifact: completed.ref,
         });
+        if (options.restoreRecordStore && !result.alreadyFrozen) {
+          const now = Date.now();
+          try {
+            const inspected = options.recoveryArtifactStore.inspect(
+              completed.ref.artifactId,
+              completed.ref.manifestDigest,
+            );
+            options.restoreRecordStore.register({
+              workAttemptId: result.record.workAttemptId,
+              workItemId: result.record.workItemId,
+              physicalWorkspaceId: inspected.physicalWorkspaceId,
+              workspaceKey: result.record.workspaceKey,
+              artifactId: completed.ref.artifactId,
+              manifestDigest: completed.ref.manifestDigest,
+              createdAt: now,
+              expiresAt: now + 7 * 24 * 3600_000,
+              status: "available",
+              updatedAt: now,
+            });
+          } catch {
+            /* idempotent conflict or non-fatal restore metadata registration */
+          }
+        }
         const first = result.record.repositories[0]?.baseline;
         callback(null, {
           already_frozen: result.alreadyFrozen,

@@ -35,6 +35,16 @@ import {
   type DeliveryBatchFacts,
 } from "./workspace-delivery-batch.js";
 import type { FrozenDeliveryBatch, WorkspaceDeliveryBatchStore } from "./workspace-delivery-batch-store.js";
+import {
+  detectPreviousTaskConflicts,
+  type PreviousTaskModification,
+  type PreviousTaskPathConflict,
+} from "./workspace-previous-task-conflict.js";
+import {
+  evaluateCrossAttemptRedelivery,
+  type RedeliveryCheckInput,
+  type RedeliveryPlan,
+} from "./workspace-redelivery-guard.js";
 
 export interface SubmitWorkInput extends WorkSubmission {
   sourceSessionId?: string;
@@ -107,9 +117,31 @@ export interface WorkDetail {
     approvedAt: number | null;
     pushedAt: number | null;
   } | null;
+  publications?: Array<{
+    publicationId: string;
+    state: WorkPublicationRecord["state"];
+    sourceSubjectRevision: string;
+    repositoryId: string;
+    publicationPolicyRevision: number;
+    branchName: string;
+    commitSha: string | null;
+    treeSha: string | null;
+    artifactRef: string | null;
+    approvalState: "pending" | "approved" | "rejected";
+    retryCount: number;
+    nextAttemptAt: number | null;
+    lastErrorCode: string | null;
+    lastErrorContext: string | null;
+    preparedAt: number | null;
+    approvedAt: number | null;
+    pushedAt: number | null;
+  }>;
   changeRequest: {
     changeRequestId: string;
     publicationId: string;
+    repositoryId?: string | null;
+    repositoryIdentity?: string;
+    repositoryUrl?: string;
     state: WorkChangeRequestRecord["state"];
     provider: string | null;
     externalId: string | null;
@@ -121,6 +153,23 @@ export interface WorkDetail {
     nextAttemptAt: number | null;
     lastErrorCode: string | null;
   } | null;
+  changeRequests?: Array<{
+    changeRequestId: string;
+    publicationId: string;
+    repositoryId?: string | null;
+    repositoryIdentity?: string;
+    repositoryUrl?: string;
+    state: WorkChangeRequestRecord["state"];
+    provider: string | null;
+    externalId: string | null;
+    url: string | null;
+    headBranch: string;
+    headCommit: string;
+    baseBranch: string;
+    retryCount: number;
+    nextAttemptAt: number | null;
+    lastErrorCode: string | null;
+  }>;
 }
 
 export interface WorkReviewInput {
@@ -387,6 +436,17 @@ export class WorkOrchestrator {
       issueRequired: input.issueRequired,
       ...(input.issueEvidence ? { issueEvidence: input.issueEvidence } : {}),
     });
+  }
+
+  checkPreviousTaskConflicts(input: {
+    requestedPaths: ReadonlyArray<{ repositoryId: string; relativePath: string }>;
+    previousModifications: readonly PreviousTaskModification[];
+  }): PreviousTaskPathConflict[] {
+    return detectPreviousTaskConflicts(input);
+  }
+
+  checkCrossAttemptRedelivery(input: RedeliveryCheckInput): RedeliveryPlan {
+    return evaluateCrossAttemptRedelivery(input);
   }
 
   stageWork(input: SubmitWorkInput, now = Date.now()): WorkDetail {
@@ -2876,61 +2936,67 @@ export class WorkOrchestrator {
     const workspace = latest?.workspaceId ? this.workStore.getWorkspace(latest.workspaceId) : null;
     const verificationResults = currentTask?.verificationResults ?? [];
     const approvals = this.workStore.listApprovals(workItemId);
-    const publicationRecord = this.publications?.listPublications(workItemId).at(-1) ?? null;
-    const changeRequestRecord = publicationRecord
-      ? (this.changeRequests?.getByPublication(publicationRecord.publicationId) ?? null)
+    const publicationRecords = this.publications?.listPublications(workItemId) ?? [];
+    const publicationById = new Map(publicationRecords.map((item) => [item.publicationId, item]));
+    const mapPublication = (record: WorkPublicationRecord) => {
+      const subject = record.commitSha ? "publication:" + record.publicationId + ":" + record.commitSha : null;
+      const approval = subject
+        ? approvals
+            .filter(
+              (item) =>
+                !item.stale &&
+                item.approvalScope === "publish_work_branch" &&
+                item.subjectType === "publication_artifact" &&
+                item.subjectRevision === subject,
+            )
+            .at(-1)
+        : undefined;
+      return {
+        publicationId: record.publicationId,
+        state: record.state,
+        sourceSubjectRevision: record.sourceSubjectRevision,
+        repositoryId: record.repositoryId,
+        publicationPolicyRevision: record.publicationPolicyRevision,
+        branchName: record.branchName,
+        commitSha: record.commitSha,
+        treeSha: record.treeSha,
+        artifactRef: record.artifactRef,
+        approvalState: (approval?.decision ?? "pending") as "pending" | "approved" | "rejected",
+        retryCount: record.retryCount,
+        nextAttemptAt: record.nextAttemptAt,
+        lastErrorCode: record.lastErrorCode,
+        lastErrorContext: record.lastErrorContext,
+        preparedAt: record.preparedAt,
+        approvedAt: record.approvedAt,
+        pushedAt: record.pushedAt,
+      };
+    };
+    const publications = publicationRecords.map(mapPublication);
+    const publication = publications.at(-1) ?? null;
+    const changeRequestRecords = this.changeRequests?.listForWork(workItemId) ?? [];
+    const mapChangeRequest = (record: WorkChangeRequestRecord) => ({
+      changeRequestId: record.changeRequestId,
+      publicationId: record.publicationId,
+      repositoryId: publicationById.get(record.publicationId)?.repositoryId ?? null,
+      repositoryIdentity: record.repositoryIdentity,
+      repositoryUrl: record.repositoryUrl,
+      state: record.state,
+      provider: record.provider,
+      externalId: record.externalId,
+      url: record.url,
+      headBranch: record.headBranch,
+      headCommit: record.headCommit,
+      baseBranch: record.baseBranch,
+      retryCount: record.retryCount,
+      nextAttemptAt: record.nextAttemptAt,
+      lastErrorCode: record.lastErrorCode,
+    });
+    const changeRequests = changeRequestRecords.map(mapChangeRequest);
+    const latestPublicationRecord = publicationRecords.at(-1) ?? null;
+    const latestChangeRequestRecord = latestPublicationRecord
+      ? (this.changeRequests?.getByPublication(latestPublicationRecord.publicationId) ?? null)
       : null;
-    const publicationSubject = publicationRecord?.commitSha
-      ? "publication:" + publicationRecord.publicationId + ":" + publicationRecord.commitSha
-      : null;
-    const publicationApproval = publicationSubject
-      ? approvals
-          .filter(
-            (approval) =>
-              !approval.stale &&
-              approval.approvalScope === "publish_work_branch" &&
-              approval.subjectType === "publication_artifact" &&
-              approval.subjectRevision === publicationSubject,
-          )
-          .at(-1)
-      : undefined;
-    const publication = publicationRecord
-      ? {
-          publicationId: publicationRecord.publicationId,
-          state: publicationRecord.state,
-          sourceSubjectRevision: publicationRecord.sourceSubjectRevision,
-          repositoryId: publicationRecord.repositoryId,
-          publicationPolicyRevision: publicationRecord.publicationPolicyRevision,
-          branchName: publicationRecord.branchName,
-          commitSha: publicationRecord.commitSha,
-          treeSha: publicationRecord.treeSha,
-          artifactRef: publicationRecord.artifactRef,
-          approvalState: (publicationApproval?.decision ?? "pending") as "pending" | "approved" | "rejected",
-          retryCount: publicationRecord.retryCount,
-          nextAttemptAt: publicationRecord.nextAttemptAt,
-          lastErrorCode: publicationRecord.lastErrorCode,
-          lastErrorContext: publicationRecord.lastErrorContext,
-          preparedAt: publicationRecord.preparedAt,
-          approvedAt: publicationRecord.approvedAt,
-          pushedAt: publicationRecord.pushedAt,
-        }
-      : null;
-    const changeRequest = changeRequestRecord
-      ? {
-          changeRequestId: changeRequestRecord.changeRequestId,
-          publicationId: changeRequestRecord.publicationId,
-          state: changeRequestRecord.state,
-          provider: changeRequestRecord.provider,
-          externalId: changeRequestRecord.externalId,
-          url: changeRequestRecord.url,
-          headBranch: changeRequestRecord.headBranch,
-          headCommit: changeRequestRecord.headCommit,
-          baseBranch: changeRequestRecord.baseBranch,
-          retryCount: changeRequestRecord.retryCount,
-          nextAttemptAt: changeRequestRecord.nextAttemptAt,
-          lastErrorCode: changeRequestRecord.lastErrorCode,
-        }
-      : null;
+    const changeRequest = latestChangeRequestRecord ? mapChangeRequest(latestChangeRequestRecord) : null;
     const dagEvidence = work.orchestrationEngine === "dynamic-dag" ? this.workStore.listDagEvidence(workItemId) : [];
     const dagContext = work.orchestrationEngine === "dynamic-dag" ? this.workStore.getDagContext(workItemId) : null;
     const dagEvidenceView = dagEvidence.map((evidence) => ({
@@ -3026,7 +3092,9 @@ export class WorkOrchestrator {
       approvals,
       dag,
       publication,
+      publications,
       changeRequest,
+      changeRequests,
     };
   }
 }

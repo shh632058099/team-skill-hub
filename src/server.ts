@@ -327,6 +327,9 @@ export async function startServer(
         originOverride: gitLabChangeRequestConfig.originOverride,
         apiToken: gitLabChangeRequestConfig.apiToken,
         explicitGitLabRepositoryUrls: gitLabChangeRequestConfig.explicitGitLabRepositoryUrls,
+        deliveryBatches,
+        publications,
+        changeRequests,
       });
     }
     const tasks = new ExpertTaskStore(workRuntimeDb);
@@ -2243,14 +2246,18 @@ export async function startServer(
     }
   });
 
+  const restoreDataRoot = workRuntimeDb ? path.dirname(workRuntimeDb) : path.join(config.dataDir, "db");
   const restoreRecordStore = new WorkspaceRestoreRecordStore(
-    path.join(config.dataDir, "db", "workspace-restore-records.sqlite"),
+    path.join(restoreDataRoot, "workspace-restore-records.sqlite"),
   );
   const restoreCheckpointStore = new WorkspaceCheckpointStore(
-    path.join(config.dataDir, "db", "workspace-checkpoints.sqlite"),
+    path.join(restoreDataRoot, "workspace-checkpoints.sqlite"),
   );
   const restoreRecoveryArtifactStore = new WorkspaceRecoveryArtifactStore(
-    process.env.EXPERT_RECOVERY_ARTIFACT_ROOT?.trim() || path.join(config.dataDir, "workspace-recovery-artifacts"),
+    process.env.EXPERT_RECOVERY_ARTIFACT_ROOT?.trim() ||
+      (workRuntimeDb
+        ? path.join(path.dirname(workRuntimeDb), "workspace-recovery-artifacts")
+        : path.join(config.dataDir, "workspace-recovery-artifacts")),
   );
   const restoreLeaseDb = new DatabaseSync(path.join(config.dataDir, "db", "workspace-physical-leases.sqlite"));
   const restorePhysicalLeases = new WorkspacePhysicalLeaseStore(restoreLeaseDb);
@@ -2614,12 +2621,13 @@ export async function startServer(
               ...detail,
               work: linkedWork.work,
               changeRequest: linkedWork.changeRequest,
+              changeRequests: linkedWork.changeRequests ?? (linkedWork.changeRequest ? [linkedWork.changeRequest] : []),
             };
           } catch {
             // Keep historical/partially-migrated task detail available even if its Work is no longer readable.
           }
         }
-        return { ...detail, work: null, changeRequest: null };
+        return { ...detail, work: null, changeRequest: null, changeRequests: [] };
       } catch (error) {
         reply.code(503);
         return { error: error instanceof Error ? error.message : "TASK_DETAIL_FAILED" };
