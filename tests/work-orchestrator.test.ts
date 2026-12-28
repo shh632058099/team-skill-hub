@@ -193,6 +193,26 @@ test("dynamic-dag work is staged for DAG runtime and legacy reconciler does not 
   }
 });
 
+test("dynamic work detail builds one fresh DAG context per request", () => {
+  const f = fixture();
+  try {
+    const submitted = f.dynamicOrchestrator.submitWork({ ...submission, idempotencyKey: "context-reuse" }, 100);
+    const original = f.work.getDagContext.bind(f.work);
+    let calls = 0;
+    f.work.getDagContext = (id) => { calls += 1; return original(id); };
+    const first = f.dynamicOrchestrator.getWork(submitted.work.workItemId, "alice", "team-a");
+    assert.equal(calls, 1);
+    const current = f.work.getWorkInternal(submitted.work.workItemId);
+    f.work.setCurrentSubjectRevision(submitted.work.workItemId, "alice", "team-a", current.stateRevision, "a".repeat(40), 110);
+    const second = f.dynamicOrchestrator.getWork(submitted.work.workItemId, "alice", "team-a");
+    assert.equal(calls, 2);
+    assert.notEqual(second.work.currentSubjectRevision, first.work.currentSubjectRevision);
+    assert.equal(second.work.currentSubjectRevision, "a".repeat(40));
+  } finally {
+    f.close();
+  }
+});
+
 test("every post-cutover Work is owned by DAG runtime", () => {
   const f = fixture();
   try {
@@ -2531,6 +2551,43 @@ test("publication approval validates the exact prepared artifact and does not ac
   }
 });
 
+test("multi-repository publication refuses an unreviewed composite subject", () => {
+  const f = fixture(() => true);
+  try {
+    const policy = {
+      version: 1, permissions: ["prepare-commit", "push-work-branch"] as ("prepare-commit" | "push-work-branch")[],
+      branchPrefix: "skillhub/work/", protectedBranches: ["main"], allowedPushRemote: "origin",
+      allowForcePush: false as const, allowDeleteRef: false as const,
+    };
+    f.experts.putDeployment({
+      id: "multi-publish", expertId: "ota", repositoryIds: ["ota-repo", "bsp"],
+      repositories: [
+        { id: "ota-repo", url: "https://example.test/ota.git", branch: "main", publicationPolicy: policy },
+        { id: "bsp", url: "https://example.test/bsp.git", branch: "main", publicationPolicy: policy },
+      ],
+      workspaceRepositories: [
+        { repositoryId: "ota-repo", repositoryPath: ".", editablePaths: ["layer"] },
+        { repositoryId: "bsp", repositoryPath: "bsp", editablePaths: ["meta"] },
+      ],
+      principals: ["alice"], runtimeProfile: "codex-workspace-write", active: true,
+      executor: { backend: "codex", modelConfig: { providerId: "router", model: "model", baseUrl: "https://router.example/v1", wireApi: "responses", allowedEnvNames: ["OPENAI_API_KEY"] } },
+    });
+    const submitted = f.orchestrator.submitWork({ ...submission, idempotencyKey: "multi-unreviewed", workspaceMutationAuthorization: "allowed", deploymentId: "multi-publish" });
+    const attempt = submitted.attempts[0]!;
+    const workspace = f.work.getWorkspace(attempt.workspaceId!);
+    f.work.assignWorkspaceOwner(workspace.workspaceId, "worker-a", "/srv/workspaces/" + workspace.workspaceKey, 1100, "b".repeat(40));
+    const claim = f.tasks.claim("worker-a", 1000, 30_000, "ota", { backend: "codex", runtimeProfiles: ["codex-workspace-write"], supportedTaskSchemaVersions: [1, 2, 3] })!;
+    f.tasks.complete(claim, "changed", 2000, { commitSha: "b".repeat(40) }, undefined, {
+      baseCommit: "b".repeat(40), changedFiles: ["README.md"], addedFiles: [], deletedFiles: [],
+      diffStat: { filesChanged: 1, insertions: 1, deletions: 0 }, contentRevision: "a".repeat(64),
+    });
+    assert.throws(() => f.orchestrator.ensurePublication(submitted.work.workItemId, "alice", "team-a", 2300, {
+      resourceKey: "repo:ota-repo", repositoryId: "ota-repo", subjectRevision: "workspace:" + "c".repeat(64),
+    }), /PUBLICATION_SOURCE_STALE/);
+    assert.equal(f.publications.listPublications(submitted.work.workItemId).length, 0);
+  } finally { f.close(); }
+});
+
 test("ensurePublication creates an owner-affine prepared-work command only after accepted current review", () => {
   const f = fixture();
   try {
@@ -3377,7 +3434,23 @@ test("single-uid-v2 survives review rework and repeated verification into public
     await completeVerification(2, "build", summary2, 170);
     await completeVerification(2, "unit_test", summary2, 175);
     await completeReview(2, "accepted", 180);
+    const revisionReads = new Map<number | undefined, number>();
+    const snapshotReads = new Map<number | undefined, number>();
+    const originalRevision = f.work.getDagRevision.bind(f.work);
+    const originalSnapshot = f.work.getRequirementSnapshot.bind(f.work);
+    f.work.getDagRevision = (id, revision) => {
+      revisionReads.set(revision, (revisionReads.get(revision) ?? 0) + 1);
+      return originalRevision(id, revision);
+    };
+    f.work.getRequirementSnapshot = (id, revision) => {
+      snapshotReads.set(revision, (snapshotReads.get(revision) ?? 0) + 1);
+      return originalSnapshot(id, revision);
+    };
     assert.equal(f.work.getDagContext(workId).facts["review.accepted"], true);
+    assert.ok([...revisionReads.values()].every((count) => count === 1), JSON.stringify([...revisionReads]));
+    assert.ok([...snapshotReads.values()].every((count) => count === 1), JSON.stringify([...snapshotReads]));
+    f.work.getDagRevision = originalRevision;
+    f.work.getRequirementSnapshot = originalSnapshot;
 
     assert.equal(await scheduler.runOne(workId, "alice", "team-a", "hub", 190), true);
     let publication = f.publications.listPublications(workId).at(-1)!;

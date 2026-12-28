@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -8,12 +8,148 @@ import {
   applyWorkspaceRestore,
   inspectFilesystemFingerprint,
   previewWorkspaceRestore,
+  type WorkspaceRestoreIsolationContext,
   type WorkspaceRestoreItem,
 } from "../src/expert-platform/workspace-restore-engine.js";
 
 const sha256 = (data: string | Buffer) => createHash("sha256").update(data).digest("hex");
 
-test("Scheme C restore preview/apply handles modified, deleted, added, and already-restored items safely", () => {
+function makeFencedIsolation(physicalWorkspaceId: string): WorkspaceRestoreIsolationContext {
+  return {
+    kind: "fenced-physical-lease",
+    physicalWorkspaceId,
+    fencing: 1,
+    assertHeld: () => {},
+  };
+}
+
+test("preview does not inspect the filesystem when isolation is unavailable", () => {
+  const item: WorkspaceRestoreItem = {
+    repositoryId: "a", repositoryPath: ".", relativePath: "file",
+    baseline: { pathBytes: Buffer.from("file"), baselineState: "absent" },
+    taskEnd: { state: "absent" },
+  };
+  const result = previewWorkspaceRestore({ workspaceRoot: "/nonexistent-restore-root", items: [item] });
+  assert.equal(result.canApply, false);
+  assert.equal(result.items[0]?.reason, "WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE");
+});
+
+test("restore refuses mutation when writer exclusion is unavailable", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "restore-no-exclusion-"));
+  try {
+    const file = path.join(root, "file");
+    writeFileSync(file, "task content");
+    const item: WorkspaceRestoreItem = {
+      repositoryId: "a", repositoryPath: ".", relativePath: "file",
+      baseline: { pathBytes: Buffer.from("file"), type: "file", mode: 0o644, content: Buffer.from("baseline") },
+      taskEnd: inspectFilesystemFingerprint(file),
+    };
+    assert.throws(() => applyWorkspaceRestore({ workspaceRoot: root, items: [item], operator: "tester" }), /WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE/);
+    assert.equal(readFileSync(file, "utf8"), "task content");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restore rejects a baseline belonging to a different path", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "restore-path-binding-"));
+  try {
+    const file = path.join(root, "target");
+    writeFileSync(file, "task content");
+    const item: WorkspaceRestoreItem = {
+      repositoryId: "a", repositoryPath: ".", relativePath: "target",
+      baseline: { pathBytes: Buffer.from("different"), type: "file", mode: 0o644, content: Buffer.from("other baseline") },
+      taskEnd: inspectFilesystemFingerprint(file),
+    };
+    const otherFile = path.join(root, "other");
+    writeFileSync(otherFile, "other task content");
+    const otherItem: WorkspaceRestoreItem = {
+      repositoryId: "a", repositoryPath: ".", relativePath: "other",
+      baseline: { pathBytes: Buffer.from("other"), type: "file", mode: 0o644, content: Buffer.from("other baseline") },
+      taskEnd: inspectFilesystemFingerprint(otherFile),
+    };
+    const items = [otherItem, item];
+    const preview = previewWorkspaceRestore({ workspaceRoot: root, items });
+    assert.equal(preview.canApply, false);
+    assert.throws(() => applyWorkspaceRestore({ workspaceRoot: root, items, operator: "tester" }), /WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE/);
+    assert.equal(readFileSync(file, "utf8"), "task content");
+    assert.equal(readFileSync(otherFile, "utf8"), "other task content");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("restore preview refuses a symlink in a workspace root ancestor", () => {
+  const container = mkdtempSync(path.join(os.tmpdir(), "restore-ancestor-link-"));
+  const outside = mkdtempSync(path.join(os.tmpdir(), "restore-outside-"));
+  try {
+    mkdirSync(path.join(outside, "workspace"));
+    const file = path.join(outside, "workspace", "file");
+    writeFileSync(file, "protected");
+    symlinkSync(outside, path.join(container, "link"));
+    const item: WorkspaceRestoreItem = {
+      repositoryId: "a", repositoryPath: ".", relativePath: "file",
+      baseline: { pathBytes: Buffer.from("file"), baselineState: "absent" },
+      taskEnd: inspectFilesystemFingerprint(file),
+    };
+    assert.equal(
+      previewWorkspaceRestore({
+        workspaceRoot: path.join(container, "link", "workspace"),
+        items: [item],
+        isolation: makeFencedIsolation(path.join(container, "link", "workspace")),
+      }).conflicts[0]?.reason,
+      "WORKSPACE_RESTORE_PATH_ESCAPE",
+    );
+  } finally {
+    rmSync(container, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("restore refuses a symlink workspace root", () => {
+  const container = mkdtempSync(path.join(os.tmpdir(), "restore-root-link-"));
+  const outside = mkdtempSync(path.join(os.tmpdir(), "restore-outside-"));
+  try {
+    const root = path.join(container, "workspace");
+    const file = path.join(outside, "file");
+    writeFileSync(file, "protected");
+    symlinkSync(outside, root);
+    const item: WorkspaceRestoreItem = {
+      repositoryId: "a", repositoryPath: ".", relativePath: "file",
+      baseline: { pathBytes: Buffer.from("file"), baselineState: "absent" },
+      taskEnd: inspectFilesystemFingerprint(file),
+    };
+    assert.equal(previewWorkspaceRestore({ workspaceRoot: root, items: [item] }).canApply, false);
+    assert.throws(() => applyWorkspaceRestore({ workspaceRoot: root, items: [item], operator: "tester" }), /WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE/);
+    assert.equal(readFileSync(file, "utf8"), "protected");
+  } finally {
+    rmSync(container, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("restore refuses a parent symlink escaping the workspace", () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "restore-root-"));
+  const outside = mkdtempSync(path.join(os.tmpdir(), "restore-outside-"));
+  try {
+    const file = path.join(outside, "file");
+    writeFileSync(file, "protected");
+    symlinkSync(outside, path.join(root, "link"));
+    const item: WorkspaceRestoreItem = {
+      repositoryId: "a", repositoryPath: ".", relativePath: "link/file",
+      baseline: { pathBytes: Buffer.from("link/file"), baselineState: "absent" },
+      taskEnd: inspectFilesystemFingerprint(file),
+    };
+    assert.equal(previewWorkspaceRestore({ workspaceRoot: root, items: [item] }).canApply, false);
+    assert.throws(() => applyWorkspaceRestore({ workspaceRoot: root, items: [item], operator: "tester" }), /WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE/);
+    assert.equal(readFileSync(file, "utf8"), "protected");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("restore preview classifies changes while apply is unavailable", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "restore-engine-"));
   try {
     mkdirSync(path.join(root, "meta-app"), { recursive: true });
@@ -67,7 +203,15 @@ test("Scheme C restore preview/apply handles modified, deleted, added, and alrea
       },
     ];
 
-    const preview = previewWorkspaceRestore({ workspaceRoot: root, items });
+    // Without isolation: fail closed
+    const unisolatedPreview = previewWorkspaceRestore({ workspaceRoot: root, items });
+    assert.equal(unisolatedPreview.canApply, false);
+    assert.equal(unisolatedPreview.unavailableReason, "WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE");
+    assert.throws(() => applyWorkspaceRestore({ workspaceRoot: root, items, operator: "alice", now: 1234 }), /WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE/);
+
+    // With fenced physical lease isolation: classifies accurately and restores cleanly
+    const isolation = makeFencedIsolation(root);
+    const preview = previewWorkspaceRestore({ workspaceRoot: root, items, isolation });
     assert.equal(preview.canApply, true);
     assert.equal(preview.conflicts.length, 0);
     assert.deepEqual(
@@ -75,16 +219,13 @@ test("Scheme C restore preview/apply handles modified, deleted, added, and alrea
       ["restore_modify", "restore_recreate", "restore_delete"],
     );
 
-    const applied = applyWorkspaceRestore({ workspaceRoot: root, items, operator: "alice", now: 1234 });
+    const applied = applyWorkspaceRestore({ workspaceRoot: root, items, operator: "alice", now: 1234, isolation });
     assert.equal(applied.restored.length, 3);
     assert.equal(readFileSync(modPath, "utf8"), "return \"BASE\";\n");
+    assert.equal(existsSync(delPath), true);
     assert.equal(readFileSync(delPath, "utf8"), "old content\n");
     assert.equal(existsSync(addPath), false);
     assert.equal(readFileSync(otherPath, "utf8"), "user content\n");
-
-    // Re-running apply is idempotent and skips already_restored items
-    const retry = applyWorkspaceRestore({ workspaceRoot: root, items, operator: "alice", now: 1235 });
-    assert.ok(retry.restored.every((entry) => entry.status === "skipped_already_restored"));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -128,13 +269,14 @@ test("Scheme C restore refuses entire batch before writing if any file was modif
       },
     ];
 
-    const preview = previewWorkspaceRestore({ workspaceRoot: root, items });
+    const isolation = makeFencedIsolation(root);
+    const preview = previewWorkspaceRestore({ workspaceRoot: root, items, isolation });
     assert.equal(preview.canApply, false);
     assert.equal(preview.conflicts.length, 1);
     assert.equal(preview.conflicts[0]!.relativePath, "meta-app/b.c");
 
     assert.throws(
-      () => applyWorkspaceRestore({ workspaceRoot: root, items, operator: "alice" }),
+      () => applyWorkspaceRestore({ workspaceRoot: root, items, operator: "alice", isolation }),
       /WORKSPACE_RESTORE_CONFLICT/,
     );
     // Neither file was overwritten

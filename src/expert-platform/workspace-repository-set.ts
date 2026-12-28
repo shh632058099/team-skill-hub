@@ -109,7 +109,11 @@ export async function resolveWorkspaceRepositoryScopes(
     if (realPath !== workspace && !realPath.startsWith(workspacePrefix)) {
       throw new Error("REMOTE_EDITABLE_PATH_ESCAPES_WORKSPACE");
     }
-    const gitRootResult = await transport.exec({ cwd: realPath, argv: ["git", "rev-parse", "--show-toplevel"] });
+    const gitRootResult = await transport.exec({
+      cwd: realPath,
+      argv: ["git", "rev-parse", "--show-toplevel"],
+      env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
+    });
     const rootText = gitRootResult.stdout.endsWith("\n") ? gitRootResult.stdout.slice(0, -1) : gitRootResult.stdout;
     if (gitRootResult.exitCode !== 0 || gitRootResult.timedOut || gitRootResult.cancelled ||
         !path.posix.isAbsolute(rootText) || /[\0\r\n]/.test(rootText))

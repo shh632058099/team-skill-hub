@@ -187,6 +187,33 @@ test("syncBatchDescriptions isolates per-repo conflict and syncBatchIssueComment
     assert.equal(syncs.get("repo-a")?.status, "synced");
     assert.equal(syncs.get("repo-b")?.status, "conflict");
 
+    // Stale persisted success must never stand in for current target coverage.
+    store.upsertDescriptionSync({
+      batchId: batch.batchId, repositoryId: "repo-b", changeRequestId: "cr-b", changeRequestUrl: mrUrlB,
+      desiredDigest: descB.desiredDigest, appliedDigest: descB.desiredDigest, status: "synced", lastError: null, updatedAt: 101,
+    });
+    const noTargets = await syncBatchDescriptions({
+      store, batch, targets: [],
+      adapter: { readDescription: async () => { throw new Error("unexpected read"); }, updateDescription: async () => {} },
+    });
+    assert.equal(noTargets.allSynced, false);
+    assert.deepEqual(new Set(noTargets.failedRepositoryIds), new Set(["repo-a", "repo-b"]));
+
+    const targetA = { repositoryId: "repo-a", changeRequestId: "cr-a", changeRequestUrl: mrUrlA, managedBlock: descA.managedBlock, desiredDigest: descA.desiredDigest };
+    const targetB = { repositoryId: "repo-b", changeRequestId: "cr-b", changeRequestUrl: mrUrlB, managedBlock: descB.managedBlock, desiredDigest: descB.desiredDigest };
+    let reads = 0;
+    const duplicate = await syncBatchDescriptions({ store, batch, targets: [targetA, targetA], adapter: {
+      readDescription: async () => { reads++; return ""; }, updateDescription: async () => {},
+    } });
+    assert.equal(duplicate.allSynced, false);
+    assert.equal(reads, 0);
+    const corrupt = await syncBatchDescriptions({ store, batch, targets: [targetA, targetB], adapter: {
+      readDescription: async (target) => target.managedBlock + target.managedBlock,
+      updateDescription: async () => {},
+    } });
+    assert.equal(corrupt.allSynced, false);
+    assert.deepEqual(new Set(corrupt.failedRepositoryIds), new Set(["repo-a", "repo-b"]));
+
     // P0-1: Simulate comment created remotely but response lost, then retry reconciles cleanly without duplicate
     const notes: Array<{ id: string; body: string }> = [];
     let createCalls = 0;

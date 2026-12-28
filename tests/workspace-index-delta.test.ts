@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { compareWorkspaceIndexes, captureWorkspaceIndex, captureRawWorkspaceIndex } from "../src/expert-platform/workspace-index-delta.js";
 import type { RemoteCommandTransport } from "../src/expert-platform/remote-command-transport.js";
@@ -54,6 +55,20 @@ test("raw index capture rejects a truncated Git index header", async () => {
     removeFile: async () => {},
   };
   await assert.rejects(() => captureRawWorkspaceIndex(transport, "/repo"), /WORKSPACE_RAW_INDEX_CAPTURE_FAILED/);
+});
+
+test("recovery index capture rejects drift from the observed baseline", async () => {
+  const header = Buffer.alloc(12);
+  header.write("DIRC");
+  header.writeUInt32BE(2, 4);
+  const bytes = Buffer.concat([header, createHash("sha1").update(header).digest()]);
+  const transport: RemoteCommandTransport = {
+    exec: async () => ({ exitCode: 0, stdout: bytes.toString("base64"), stderr: "", timedOut: false, cancelled: false, durationMs: 1 }),
+    writeSecretFile: async () => {}, removeFile: async () => {},
+  };
+  const observed = createHash("sha256").update(bytes).digest("hex");
+  assert.deepEqual(await captureRawWorkspaceIndex(transport, "/repo", observed), bytes);
+  await assert.rejects(() => captureRawWorkspaceIndex(transport, "/repo", "f".repeat(64)), /WORKSPACE_BASELINE_INDEX_DRIFT/);
 });
 
 test("index delta compares exact entries without treating preexisting staged paths as new", () => {

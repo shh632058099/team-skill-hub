@@ -2983,7 +2983,7 @@ export class WorkOrchestrationStore {
     return null;
   }
 
-  getWorkspaceForResource(workAttemptId: string, resourceKey = "workspace"): WorkspaceRecord | null {
+  getWorkspaceForResource(workAttemptId: string, resourceKey = "workspace", snapshotHint?: { workItemId: string; revision: number; snapshot: RequirementSnapshot }): WorkspaceRecord | null {
     const resource = requiredText(resourceKey, 200);
     if (!resource) throw new Error("INVALID_WORKSPACE_RESOURCE");
     let currentAttemptId = requiredText(workAttemptId, 200);
@@ -3004,7 +3004,9 @@ export class WorkOrchestrationStore {
         const work = this.getWorkInternal(workItemId);
         const requirementSnapshot =
           work.currentRequirementRevision > 0
-            ? this.getRequirementSnapshot(workItemId, work.currentRequirementRevision)
+            ? snapshotHint?.workItemId === workItemId && snapshotHint.revision === work.currentRequirementRevision
+              ? snapshotHint.snapshot
+              : this.getRequirementSnapshot(workItemId, work.currentRequirementRevision)
             : null;
         const primaryResource = dagPrimaryResourceIdentity(work, requirementSnapshot);
         resourceAliases =
@@ -3521,8 +3523,9 @@ export class WorkOrchestrationStore {
         continue;
       }
       const wsBinding = this.getWorkspaceExecutionBinding(workspace.workspaceKey);
-      const isSshWorkspace = wsBinding?.kind === "ssh-target";
-      if (isSshWorkspace) {
+      const isExternalWorkspace =
+        wsBinding?.kind === "ssh-target" || Boolean(this.getWorkspaceBaseFreeze(workspace.workspaceKey));
+      if (isExternalWorkspace) {
         if (workspace.ownerWorkerId) {
           this.db.exec("BEGIN IMMEDIATE");
           try {
@@ -3714,7 +3717,10 @@ export class WorkOrchestrationStore {
         ownerUid: row.owner_uid == null ? null : Number(row.owner_uid),
         ownerGid: row.owner_gid == null ? null : Number(row.owner_gid),
         fencing,
-        removeWorkspace: executionEnvironment?.kind === "ssh-target" ? false : Number(row.remove_workspace ?? 1) !== 0,
+        removeWorkspace:
+          executionEnvironment?.kind === "ssh-target" || Boolean(this.getWorkspaceBaseFreeze(String(row.workspace_key)))
+            ? false
+            : Number(row.remove_workspace ?? 1) !== 0,
         executionEnvironment,
         scope: "workspace",
         runId: null,
@@ -4623,13 +4629,13 @@ export class WorkOrchestrationStore {
     }
   }
 
-  getEffectiveRequiredEvidence(workItemId: string): string[] {
+  getEffectiveRequiredEvidence(workItemId: string, dagContext?: DagContext): string[] {
     const work = this.getWorkInternal(workItemId);
     const obligations = this.getEffectiveDagObligations(workItemId);
     const activeObligations =
       work.orchestrationEngine === "dynamic-dag" && work.currentDagRevision > 0
         ? (() => {
-            const context = this.getDagContext(workItemId);
+            const context = dagContext ?? this.getDagContext(workItemId);
             const executions: DagExecution[] = this.listDagExecutions(workItemId).map((execution) => ({
               nodeId: execution.nodeId,
               generation: execution.generation,
@@ -7073,6 +7079,8 @@ export class WorkOrchestrationStore {
     currentObligations: readonly DagObligation[],
     currentResourceSubjects: Readonly<Record<string, string>>,
     executionsById: ReadonlyMap<string, WorkDagNodeExecutionRecord>,
+    revisionCache: Map<number, WorkDagRevisionRecord>,
+    requirementCache: Map<number, RequirementSnapshot>,
   ): boolean {
     if (!currentOutputSnapshot || !record.contractVersion || !record.contractDigest || !record.sourceExecutionId) {
       return false;
@@ -7133,7 +7141,9 @@ export class WorkOrchestrationStore {
     if (!sourceOutputMatches) return false;
     let sourceRevision: WorkDagRevisionRecord;
     try {
-      sourceRevision = this.getDagRevision(work.workItemId, sourceExecution.createdDagRevision);
+      sourceRevision = revisionCache.get(sourceExecution.createdDagRevision) ??
+        this.getDagRevision(work.workItemId, sourceExecution.createdDagRevision);
+      revisionCache.set(sourceExecution.createdDagRevision, sourceRevision);
     } catch {
       return false;
     }
@@ -7219,7 +7229,9 @@ export class WorkOrchestrationStore {
       sourceExecution.boundRequirementRevision ?? sourceRevision.requirementSnapshotRevision;
     let sourceRequirementSnapshot: RequirementSnapshot;
     try {
-      sourceRequirementSnapshot = this.getRequirementSnapshot(work.workItemId, sourceRequirementRevision);
+      sourceRequirementSnapshot = requirementCache.get(sourceRequirementRevision) ??
+        this.getRequirementSnapshot(work.workItemId, sourceRequirementRevision);
+      requirementCache.set(sourceRequirementRevision, sourceRequirementSnapshot);
     } catch {
       return false;
     }
@@ -7284,7 +7296,11 @@ export class WorkOrchestrationStore {
       const resourceLookupKey = canonicalResource ?? record.resourceIdentity ?? "workspace";
       const workspace = (() => {
         if (!latestAttempt) return null;
-        const direct = this.getWorkspaceForResource(latestAttempt.workAttemptId, resourceLookupKey);
+        const direct = this.getWorkspaceForResource(latestAttempt.workAttemptId, resourceLookupKey, {
+          workItemId: work.workItemId,
+          revision: work.currentRequirementRevision,
+          snapshot: currentRequirementSnapshot,
+        });
         if (direct) return direct;
         if (resourceLookupKey.startsWith("repo:")) {
           const repoId = resourceLookupKey.slice("repo:".length);
@@ -7384,7 +7400,9 @@ export class WorkOrchestrationStore {
       }
     > = {};
     for (const resource of authorizedResources) {
-      const workspace = latestAttempt ? this.getWorkspaceForResource(latestAttempt.workAttemptId, resource) : null;
+      const workspace = latestAttempt ? this.getWorkspaceForResource(latestAttempt.workAttemptId, resource, {
+        workItemId, revision: work.currentRequirementRevision, snapshot: requirementSnapshot,
+      }) : null;
       if (!workspace) continue;
       const imageRef =
         workspace.environmentRevision === 0 ? workspace.environmentBaseImageRef : workspace.environmentImage;
@@ -7413,10 +7431,12 @@ export class WorkOrchestrationStore {
     }
     const currentDagRevision =
       work.currentDagRevision > 0 ? this.getDagRevision(workItemId, work.currentDagRevision) : null;
+    const revisionCache = new Map<number, WorkDagRevisionRecord>();
+    if (currentDagRevision) revisionCache.set(work.currentDagRevision, currentDagRevision);
+    const requirementCache = new Map<number, RequirementSnapshot>([[work.currentRequirementRevision, requirementSnapshot]]);
     const currentOutputSnapshot = currentDagRevision?.outputContractSnapshot ?? null;
-    const currentObligations = this.getDagObligationsForRequirementRevision(
-      workItemId,
-      work.currentRequirementRevision,
+    const currentObligations = effectiveObligations(
+      requirementSnapshot.requirements, requirementSnapshot.unresolved, requirementSnapshot.policyObligations,
     );
     const executionRecords = this.listDagExecutions(workItemId);
     const executionsById = new Map(executionRecords.map((execution) => [execution.nodeExecutionId, execution]));
@@ -7445,6 +7465,8 @@ export class WorkOrchestrationStore {
               currentObligations,
               resourceSubjects,
               executionsById,
+              revisionCache,
+              requirementCache,
             )
           : fact.subjectRevision !== null &&
             fact.subjectRevision !== subjectForResource(factContext, fact.resourceIdentity);
@@ -7587,6 +7609,8 @@ export class WorkOrchestrationStore {
               currentObligations,
               resourceSubjects,
               executionsById,
+              revisionCache,
+              requirementCache,
             )
           : evidence.subjectRevision !== null &&
               evidence.subjectRevision !== subjectForResource(factContext, evidence.resourceIdentity)
@@ -7616,6 +7640,8 @@ export class WorkOrchestrationStore {
               currentObligations,
               resourceSubjects,
               executionsById,
+              revisionCache,
+              requirementCache,
             )
           : false,
       createdAt: artifact.createdAt,
@@ -9603,7 +9629,7 @@ export class WorkOrchestrationStore {
     return Number(result.changes);
   }
 
-  evaluateDagCompletion(workItemId: string): {
+  evaluateDagCompletion(workItemId: string, dagContext?: DagContext): {
     ready: boolean;
     deadlocked: boolean;
     missing: string[];
@@ -9613,7 +9639,7 @@ export class WorkOrchestrationStore {
     environmentDigest: string;
   } {
     const work = this.getWorkInternal(workItemId);
-    const context = this.getDagContext(workItemId);
+    const context = dagContext ?? this.getDagContext(workItemId);
     const environmentDigest = stableDigest(context.resourceEnvironments ?? {});
     let obligations = this.getEffectiveDagObligations(workItemId);
     if (work.currentDagRevision < 1) {

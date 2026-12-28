@@ -46,7 +46,7 @@ function git(cwd: string, args: string[]): string {
   }).trim();
 }
 
-test("full local multi-repo lifecycle against §7.1 C fixture (freeze → checkpoint P1-2 → build/test → push local → 4-stage batch P0-3 → MR/Issue sync → Scheme C restore)", async () => {
+test("local multi-repo lifecycle fixture through delivery and fail-closed restore", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "mr-e2e-lifecycle-"));
   const runId = "E2E-RUN-20261227";
   const dbPath = path.join(root, "hub.db");
@@ -513,7 +513,7 @@ test("full local multi-repo lifecycle against §7.1 C fixture (freeze → checkp
     });
     assert.equal(s4.complete, true);
 
-    // 10. Scheme C: changes remain on disk after delivery; manual restore restores exact baseline
+    // 10. Scheme C: preserve changes while safe restore isolation is unavailable.
     assert.ok(readFileSync(versionFile, "utf8").includes(runId));
     assert.ok(readFileSync(boardFile, "utf8").includes(runId));
 
@@ -534,12 +534,12 @@ test("full local multi-repo lifecycle against §7.1 C fixture (freeze → checkp
       },
     ];
     const preview = previewWorkspaceRestore({ workspaceRoot: demo, items: restoreItems });
-    assert.equal(preview.canApply, true);
-    applyWorkspaceRestore({ workspaceRoot: demo, items: restoreItems, operator: "e2e-operator" });
-
-    assert.deepEqual(readFileSync(versionFile), baseVersionBytes);
-    assert.deepEqual(readFileSync(boardFile), baseBoardBytes);
-    // Remote pushed branches remain accessible after local restore!
+    assert.equal(preview.canApply, false);
+    assert.equal(preview.unavailableReason, "WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE");
+    assert.throws(() => applyWorkspaceRestore({ workspaceRoot: demo, items: restoreItems, operator: "e2e-operator" }), /WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE/);
+    assert.ok(readFileSync(versionFile, "utf8").includes(runId));
+    assert.ok(readFileSync(boardFile, "utf8").includes(runId));
+    // Remote pushed branches remain accessible.
     assert.equal(git(repoA.remote, ["rev-parse", "refs/heads/skillhub/e2e-app"]), commitA);
     assert.equal(git(repoB.remote, ["rev-parse", "refs/heads/skillhub/e2e-bsp"]), commitB);
   } finally {

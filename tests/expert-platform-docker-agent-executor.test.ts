@@ -13,6 +13,31 @@ const claim: Claim = {
   problem: "Investigate OTA failure",
 };
 
+test("Docker executor rejects multi-repository claims before preparing or launching a workspace", async () => {
+  let prepared = false;
+  let launched = false;
+  const execute = createDockerAgentExecutor({
+    backend: "codex", image: "expert-image", sourcePath: "/work/repo", network: "expert-network", envNames: [], timeoutMs: 1000,
+    prepareRepositoryWorkspace: async () => { prepared = true; throw new Error("unexpected preparation"); },
+    runProcess: async () => { launched = true; return "unexpected execution"; },
+  });
+  const modelConfig = { providerId: "router", model: "test", baseUrl: "https://example.test", wireApi: "responses" as const, allowedEnvNames: [] };
+  const multiRepoClaim = {
+    ...claim,
+    repositoryId: "a", repositoryUrl: "https://example.test/a", repositoryBranch: "main",
+    modelConfig,
+    deploymentSnapshot: {
+      deploymentId: "dep", configVersion: 1, runtimeProfile: "readonly",
+      repository: { id: "a", url: "https://example.test/a", branch: "main" },
+      executor: { backend: "codex", modelConfig },
+      workspaceAuthorization: { version: 1, deploymentId: "dep", configVersion: 1, repositories: [{ repository: { id: "a", url: "https://example.test/a", branch: "main" }, repositoryPath: ".", editablePaths: ["src"] }], verificationSteps: [] },
+    },
+  } as Claim;
+  await assert.rejects(execute(multiRepoClaim, new AbortController().signal), /MULTI_REPO_ISOLATION_UNAVAILABLE/);
+  assert.equal(prepared, false);
+  assert.equal(launched, false);
+});
+
 test("Worker MCP configuration is isolated, read-only and never leaks a key into Docker argv", async () => {
   const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
   const os = await import("node:os");

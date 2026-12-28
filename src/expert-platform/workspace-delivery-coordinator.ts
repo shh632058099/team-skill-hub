@@ -3,6 +3,8 @@ import {
   buildDeliveryIssueCommentKey,
   buildDeliveryIssueCommentMarker,
   mergeManagedDeliveryDescription,
+  managedRegionMarkers,
+  digestManagedRegion,
   verifyDeliveryIssueComment,
 } from "./workspace-delivery-description.js";
 
@@ -32,12 +34,26 @@ export async function syncBatchDescriptions(input: {
   now?: number;
 }): Promise<{ allSynced: boolean; failedRepositoryIds: string[] }> {
   const now = input.now ?? Date.now();
+  const memberIds = input.batch.members.map((member) => member.repositoryId);
+  const targetIds = input.targets.map((target) => target.repositoryId);
+  const members = new Set(memberIds);
+  const targets = new Set(targetIds);
+  if (!memberIds.length || members.size !== memberIds.length || targets.size !== targetIds.length ||
+      targets.size !== members.size || targetIds.some((id) => !members.has(id))) {
+    return { allSynced: false, failedRepositoryIds: [...new Set([...memberIds, ...targetIds])] };
+  }
   const previous = new Map(input.store.listDescriptionSyncs(input.batch.batchId).map((row) => [row.repositoryId, row]));
   const failedRepositoryIds: string[] = [];
 
   for (const target of input.targets) {
     const prev = previous.get(target.repositoryId);
     try {
+      const { start, end } = managedRegionMarkers(input.batch.batchId);
+      if (!target.managedBlock.startsWith(start) || !target.managedBlock.endsWith(end) ||
+          target.managedBlock.split(start).length !== 2 || target.managedBlock.split(end).length !== 2 ||
+          digestManagedRegion(target.managedBlock) !== target.desiredDigest) {
+        throw new Error("MR_DESCRIPTION_INVALID_MANAGED_BLOCK");
+      }
       const current = await input.adapter.readDescription(target);
       const merged = mergeManagedDeliveryDescription({
         currentDescription: current,
@@ -47,10 +63,13 @@ export async function syncBatchDescriptions(input: {
       });
       if (merged.changed) {
         await input.adapter.updateDescription(target, merged.description);
-        const readback = await input.adapter.readDescription(target);
-        if (!readback.includes(target.managedBlock)) {
-          throw new Error("MR_DESCRIPTION_READBACK_MISMATCH");
-        }
+      }
+      const readback = await input.adapter.readDescription(target);
+      const begin = readback.indexOf(start);
+      const finish = readback.indexOf(end);
+      if (begin < 0 || finish < begin || readback.split(start).length !== 2 || readback.split(end).length !== 2 ||
+          readback.slice(begin, finish + end.length) !== target.managedBlock) {
+        throw new Error("MR_DESCRIPTION_READBACK_MISMATCH");
       }
       input.store.upsertDescriptionSync({
         batchId: input.batch.batchId,

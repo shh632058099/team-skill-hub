@@ -20,7 +20,7 @@ export async function captureReadOnlyIndexDigest(transport: RemoteCommandTranspo
   const unmerged = await transport.exec({
     cwd: repoRealPath,
     argv: ["git", "ls-files", "--unmerged", "-z"],
-    env: { GIT_OPTIONAL_LOCKS: "0" },
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
   });
   if (unmerged.exitCode !== 0 || unmerged.timedOut || unmerged.cancelled) {
     throw new Error(`READ_ONLY_SNAPSHOT_FAILED: git ls-files --unmerged failed (${unmerged.stderr.trim()})`);
@@ -31,7 +31,7 @@ export async function captureReadOnlyIndexDigest(transport: RemoteCommandTranspo
   const indexRes = await transport.exec({
     cwd: repoRealPath,
     argv: ["bash", "-o", "pipefail", "-c", "git ls-files --stage -z | sha256sum"],
-    env: { GIT_OPTIONAL_LOCKS: "0" },
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
   });
   if (indexRes.exitCode !== 0 || indexRes.timedOut || indexRes.cancelled) {
     throw new Error(`READ_ONLY_SNAPSHOT_FAILED: git ls-files failed (${indexRes.stderr.trim()})`);
@@ -47,7 +47,11 @@ export async function captureReadOnlySnapshot(
   binding: WorkspaceExecutionBinding,
   repoRealPath: string,
 ): Promise<ReadOnlyWorkspaceSnapshot> {
-  const headRes = await transport.exec({ cwd: repoRealPath, argv: ["git", "rev-parse", "HEAD"] });
+  const headRes = await transport.exec({
+    cwd: repoRealPath,
+    argv: ["git", "rev-parse", "HEAD"],
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
+  });
   if (headRes.exitCode !== 0 || headRes.timedOut || headRes.cancelled) {
     throw new Error(`READ_ONLY_SNAPSHOT_FAILED: git rev-parse HEAD failed (${headRes.stderr.trim()})`);
   }

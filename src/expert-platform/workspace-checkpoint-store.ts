@@ -65,6 +65,11 @@ export function compareWorkspaceCheckpoint(
   const drifts: WorkspaceCheckpointDriftItem[] = [];
   const expectedMap = new Map(checkpoint.repositories.map((repo) => [repo.repositoryId, repo]));
   const currentMap = new Map(current.map((repo) => [repo.repositoryId, repo]));
+  if (expectedMap.size !== checkpoint.repositories.length || currentMap.size !== current.length ||
+      new Set(checkpoint.repositories.map((repo) => repo.repositoryPath)).size !== checkpoint.repositories.length ||
+      new Set(current.map((repo) => repo.repositoryPath)).size !== current.length) {
+    throw new Error("INVALID_WORKSPACE_CHECKPOINT");
+  }
 
   for (const [repoId, expected] of expectedMap) {
     const actual = currentMap.get(repoId);
@@ -159,7 +164,9 @@ export class WorkspaceCheckpointStore {
       !Number.isSafeInteger(snapshot.fencing) ||
       snapshot.fencing < 1 ||
       !Array.isArray(snapshot.repositories) ||
-      !snapshot.repositories.length
+      !snapshot.repositories.length ||
+      new Set(snapshot.repositories.map((repository) => repository.repositoryId)).size !== snapshot.repositories.length ||
+      new Set(snapshot.repositories.map((repository) => repository.repositoryPath)).size !== snapshot.repositories.length
     ) {
       throw new Error("INVALID_WORKSPACE_CHECKPOINT");
     }
@@ -177,8 +184,97 @@ export class WorkspaceCheckpointStore {
         if (snapshot.fencing < existing.fencing) {
           throw new Error("WORKSPACE_CHECKPOINT_STALE_FENCE");
         }
-        if (snapshot.fencing === existing.fencing && JSON.stringify(existing.repositories) !== serialized) {
+        // A new fence alone does not prove the previous holder stopped or that
+        // the workspace still matches. Preserve the trusted snapshot until a
+        // fenced, drift-checked checkpoint advancement protocol exists.
+        if (JSON.stringify(existing.repositories) !== serialized) {
           throw new Error("WORKSPACE_CHECKPOINT_CONFLICT");
+        }
+      }
+      this.db
+        .prepare(
+          `INSERT INTO workspace_checkpoints(work_attempt_id,physical_workspace_id,baseline_id,fencing,repositories_json,captured_at)
+           VALUES(?,?,?,?,?,?)
+           ON CONFLICT(work_attempt_id) DO UPDATE SET
+             fencing=excluded.fencing,
+             repositories_json=excluded.repositories_json,
+             captured_at=excluded.captured_at`,
+        )
+        .run(
+          snapshot.workAttemptId,
+          snapshot.physicalWorkspaceId,
+          snapshot.baselineId,
+          snapshot.fencing,
+          serialized,
+          snapshot.capturedAt,
+        );
+      this.db.exec("COMMIT");
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  /**
+   * Verify a freshly inspected workspace state against the last trusted checkpoint before resuming
+   * after lock reacquisition or worker restart (spec §3.5).
+   * Fails closed if no trusted checkpoint exists (e.g. crash before checkpointing).
+   */
+  verifyResume(input: {
+    workAttemptId: string;
+    current: readonly WorkspaceRepositoryCheckpointState[];
+  }): { checkpoint: WorkspaceCheckpointSnapshot; comparison: WorkspaceCheckpointComparison } {
+    const checkpoint = this.get(input.workAttemptId);
+    if (!checkpoint) {
+      throw new Error("WORKSPACE_CHECKPOINT_MISSING");
+    }
+    const comparison = compareWorkspaceCheckpoint(checkpoint, input.current);
+    return { checkpoint, comparison };
+  }
+
+  /**
+   * Advance the trusted checkpoint after a write step finishes, verifying:
+   * 1. Active lease / fencing ownership (optional assertLeaseHeld callback + monotonic fencing).
+   * 2. The pre-write workspace state matched the previously persisted trusted checkpoint (no external drift).
+   * 3. Identity immutability (physicalWorkspaceId, baselineId).
+   */
+  advance(input: {
+    snapshot: WorkspaceCheckpointSnapshot;
+    preWriteCurrent: readonly WorkspaceRepositoryCheckpointState[];
+    assertLeaseHeld?: () => void;
+  }): void {
+    input.assertLeaseHeld?.();
+    const { snapshot, preWriteCurrent } = input;
+    if (
+      !snapshot.workAttemptId ||
+      !snapshot.physicalWorkspaceId ||
+      !snapshot.baselineId ||
+      !Number.isSafeInteger(snapshot.fencing) ||
+      snapshot.fencing < 1 ||
+      !Array.isArray(snapshot.repositories) ||
+      !snapshot.repositories.length ||
+      new Set(snapshot.repositories.map((repository) => repository.repositoryId)).size !== snapshot.repositories.length ||
+      new Set(snapshot.repositories.map((repository) => repository.repositoryPath)).size !== snapshot.repositories.length
+    ) {
+      throw new Error("INVALID_WORKSPACE_CHECKPOINT");
+    }
+    const serialized = JSON.stringify(snapshot.repositories);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.get(snapshot.workAttemptId);
+      if (existing) {
+        if (
+          existing.physicalWorkspaceId !== snapshot.physicalWorkspaceId ||
+          existing.baselineId !== snapshot.baselineId
+        ) {
+          throw new Error("WORKSPACE_CHECKPOINT_IDENTITY_CONFLICT");
+        }
+        if (snapshot.fencing < existing.fencing) {
+          throw new Error("WORKSPACE_CHECKPOINT_STALE_FENCE");
+        }
+        const driftCheck = compareWorkspaceCheckpoint(existing, preWriteCurrent);
+        if (!driftCheck.matches) {
+          throw new Error("WORKSPACE_CHECKPOINT_DRIFT");
         }
       }
       this.db

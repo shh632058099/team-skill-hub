@@ -322,13 +322,21 @@ test("repository publication policy persists only explicit safe permissions", ()
     const persisted = store.getDeployment("ota-write").repositories?.[0] as any;
     assert.deepEqual(persisted.publicationPolicy, policy);
     assert.equal(JSON.stringify(persisted).includes("super-secret"), false);
+    const localPolicy = { ...policy, permissions: [...policy.permissions], allowedPushRemote: "local" };
+    store.putDeployment({
+      id: "ota-local", expertId: "ota", repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.org/ota.git", branch: "main", publicationPolicy: localPolicy }],
+      principals: ["alice"], runtimeProfile: "codex-workspace-write", active: true,
+    });
+    assert.deepEqual(store.getDeployment("ota-local").repositories?.[0]?.publicationPolicy, localPolicy);
 
     for (const publicationPolicy of [
       { ...policy, version: 0 },
       { ...policy, permissions: ["push-everything"] },
       { ...policy, branchPrefix: "../main" },
       { ...policy, branchPrefix: "refs/heads/main" },
-      { ...policy, allowedPushRemote: "upstream" },
+      { ...policy, allowedPushRemote: "../upstream" },
+      { ...policy, allowedPushRemote: "" },
       { ...policy, allowForcePush: true },
       { ...policy, allowDeleteRef: true },
     ]) {

@@ -6,6 +6,7 @@ import type { DagDeferredExecution, WorkDagExecutionContext, WorkDagExecutorAdap
 import type { DagNodeResult } from "./work-dag-runtime.js";
 import { canonicalResourceIdentity } from "./work-dag.js";
 import { approvalRequirementFactKey } from "./work-dag-requirements.js";
+import type { WorkspaceDeliveryBatchStore } from "./workspace-delivery-batch-store.js";
 
 export interface WorkDagDeliveryTarget {
   resourceKey: string;
@@ -332,6 +333,7 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
     private readonly requests: ChangeRequestReader,
     private readonly gateway: WorkDagDeliveryGateway,
     private readonly originOverride?: string,
+    private readonly deliveryBatches?: WorkspaceDeliveryBatchStore,
   ) {}
 
   correlationRef(context: WorkDagExecutionContext): string {
@@ -385,10 +387,27 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
         .listPublications(context.work.workItemId)
         .find((item) => item.publicationId === request.publicationId) ?? null;
     if (!publication?.commitSha) return null;
+    const facts: Array<{ key: string; value: boolean }> = [{ key: "change_request.created", value: true }];
+    if (this.deliveryBatches) {
+      const batch = this.deliveryBatches.get(publication.workAttemptId);
+      if (batch && batch.subjectRevision === publication.sourceSubjectRevision) {
+        const descSyncs = this.deliveryBatches.listDescriptionSyncs(batch.batchId);
+        const allDescsSynced = batch.members.every(
+          (member) => descSyncs.find((s) => s.repositoryId === member.repositoryId)?.status === "synced",
+        );
+        if (allDescsSynced) {
+          facts.push({ key: "delivery.description_synced", value: true });
+          const issueSync = this.deliveryBatches.getIssueSync(batch.batchId);
+          if (issueSync && (issueSync.status === "synced" || issueSync.status === "exempt")) {
+            facts.push({ key: "delivery.issue_synced", value: true });
+          }
+        }
+      }
+    }
     return {
       status: "succeeded",
       summary: request.url!,
-      facts: [{ key: "change_request.created", value: true }],
+      facts,
       artifacts: [
         {
           artifactId: "change-request:" + request.changeRequestId,
@@ -408,11 +427,12 @@ export function createDeliveryDagAdapters(
   requests: ChangeRequestReader | undefined,
   gateway: WorkDagDeliveryGateway,
   originOverride?: string,
+  deliveryBatches?: WorkspaceDeliveryBatchStore,
 ): WorkDagExecutorAdapter[] {
   const result: WorkDagExecutorAdapter[] = [];
   if (publications) result.push(new PublicationDagAdapter(store, publications, gateway));
   if (publications && requests) {
-    result.push(new ChangeRequestDagAdapter(store, publications, requests, gateway, originOverride));
+    result.push(new ChangeRequestDagAdapter(store, publications, requests, gateway, originOverride, deliveryBatches));
   }
   return result;
 }

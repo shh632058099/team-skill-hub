@@ -7,6 +7,50 @@ import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
 import { PersistentWorkerRegistry } from "../src/expert-platform/persistent-worker-registry.js";
 import { ExpertWorkerClient, startExpertWorkerGrpcServer } from "../src/expert-platform/grpc-transport.js";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
+import { createExpertWorkerRuntime } from "../src/expert-platform/worker-daemon.js";
+import { WorkPublicationStore } from "../src/expert-platform/work-publication-store.js";
+import { WorkChangeRequestStore } from "../src/expert-platform/work-change-request-store.js";
+
+test("worker does not advertise multi-repository schema before isolation exists", async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "worker-schema-"));
+  const tasks = new ExpertTaskStore(path.join(dir, "tasks.sqlite"));
+  const work = new WorkOrchestrationStore(path.join(dir, "tasks.sqlite"));
+  const publications = new WorkPublicationStore(path.join(dir, "tasks.sqlite"));
+  const changeRequests = new WorkChangeRequestStore(path.join(dir, "tasks.sqlite"));
+  const workers = new PersistentWorkerRegistry(path.join(dir, "workers.sqlite"));
+  workers.enroll("worker-1", ["dev"]);
+  workers.approve("worker-1");
+  const token = workers.issueCredential("worker-1");
+  let advertised: number[] | undefined;
+  const claim = tasks.claim.bind(tasks);
+  tasks.claim = (...args) => {
+    advertised = args[4]?.supportedTaskSchemaVersions;
+    return claim(...args);
+  };
+  const server = await startExpertWorkerGrpcServer(tasks, workers, "127.0.0.1:0", {
+    workStore: work, publicationStore: publications, changeRequestStore: changeRequests,
+  });
+  const runtime = createExpertWorkerRuntime({
+    hubAddress: server.address, workerId: "worker-1", workerCredential: token, capability: "dev",
+    sourcePath: dir, repositoryRoot: dir, sharedTempRoot: dir, gitCredentialConfigs: {},
+    dockerImage: "worker", dockerNetwork: "egress", dockerSeccompProfile: "default",
+    modelEnvNames: [], modelCredentialEnvNames: {}, heartbeatMs: 1000, pollMs: 50, taskTimeoutMs: 60_000,
+    executorBackend: "claude", supportedRuntimeProfiles: ["dev-rw"], enableMultiRepoExecution: true,
+  });
+  try {
+    await runtime.runOnce();
+    assert.deepEqual(advertised, [1, 2]);
+  } finally {
+    runtime.close();
+    await server.close();
+    tasks.close();
+    work.close();
+    publications.close();
+    changeRequests.close();
+    workers.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 test("approved remote worker claims, renews and completes over real gRPC TCP", async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "expert-grpc-"));

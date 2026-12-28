@@ -122,6 +122,9 @@ export function verifyDeliveryIssueComment(input: {
 }): boolean {
   if (!input.expectedMrUrls.length) return false;
   const marker = buildDeliveryIssueCommentMarker(input.deliveryBatchId);
-  if (!input.body.includes(marker)) return false;
-  return input.expectedMrUrls.every((url) => url.length > 0 && input.body.includes(url));
+  if (input.body.split(marker).length !== 2) return false;
+  const expected = new Set(input.expectedMrUrls);
+  if (expected.size !== input.expectedMrUrls.length || [...expected].some((url) => !/^https?:\/\/[^\s<>]+$/.test(url))) return false;
+  const actual = input.body.match(/https?:\/\/[^\s<>]+/g) ?? [];
+  return actual.length === expected.size && new Set(actual).size === expected.size && actual.every((url) => expected.has(url));
 }

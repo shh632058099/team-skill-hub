@@ -71,3 +71,22 @@ export function computeWorkspaceSubjectRevision(input: WorkspaceSubjectSnapshot)
     .digest("hex");
   return `workspace:${digest}`;
 }
+
+/**
+ * Enforce spec §4.1 composite verification subject invariant:
+ * - Always uses `workspace:<sha256>` (never falls back to a single baseCommit).
+ * - Start and end snapshots must match the expected composite revision; any drift invalidates evidence.
+ */
+export function assertCompositeSubjectStable(input: {
+  expectedSubject: string;
+  startSubject: string;
+  endSubject: string;
+}): void {
+  const isComposite = (value: string) => /^workspace:[a-f0-9]{64}$/i.test(value);
+  if (!isComposite(input.expectedSubject) || !isComposite(input.startSubject) || !isComposite(input.endSubject)) {
+    throw new Error("INVALID_WORKSPACE_SUBJECT");
+  }
+  if (input.startSubject !== input.expectedSubject || input.endSubject !== input.expectedSubject) {
+    throw new Error("STALE_VERIFICATION_SUBJECT");
+  }
+}

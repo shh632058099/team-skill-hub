@@ -298,6 +298,7 @@ export class SshTargetExecutor implements ExecutionBackend {
           "printf '%s\\n%s\\n%s\\n' \"$HEAD\" \"$BRANCH\" \"$ORIGIN\"",
         ].join(" && "),
       ],
+      env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
     });
     if (gitRes.exitCode !== 0) {
       throw new Error(`REMOTE_GIT_INSPECT_FAILED: ${gitRes.stderr.trim()}`);
@@ -345,6 +346,7 @@ export class SshTargetExecutor implements ExecutionBackend {
       const state = await this.transport.exec({
         cwd: scope.repositoryRoot,
         argv: ["bash", "-c", "HEAD=$(git rev-parse HEAD) && BRANCH=$(git symbolic-ref --short -q HEAD || true) && printf '%s\\n%s\\n' \"$HEAD\" \"$BRANCH\""],
+        env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
       });
       if (state.exitCode !== 0 || state.timedOut || state.cancelled) throw new Error(`REMOTE_GIT_INSPECT_FAILED: ${state.stderr.trim()}`);
       const [headLine = "", branchLine = ""] = state.stdout.split(/\r?\n/);
@@ -357,7 +359,7 @@ export class SshTargetExecutor implements ExecutionBackend {
       const staged = await this.transport.exec({
         cwd: scope.repositoryRoot,
         argv: ["git", "diff", "--cached", "--name-only", "-z", "--no-renames", baseCommit, "--"],
-        env: { GIT_OPTIONAL_LOCKS: "0" },
+        env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
       });
       if (staged.exitCode !== 0 || staged.timedOut || staged.cancelled) throw new Error("WORKSPACE_GIT_FAILED");
       const stagedPaths = staged.stdout.split("\0").filter(Boolean).map(validateRelativePath).sort(compareWorkspacePath);
@@ -457,10 +459,17 @@ export class SshTargetExecutor implements ExecutionBackend {
     const { repoRealPath: defaultRepoPath } = await this.resolveAndVerifyPaths();
     const repoRealPath = targetRepoPath ?? defaultRepoPath;
     let effectiveBase = baseCommit;
+    const safeGitEnv = {
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "safe.directory",
+      GIT_CONFIG_VALUE_0: "*",
+    };
     if (!effectiveBase) {
       const headRes = await this.transport.exec({
         cwd: repoRealPath,
         argv: ["git", "rev-parse", "HEAD"],
+        env: safeGitEnv,
       });
       if (headRes.exitCode !== 0) {
         throw new Error(`REMOTE_GIT_HEAD_FAILED: ${headRes.stderr.trim()}`);
@@ -474,9 +483,16 @@ export class SshTargetExecutor implements ExecutionBackend {
     if (!/^[a-f0-9]{40,64}$/i.test(baseCommit)) {
       throw new Error("INVALID_BASE_COMMIT");
     }
+    const safeGitEnv = {
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "safe.directory",
+      GIT_CONFIG_VALUE_0: "*",
+    };
     const trackedRes = await this.transport.exec({
       cwd: repoRealPath,
       argv: ["git", "diff", "--name-status", "-z", "--no-renames", baseCommit, "--"],
+      env: safeGitEnv,
     });
     if (trackedRes.exitCode !== 0) {
       throw new Error(`WORKSPACE_GIT_FAILED: ${trackedRes.stderr.trim()}`);
@@ -484,6 +500,7 @@ export class SshTargetExecutor implements ExecutionBackend {
     const untrackedRes = await this.transport.exec({
       cwd: repoRealPath,
       argv: ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+      env: safeGitEnv,
     });
     if (untrackedRes.exitCode !== 0) {
       throw new Error(`WORKSPACE_GIT_FAILED: ${untrackedRes.stderr.trim()}`);
@@ -491,6 +508,7 @@ export class SshTargetExecutor implements ExecutionBackend {
     const numstatRes = await this.transport.exec({
       cwd: repoRealPath,
       argv: ["git", "diff", "--numstat", "-z", "--no-renames", baseCommit, "--"],
+      env: safeGitEnv,
     });
     if (numstatRes.exitCode !== 0) {
       throw new Error(`WORKSPACE_GIT_FAILED: ${numstatRes.stderr.trim()}`);
@@ -499,7 +517,11 @@ export class SshTargetExecutor implements ExecutionBackend {
     const tracked = parseNameStatus(trackedRes.stdout);
     const nestedRepositories: string[] = [];
     if (this.target.editablePaths) {
-      const repositoryIdentity = await this.transport.exec({ cwd: repoRealPath, argv: ["git", "rev-parse", "--show-toplevel"] });
+      const repositoryIdentity = await this.transport.exec({
+        cwd: repoRealPath,
+        argv: ["git", "rev-parse", "--show-toplevel"],
+        env: safeGitEnv,
+      });
       if (repositoryIdentity.exitCode !== 0) throw new Error("REMOTE_EDITABLE_PATH_NOT_IN_GIT_REPOSITORY");
       const declaredRoot = path.posix.resolve(repositoryIdentity.stdout.trim());
       if (declaredRoot !== repoRealPath) {
@@ -514,6 +536,7 @@ export class SshTargetExecutor implements ExecutionBackend {
         const nested = await this.transport.exec({
           cwd: nestedPath,
           argv: ["git", "rev-parse", "--show-toplevel"],
+          env: safeGitEnv,
         });
         if (nested.exitCode === 0) {
           const nestedRealPath = path.posix.resolve(nested.stdout.trim());
@@ -713,6 +736,7 @@ export class SshTargetExecutor implements ExecutionBackend {
     const res = await this.transport.exec({
       cwd: repoRealPath,
       argv: ["bash", "-c", scriptParts.join("\n")],
+      env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
     });
     if (res.exitCode !== 0) {
       throw new Error(`REMOTE_PUBLICATION_PREPARE_FAILED: ${res.stderr.trim()}`);
@@ -747,13 +771,22 @@ export class SshTargetExecutor implements ExecutionBackend {
     const remoteRef = parts[1]!;
     const remoteName = req.remoteName ?? "origin";
     await verifyPublicationRemote({ remoteName, authorizedUrl: req.remoteUrl, run: async (args) => {
-      const result = await this.transport.exec({ cwd: repoRealPath, argv: ["git", ...args] });
+      const result = await this.transport.exec({
+        cwd: repoRealPath,
+        argv: ["git", ...args],
+        env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
+      });
       return { code: result.exitCode ?? 1, stdout: result.stdout };
     } });
 
     let askpassPath: string | undefined;
     try {
-      const env: Record<string, string> = {};
+      const env: Record<string, string> = {
+        GIT_OPTIONAL_LOCKS: "0",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "safe.directory",
+        GIT_CONFIG_VALUE_0: "*",
+      };
       if (req.askpassToken) {
         askpassPath = path.posix.join(
           this.target.tmpDir ?? this.target.stateDir,
@@ -842,12 +875,21 @@ export class SshTargetExecutor implements ExecutionBackend {
     const repoRealPath = this.resolvePublicationRepoPath(workspaceRealPath, defaultRepoPath, req.repositoryPath);
     const remoteName = req.remoteName ?? "origin";
     await verifyPublicationRemote({ remoteName, authorizedUrl: req.remoteUrl, run: async (args) => {
-      const result = await this.transport.exec({ cwd: repoRealPath, argv: ["git", ...args] });
+      const result = await this.transport.exec({
+        cwd: repoRealPath,
+        argv: ["git", ...args],
+        env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
+      });
       return { code: result.exitCode ?? 1, stdout: result.stdout };
     } });
     let askpassPath: string | undefined;
     try {
-      const env: Record<string, string> = {};
+      const env: Record<string, string> = {
+        GIT_OPTIONAL_LOCKS: "0",
+        GIT_CONFIG_COUNT: "1",
+        GIT_CONFIG_KEY_0: "safe.directory",
+        GIT_CONFIG_VALUE_0: "*",
+      };
       if (req.askpassToken) {
         askpassPath = path.posix.join(
           this.target.tmpDir ?? this.target.stateDir,

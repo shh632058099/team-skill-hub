@@ -290,10 +290,12 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
           )
         : null;
     const isMultiRepoDelivery = repoResources.length > 1;
-    const deliveryResources = isMultiRepoDelivery
-      ? changedRepoSet && changedRepoSet.size > 0
-        ? repoResources.filter((key) => changedRepoSet.has(key))
-        : repoResources
+    if (isMultiRepoDelivery && (needsPublication || needsChangeRequest) &&
+        (!changedRepoSet?.size || [...changedRepoSet].some((key) => !repoResources.includes(key)))) {
+      throw new Error("WORKSPACE_CHANGED_REPOSITORIES_INVALID");
+    }
+    const deliveryResources = isMultiRepoDelivery && changedRepoSet
+      ? repoResources.filter((key) => changedRepoSet.has(key))
       : [];
 
     if (isMultiRepoDelivery && (needsPublication || needsChangeRequest)) {

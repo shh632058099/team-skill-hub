@@ -27,6 +27,7 @@ import { buildCodexArgs } from "./codex-runtime.js";
 import { parseAgentExecutionResult, requiresAgentOutcomeProtocol } from "./agent-execution-outcome.js";
 import { parseClaudeResult, buildClaudeArgs } from "./claude-runtime.js";
 import { buildAgentDockerArgs } from "./agent-container-executor.js";
+import type { MultiRepoDockerMountInput } from "./workspace-role-isolation.js";
 import { runAgentProcess, type AgentProcessOptions } from "./agent-process.js";
 import { ExecutorFailureError } from "./executor-diagnostic.js";
 import { safeExecutorFailureCode } from "./executor-failure.js";
@@ -73,6 +74,7 @@ export interface DockerAgentExecutorOptions {
   configFilePath?: string;
   timeoutMs: number;
   idleTimeoutMs?: number;
+  multiRepoIsolation?: MultiRepoDockerMountInput;
   verificationTmpfsMb?: number;
   maxOutputBytes?: number;
   onStage?: (claim: Claim, stage: string, details?: string) => Promise<void>;
@@ -332,6 +334,11 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         executionOutcome?: import("./agent-execution-outcome.js").AgentExecutionOutcome;
       }
   > => {
+    // Single-repository Docker mounts cannot enforce per-repository write
+    // boundaries; require an explicit role-enforced multiRepoIsolation mount config.
+    if (claim.deploymentSnapshot?.workspaceAuthorization !== undefined && !options.multiRepoIsolation) {
+      throw new Error("MULTI_REPO_ISOLATION_UNAVAILABLE");
+    }
     const backend = options.backend ?? "claude";
     if (backend !== "codex" && backend !== "claude") throw new Error("INVALID_EXECUTOR_BACKEND");
     const inheritedEnvironment = resolveClaimExecutionEnvironment(claim, options.image);
@@ -469,7 +476,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       throw error;
     }
     await report("repository.completed");
-    if (workspaceAccess === "read-write" && !preparedRepository) {
+    if (workspaceAccess === "read-write" && !preparedRepository && !options.multiRepoIsolation) {
       throw new Error("WORKSPACE_WRITE_REPOSITORY_REQUIRED");
     }
     if (preparedRepository && claim.workspaceKey) {
@@ -796,6 +803,14 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           : {}),
         sourcePath,
         workspaceAccess,
+        ...(options.multiRepoIsolation
+          ? {
+              multiRepoIsolation: {
+                ...options.multiRepoIsolation,
+                role: workspaceAccess === "read-only" ? "reviewer" : options.multiRepoIsolation.role,
+              },
+            }
+          : {}),
         network: options.network,
         seccompProfile: options.seccompProfile,
         ...(workspacePermissionModel === "single-uid-v2"
@@ -961,21 +976,22 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       }
       await report(`${backend}.completed`);
       let workspaceChangeSummary: WorkspaceChangeSummary | undefined;
-      if (workspaceAccess === "read-write") {
+      if (workspaceAccess === "read-write" && preparedRepository) {
         if (workspacePermissionModel === "single-uid-v2") {
-          ensureSingleUidWorkspaceOwnerAccess(preparedRepository!.path, workerUid);
+          ensureSingleUidWorkspaceOwnerAccess(preparedRepository.path, workerUid);
         }
         workspaceChangeSummary = await computeWorkspaceChangeSummary(
-          preparedRepository!.path,
-          preparedRepository!.commitSha,
+          preparedRepository.path,
+          preparedRepository.commitSha,
         );
         if (workspacePermissionModel === "shared-gid-v1") {
-          grantExecutionContainerAccess(preparedRepository!.path, "read-only");
+          grantExecutionContainerAccess(preparedRepository.path, "read-only");
         }
       }
       let verificationResults: import("./verification-policy.js").VerificationEvidenceResult[] | undefined;
       if ((claim.validationSnapshot?.length ?? 0) > 0) {
-        if (!preparedRepository) throw new Error("VERIFICATION_WORKSPACE_UNAVAILABLE");
+        const verificationWorkspacePath = preparedRepository?.path ?? options.multiRepoIsolation?.workspacePath;
+        if (!verificationWorkspacePath) throw new Error("VERIFICATION_WORKSPACE_UNAVAILABLE");
         const currentEnvironment = installerBroker?.current();
         const verificationImage = currentEnvironment?.imageRef ?? inheritedEnvironment.image;
         const verificationEnvironment =
@@ -995,12 +1011,13 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         }
         const verificationRunner = options.runVerificationPolicy ?? runVerificationPolicy;
         const rawVerification = await verificationRunner(
-          preparedRepository.path,
+          verificationWorkspacePath,
           claim.validationSnapshot ?? [],
           signal,
           {
             image: verificationImage,
             containerNamePrefix: `task-${createHash("sha256").update(`${claim.taskId}:${claim.runId}`).digest("hex").slice(0, 20)}`,
+            ...(options.multiRepoIsolation ? { multiRepoIsolation: options.multiRepoIsolation } : {}),
             ...(workspacePermissionModel === "single-uid-v2"
               ? { runAsUid: workerUid, runAsGid: workerGid }
               : { primaryGroupId: workerGroupId, supplementalGroupId: workerGroupId }),
@@ -1024,7 +1041,9 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           ...verification,
           subjectRevision: workspaceChangeSummary
             ? `workspace:${workspaceChangeSummary.contentRevision}`
-            : preparedRepository.commitSha,
+            : preparedRepository
+              ? preparedRepository.commitSha
+              : `workspace:${createHash("sha256").update(`${verificationWorkspacePath}|${validationPolicyHash}`).digest("hex")}`,
           environmentIdentity: verificationEnvironmentIdentity,
           ...(verificationEnvironment
             ? {

@@ -8,6 +8,7 @@ import {
   computeSshTargetConfigRevision,
   sshTargetCapabilitySummary,
   type SshTargetCapabilitySummary,
+  type SshTargetConfig,
   type WorkspaceExecutionBinding,
 } from "./ssh-target-config.js";
 import { buildSshVerificationEvidence, resolveWorkerTargetCommand } from "./ssh-verification-adapter.js";
@@ -21,6 +22,7 @@ import { ExpertWorkerClient } from "./grpc-transport.js";
 import { runRemoteWorkerOnce, type RemoteWorkerClient } from "./remote-worker.js";
 import type { ExpertWorkerRuntimeConfig } from "./worker-runtime-config.js";
 import { removeWorkspaceDirectory } from "./workspace-cleanup.js";
+import { assertWorkspaceCleanupAllowed } from "./workspace-ownership-guard.js";
 import {
   prepareGitPublication,
   pushGitPublication,
@@ -36,8 +38,12 @@ import {
 import type { ChangeRequestProvider } from "./change-request-provider.js";
 import { assertWorkspaceProcessIdentity, supportsSingleUidWorkspace } from "./workspace-process-identity.js";
 import { encodeWorkspaceRecoveryArtifactUpload } from "./workspace-recovery-upload-codec.js";
-import { computeWorkspaceSubjectRevision } from "./workspace-subject-revision.js";
+import { assertCompositeSubjectStable, computeWorkspaceSubjectRevision } from "./workspace-subject-revision.js";
 import { validateWorkspaceDelta } from "./workspace-delta-guard.js";
+import { captureRawWorkspaceIndex } from "./workspace-index-delta.js";
+import type { WorkspaceCheckpointStore } from "./workspace-checkpoint-store.js";
+import type { WorkspacePhysicalLeaseStore } from "./workspace-physical-lease.js";
+import { verifySshRoleWriteBoundary, type WorkspaceExecutionRole } from "./workspace-role-isolation.js";
 import {
   cleanupExecutionEnvironmentImages,
   cleanupOrphanedExecutionEnvironmentImages,
@@ -65,6 +71,13 @@ export interface ExpertWorkerRuntimeDependencies {
     now?: number;
     ttlMs?: number;
   }) => Promise<string[]>;
+  verifySshRoleIsolation?: (input: {
+    role: WorkspaceExecutionRole;
+    target: SshTargetConfig | undefined;
+    workspacePath: string;
+  }) => Promise<void>;
+  physicalLeaseStore?: WorkspacePhysicalLeaseStore;
+  checkpointStore?: WorkspaceCheckpointStore;
 }
 
 export function workspacePermissionModelsForWorkerIdentity(identity: {
@@ -147,6 +160,9 @@ export function createExpertWorkerRuntime(
     uid: typeof process.getuid === "function" ? process.getuid() : 0,
     gid: typeof process.getgid === "function" ? process.getgid() : 0,
   };
+  const multiRepoIsolationReady =
+    config.enableMultiRepoExecution === true &&
+    (config.multiRepoIsolationEnforced === true || Boolean(dependencies.verifySshRoleIsolation));
   const supportedWorkspacePermissionModels = workspacePermissionModelsForWorkerIdentity(workerIdentity);
   const environmentGc =
     dependencies.cleanupOrphanedExecutionEnvironment ??
@@ -212,12 +228,12 @@ export function createExpertWorkerRuntime(
           );
           continue;
         }
-        if (target.editablePaths !== undefined && !config.enableMultiRepoExecution) {
+        if (target.editablePaths !== undefined && !multiRepoIsolationReady) {
           summaries.push(
             sshTargetCapabilitySummary(target, {
               clis: [],
               status: "misconfigured",
-              errorCode: "MULTI_REPO_EXECUTION_NOT_SUPPORTED",
+              errorCode: config.enableMultiRepoExecution ? "MULTI_REPO_ISOLATION_UNAVAILABLE" : "MULTI_REPO_EXECUTION_NOT_SUPPORTED",
               blockedReason: "Multi-repository isolation and baseline support are not yet available on this worker",
             }),
           );
@@ -270,7 +286,8 @@ export function createExpertWorkerRuntime(
         supportedBackend: config.executorBackend,
         supportedRuntimeProfiles: config.supportedRuntimeProfiles ?? [],
         supportedWorkspacePermissionModels,
-        supportedTaskSchemaVersions: config.enableMultiRepoExecution ? [1, 2, 3] : [1, 2],
+        // Advertise v3 only when multi-repository isolation is explicitly enforced.
+        supportedTaskSchemaVersions: multiRepoIsolationReady ? [1, 2, 3] : [1, 2],
         ...(config.sshTargets?.length
           ? { supportedTargetRefs: config.sshTargets.map((t) => t.targetRef) }
           : {}),
@@ -676,6 +693,13 @@ export function createExpertWorkerRuntime(
               typeof process.getgid === "function" && process.getgid() > 0 ? process.getgid() : 10001;
             await (dependencies.cleanupExecutionEnvironment ?? cleanupExecutionEnvironmentImages)(cleanup.workspaceKey);
             if (cleanup.removeWorkspace) {
+              const targetRealPath = path.resolve(config.repositoryRoot, cleanup.workspaceKey);
+              assertWorkspaceCleanupAllowed({
+                ownership: "platform-managed",
+                action: "remove_source",
+                targetRealPath,
+                workspaceRealPath: targetRealPath,
+              });
               await removeWorkspaceDirectory(config.repositoryRoot, cleanup.workspaceKey, {
                 image: config.dockerImage,
                 workerGroupId,
@@ -705,20 +729,72 @@ export function createExpertWorkerRuntime(
           if (isMultiRepoTask && !config.enableMultiRepoExecution) {
             throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
           }
+          if (Boolean(isMultiRepoTask) && !multiRepoIsolationReady) {
+            throw new Error("MULTI_REPO_ISOLATION_UNAVAILABLE");
+          }
           if (claim.executionEnvironment?.kind === "ssh-target") {
+            if (claim.executionKind === "verification" && (claim.validationSnapshot?.length ?? 0) === 0) {
+              throw new Error("VERIFICATION_POLICY_REQUIRED");
+            }
             const binding = claim.executionEnvironment;
             const target = (config.sshTargets ?? []).find((item) => item.targetRef === binding.targetRef);
             if (!target && !dependencies.createSshExecutor) {
               throw new Error(`SSH_TARGET_NOT_CONFIGURED: ${binding.targetRef}`);
             }
-            if (target?.editablePaths !== undefined && !config.enableMultiRepoExecution) {
-              throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
+            if (target?.editablePaths !== undefined && !multiRepoIsolationReady) {
+              throw new Error(config.enableMultiRepoExecution ? "MULTI_REPO_ISOLATION_UNAVAILABLE" : "MULTI_REPO_EXECUTION_NOT_SUPPORTED");
             }
+            const role: WorkspaceExecutionRole =
+              claim.executionKind === "verification"
+                ? "build"
+                : claim.executionWorkspaceAccess === "read-only"
+                  ? "reviewer"
+                  : "developer";
+            if (isMultiRepoTask || target?.editablePaths !== undefined) {
+              if (dependencies.verifySshRoleIsolation) {
+                await dependencies.verifySshRoleIsolation({
+                  role,
+                  target,
+                  workspacePath: target?.workspacePath ?? "",
+                });
+              } else if (target) {
+                const probeTransport = new SshCommandTransport(target);
+                const probePaths = [
+                  `${target.workspacePath}/.git`,
+                  `${path.posix.dirname(target.workspacePath)}/.repo`,
+                ];
+                await verifySshRoleWriteBoundary({
+                  role,
+                  unauthorizedProbePaths: probePaths,
+                  execProbe: async (probePath) => {
+                    const res = await probeTransport.exec({ argv: ["test", "-w", probePath], timeoutMs: 10_000 });
+                    return { writable: res.exitCode === 0 };
+                  },
+                });
+              } else {
+                throw new Error("MULTI_REPO_ISOLATION_UNAVAILABLE");
+              }
+            }
+            const physicalWorkspaceId = target?.workspacePath
+              ? `ssh:${binding.targetRef}:${target.workspacePath}`
+              : `ssh:${binding.targetRef}`;
+            let physicalLeaseFencing: number | null = null;
+            if ((isMultiRepoTask || target?.editablePaths !== undefined) && dependencies.physicalLeaseStore) {
+              const acquired = dependencies.physicalLeaseStore.acquire({
+                physicalWorkspaceId,
+                workItemId: claim.workItemId ?? claim.taskId,
+                workerId: config.workerId,
+                now: Date.now(),
+                durationMs: Math.max(config.taskTimeoutMs, 60_000),
+              });
+              physicalLeaseFencing = acquired.fencing;
+            }
+            try {
             const sshExecutor =
               dependencies.createSshExecutor?.(binding) ?? resolveSshTargetExecutor(config, binding);
             const base = await sshExecutor.prepareWorkspace(binding, claim.runId);
-            if (base.repositories !== undefined && !config.enableMultiRepoExecution) {
-              throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
+            if (Boolean(base.repositories !== undefined) && !multiRepoIsolationReady) {
+              throw new Error(config.enableMultiRepoExecution ? "MULTI_REPO_ISOLATION_UNAVAILABLE" : "MULTI_REPO_EXECUTION_NOT_SUPPORTED");
             }
             if (isMultiRepoTask && (!base.repositories || base.repositories.length === 0)) {
               throw new Error("WORKSPACE_BASELINE_REPOSITORIES_MISSING");
@@ -758,12 +834,8 @@ export function createExpertWorkerRuntime(
               for (const authRepo of repoAuthList) {
                 const observed = base.repositories!.find((r) => r.repositoryPath === authRepo.repositoryPath);
                 if (!observed) throw new Error("WORKSPACE_BASELINE_AUTHORIZATION_MISMATCH");
-                const idxRes = await transport.exec({ argv: ["base64", "-w0", `${observed.repositoryIdentity}/.git/index`] });
-                if (idxRes.exitCode !== 0 || idxRes.timedOut || idxRes.cancelled) {
-                  throw new Error("WORKSPACE_RECOVERY_INDEX_CAPTURE_FAILED");
-                }
-                const indexBytes = Buffer.from(idxRes.stdout.trim(), "base64");
-                const rawIndexDigest = createHash("sha256").update(indexBytes).digest("hex");
+                if (!observed.rawIndexDigest) throw new Error("WORKSPACE_BASELINE_INDEX_DRIFT");
+                const indexBytes = await captureRawWorkspaceIndex(transport, observed.repositoryIdentity, observed.rawIndexDigest);
                 const entries = [];
                 for (const [relPath, digestVal] of Object.entries(observed.initialDirtyDigests ?? {})) {
                   if (digestVal === "DELETED") {
@@ -785,7 +857,7 @@ export function createExpertWorkerRuntime(
                   indexBytes,
                   entries,
                 });
-                observedBaselines.push({ ...observed, rawIndexDigest });
+                observedBaselines.push(observed);
               }
               const payload = encodeWorkspaceRecoveryArtifactUpload({
                 physicalWorkspaceId: base.workspacePath,
@@ -935,7 +1007,13 @@ export function createExpertWorkerRuntime(
                 );
               }
               const afterSubject = await computeVerificationSubject();
-              if (afterSubject !== driftSubject) {
+              if (isMultiRepoTask) {
+                assertCompositeSubjectStable({
+                  expectedSubject: driftSubject,
+                  startSubject: driftSubject,
+                  endSubject: afterSubject,
+                });
+              } else if (afterSubject !== driftSubject) {
                 throw new Error("VERIFICATION_SUBJECT_DRIFT");
               }
               const allPassed = verificationResults.every((r) => r.status === "passed");
@@ -1280,6 +1358,20 @@ export function createExpertWorkerRuntime(
               workspaceChangeSummary: summary,
               ...(claim.runtimeSessionId ? { runtimeSessionId: claim.runtimeSessionId } : {}),
             };
+            } finally {
+              if (physicalLeaseFencing !== null && dependencies.physicalLeaseStore) {
+                try {
+                  dependencies.physicalLeaseStore.release({
+                    physicalWorkspaceId,
+                    workItemId: claim.workItemId ?? claim.taskId,
+                    workerId: config.workerId,
+                    fencing: physicalLeaseFencing,
+                  });
+                } catch {
+                  /* best-effort release on exit */
+                }
+              }
+            }
           }
           return executor(claim, signal);
         },

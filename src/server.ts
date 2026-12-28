@@ -37,7 +37,18 @@ import {
   type WorkEventActor,
   type WorkStatus,
 } from "./expert-platform/work-orchestration-store.js";
+import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrator } from "./expert-platform/work-orchestrator.js";
+import { WorkspaceCheckpointStore } from "./expert-platform/workspace-checkpoint-store.js";
+import { WorkspaceDeliveryBatchStore } from "./expert-platform/workspace-delivery-batch-store.js";
+import { WorkspacePhysicalLeaseStore } from "./expert-platform/workspace-physical-lease.js";
+import { WorkspaceRecoveryArtifactStore } from "./expert-platform/workspace-recovery-artifact-store.js";
+import {
+  handleWorkspaceRestoreApply,
+  handleWorkspaceRestorePreview,
+  loadRestoreItemsFromStores,
+} from "./expert-platform/workspace-restore-http.js";
+import { WorkspaceRestoreRecordStore } from "./expert-platform/workspace-restore-record-store.js";
 import { McpWorkAdapter } from "./expert-platform/mcp-work-adapter.js";
 import { GitLabIssueInbox } from "./expert-platform/gitlab-issue-inbox.js";
 import { registerGitLabIssueWebhookRoute } from "./expert-platform/gitlab-issue-webhook.js";
@@ -309,6 +320,7 @@ export async function startServer(
     const work = new WorkOrchestrationStore(workRuntimeDb);
     const publications = new WorkPublicationStore(workRuntimeDb);
     const changeRequests = new WorkChangeRequestStore(workRuntimeDb);
+    const deliveryBatches = new WorkspaceDeliveryBatchStore(workRuntimeDb);
     if (gitLabChangeRequestConfig.enabled) {
       gitLabChangeRequestExecutor = new GitLabChangeRequestExecutor(changeRequests, {
         instanceOrigin: gitLabChangeRequestConfig.instanceOrigin,
@@ -328,6 +340,7 @@ export async function startServer(
       createWorkerAvailabilityProbe(registryDb),
       publications,
       changeRequests,
+      deliveryBatches,
     );
     mcpExpertRuntime = {
       expertTaskStore: tasks,
@@ -358,6 +371,7 @@ export async function startServer(
         changeRequests,
         orchestrator,
         gitLabChangeRequestConfig.originOverride,
+        deliveryBatches,
       ),
       ...createExternalActionDagAdapters(externalActions, work),
     ]);
@@ -401,8 +415,10 @@ export async function startServer(
         new GitLabIssueIngestion(work, sourceIngestion),
         gitLabIssueConfig,
       );
+      const gitLabIssueApis = new Map<number, GitLabIssueApi>();
       for (const project of gitLabIssueConfig.projects) {
         const api = new GitLabIssueApi({ origin: project.instanceUrl, token: project.apiToken });
+        gitLabIssueApis.set(project.mapping.projectId, api);
         gitLabIssuePublishers.set(
           project.mapping.projectId,
           new GitLabIssuePublisher(
@@ -417,10 +433,33 @@ export async function startServer(
         orchestrator,
         gitLabIssueConfig,
         gitLabIssuePublishers,
+        deliveryBatches,
+        (projectId, targetWork) => {
+          const api = gitLabIssueApis.get(projectId);
+          const issueIid = Number(targetWork.sourceRef);
+          if (!api || !Number.isSafeInteger(issueIid) || issueIid < 1) return null;
+          return {
+            findCommentByMarker: async (marker) => {
+              const notes = await api.listNotes(projectId, issueIid);
+              return notes.filter((n) => n.body.includes(marker)).map((n) => ({ id: String(n.id), body: n.body }));
+            },
+            createComment: async (body) => {
+              const created = await api.createNote(projectId, issueIid, body);
+              return { id: String(created.id) };
+            },
+            readComment: async (id) => {
+              const notes = await api.listNotes(projectId, issueIid);
+              const found = notes.find((n) => String(n.id) === id);
+              if (!found) throw new Error("GITLAB_ISSUE_NOTE_NOT_FOUND");
+              return { id: String(found.id), body: found.body };
+            },
+          };
+        },
       );
     }
     app.addHook("onClose", async () => {
       if (workReconcileTimer) clearInterval(workReconcileTimer);
+      deliveryBatches.close();
       work.close();
       publications.close();
       changeRequests.close();
@@ -2203,6 +2242,145 @@ export async function startServer(
       return adminWorkError(error, reply);
     }
   });
+
+  const restoreRecordStore = new WorkspaceRestoreRecordStore(
+    path.join(config.dataDir, "db", "workspace-restore-records.sqlite"),
+  );
+  const restoreCheckpointStore = new WorkspaceCheckpointStore(
+    path.join(config.dataDir, "db", "workspace-checkpoints.sqlite"),
+  );
+  const restoreRecoveryArtifactStore = new WorkspaceRecoveryArtifactStore(
+    process.env.EXPERT_RECOVERY_ARTIFACT_ROOT?.trim() || path.join(config.dataDir, "workspace-recovery-artifacts"),
+  );
+  const restoreLeaseDb = new DatabaseSync(path.join(config.dataDir, "db", "workspace-physical-leases.sqlite"));
+  const restorePhysicalLeases = new WorkspacePhysicalLeaseStore(restoreLeaseDb);
+  app.addHook("onClose", async () => {
+    restoreRecordStore.close();
+    restoreCheckpointStore.close();
+    restoreLeaseDb.close();
+  });
+
+  app.get<{ Params: { id: string }; Querystring: { workAttemptId?: string } }>(
+    "/admin/api/work-items/:id/restore-preview",
+    async (request, reply) => {
+      if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+      if (!/^[a-f0-9-]{36}$/i.test(request.params.id)) return reply.code(400).send({ error: "invalid WorkItem ID" });
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const attemptId =
+        request.query.workAttemptId?.trim() || runtime.work.listAttempts(work.workItemId).at(-1)?.workAttemptId || "";
+      if (!attemptId) return reply.code(404).send({ error: "WORKSPACE_RECOVERY_MISSING" });
+      const heldLease: { current: { physicalWorkspaceId: string; fencing: number } | null } = { current: null };
+      try {
+        const result = handleWorkspaceRestorePreview(
+          {
+            restoreRecordStore,
+            hasWritePermission: () => true,
+            loadRestoreItems: (record) => loadRestoreItemsFromStores(restoreRecoveryArtifactStore, restoreCheckpointStore, record),
+            withExclusiveLock: (_id, action) => action(),
+            acquirePreviewIsolation: (physicalWorkspaceId, now) => {
+              const lease = restorePhysicalLeases.acquire({
+                physicalWorkspaceId,
+                workItemId: work.workItemId,
+                workerId: `admin-restore:${adminPrincipal.id}`,
+                now,
+                durationMs: 30_000,
+              });
+              heldLease.current = { physicalWorkspaceId, fencing: lease.fencing };
+              return {
+                kind: "fenced-physical-lease",
+                physicalWorkspaceId,
+                fencing: lease.fencing,
+                assertHeld: () => {
+                  restorePhysicalLeases.assertHeld({
+                    physicalWorkspaceId,
+                    workItemId: work.workItemId,
+                    workerId: `admin-restore:${adminPrincipal.id}`,
+                    fencing: lease.fencing,
+                    now: Date.now(),
+                  });
+                },
+              };
+            },
+          },
+          { principalId: adminPrincipal.id, workAttemptId: attemptId },
+        );
+        return reply.code(result.statusCode).send(result.body);
+      } finally {
+        if (heldLease.current) {
+          try {
+            restorePhysicalLeases.release({
+              physicalWorkspaceId: heldLease.current.physicalWorkspaceId,
+              workItemId: work.workItemId,
+              workerId: `admin-restore:${adminPrincipal.id}`,
+              fencing: heldLease.current.fencing,
+            });
+          } catch {
+            /* best-effort release */
+          }
+        }
+      }
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { workAttemptId?: string; confirmed?: boolean } }>(
+    "/admin/api/work-items/:id/restore",
+    async (request, reply) => {
+      if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+      if (!/^[a-f0-9-]{36}$/i.test(request.params.id)) return reply.code(400).send({ error: "invalid WorkItem ID" });
+      const runtime = requireWorkRuntime();
+      const work = runtime.work.getWorkInternal(request.params.id);
+      const attemptId =
+        request.body?.workAttemptId?.trim() || runtime.work.listAttempts(work.workItemId).at(-1)?.workAttemptId || "";
+      if (!attemptId) return reply.code(404).send({ error: "WORKSPACE_RECOVERY_MISSING" });
+      const result = handleWorkspaceRestoreApply(
+        {
+          restoreRecordStore,
+          hasWritePermission: () => true,
+          loadRestoreItems: (record) => loadRestoreItemsFromStores(restoreRecoveryArtifactStore, restoreCheckpointStore, record),
+          withExclusiveLock: (physicalWorkspaceId, action) => {
+            const now = Date.now();
+            const lease = restorePhysicalLeases.acquire({
+              physicalWorkspaceId,
+              workItemId: work.workItemId,
+              workerId: `admin-restore:${adminPrincipal.id}`,
+              now,
+              durationMs: 60_000,
+            });
+            try {
+              return action({
+                kind: "fenced-physical-lease",
+                physicalWorkspaceId,
+                fencing: lease.fencing,
+                assertHeld: () => {
+                  restorePhysicalLeases.assertHeld({
+                    physicalWorkspaceId,
+                    workItemId: work.workItemId,
+                    workerId: `admin-restore:${adminPrincipal.id}`,
+                    fencing: lease.fencing,
+                    now: Date.now(),
+                  });
+                },
+              });
+            } finally {
+              try {
+                restorePhysicalLeases.release({
+                  physicalWorkspaceId,
+                  workItemId: work.workItemId,
+                  workerId: `admin-restore:${adminPrincipal.id}`,
+                  fencing: lease.fencing,
+                });
+              } catch {
+                /* best-effort release */
+              }
+            }
+          },
+        },
+        { principalId: adminPrincipal.id, workAttemptId: attemptId, confirmed: request.body?.confirmed === true },
+      );
+      return reply.code(result.statusCode).send(result.body);
+    },
+  );
 
   app.post<{
     Params: { id: string };

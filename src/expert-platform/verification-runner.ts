@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import path from "node:path";
+import { buildMultiRepoDockerMounts, type MultiRepoDockerMountInput } from "./workspace-role-isolation.js";
 import {
   sanitizeVerificationOutputTail,
   type VerificationPolicyStep,
@@ -31,6 +32,7 @@ export interface VerificationContainerOptions {
   runAsGid?: number;
   tmpfsSizeMb?: number;
   runDocker?: VerificationDockerRunner;
+  multiRepoIsolation?: MultiRepoDockerMountInput;
 }
 
 function removeContainer(name: string): void {
@@ -107,7 +109,7 @@ function defaultRunDocker(
   });
 }
 
-function buildVerificationDockerArgs(
+export function buildVerificationDockerArgs(
   workspacePath: string,
   step: VerificationPolicyStep,
   options: VerificationContainerOptions,
@@ -182,8 +184,12 @@ function buildVerificationDockerArgs(
     "512m",
     "--cpus",
     "2",
-    "--mount",
-    `type=bind,src=${workspacePath},dst=/workspace,readonly`,
+    ...(options.multiRepoIsolation
+      ? buildMultiRepoDockerMounts({
+          ...options.multiRepoIsolation,
+          role: options.multiRepoIsolation.role === "developer" ? "build" : options.multiRepoIsolation.role,
+        })
+      : ["--mount", `type=bind,src=${workspacePath},dst=/workspace,readonly`]),
     "--tmpfs",
     `/tmp:rw,exec,uid=${runUid},gid=${runGid},size=${tmpfsSizeMb}m`,
     "--tmpfs",

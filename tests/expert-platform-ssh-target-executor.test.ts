@@ -484,6 +484,28 @@ test("raw index capture supports a SHA-256 Git repository", async () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test("raw index capture reads the linked worktree index rather than the main index", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ssh-linked-index-"));
+  const repo = path.join(root, "repo");
+  const linked = path.join(root, "linked");
+  try {
+    execFileSync("git", ["init", "-b", "main", repo]);
+    execFileSync("git", ["config", "user.email", "test@example.invalid"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
+    writeFileSync(path.join(repo, "source"), "initial\n");
+    execFileSync("git", ["add", "source"], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "initial"], { cwd: repo });
+    execFileSync("git", ["worktree", "add", "-b", "linked", linked], { cwd: repo });
+    writeFileSync(path.join(linked, "source"), "staged change\n");
+    execFileSync("git", ["add", "source"], { cwd: linked });
+    const indexPath = execFileSync("git", ["rev-parse", "--git-path", "index"], { cwd: linked }).toString().trim();
+    const capture = indexCapture.captureRawWorkspaceIndex;
+    const actual = await capture(new LocalMockTransport(), linked);
+    assert.deepEqual(actual, readFileSync(path.resolve(linked, indexPath)));
+    assert.notDeepEqual(actual, readFileSync(path.join(repo, ".git", "index")));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("multi-repo preparation supports ignored nested projects with repo-style git symlinks and detached HEAD", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "ssh-repo-links-"));
   const workspace = path.join(root, "project");

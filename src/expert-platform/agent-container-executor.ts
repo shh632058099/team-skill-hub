@@ -1,4 +1,5 @@
 import path from "node:path";
+import { buildMultiRepoDockerMounts, type MultiRepoDockerMountInput } from "./workspace-role-isolation.js";
 
 const ALLOWED_ENV_NAMES = new Set([
   "HTTP_PROXY",
@@ -39,6 +40,7 @@ export interface AgentDockerConfig {
   taskLabels?: { taskId: string; runId: string; fencing: number };
   sourcePath: string;
   workspaceAccess?: "read-only" | "read-write";
+  multiRepoIsolation?: MultiRepoDockerMountInput;
   network: string;
   seccompProfile?: "default" | "unconfined";
   supplementalGroupId?: number;
@@ -209,11 +211,15 @@ export function buildAgentDockerArgs(config: AgentDockerConfig): string[] {
     "512m",
     "--cpus",
     "2",
-    "--mount",
-    `type=bind,src=${config.sourcePath},dst=/workspace${config.workspaceAccess === "read-write" ? "" : ",readonly"}`,
-    ...(config.workspaceAccess === "read-write" && config.gitMetadataPath
-      ? ["--mount", `type=bind,src=${config.gitMetadataPath},dst=/workspace/.git,readonly`]
-      : []),
+    ...(config.multiRepoIsolation
+      ? buildMultiRepoDockerMounts(config.multiRepoIsolation)
+      : [
+          "--mount",
+          `type=bind,src=${config.sourcePath},dst=/workspace${config.workspaceAccess === "read-write" ? "" : ",readonly"}`,
+          ...(config.workspaceAccess === "read-write" && config.gitMetadataPath
+            ? ["--mount", `type=bind,src=${config.gitMetadataPath},dst=/workspace/.git,readonly`]
+            : []),
+        ]),
     "--tmpfs",
     "/tmp:rw,exec,mode=1777,size=32m",
     "--tmpfs",

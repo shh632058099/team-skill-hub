@@ -45,7 +45,7 @@ export interface RepositoryPublicationPolicy {
   permissions: Array<"prepare-commit" | "push-work-branch" | "create-change-request">;
   branchPrefix: string;
   protectedBranches: string[];
-  allowedPushRemote: "origin";
+  allowedPushRemote: string;
   credentialRef?: string;
   allowForcePush: false;
   allowDeleteRef: false;

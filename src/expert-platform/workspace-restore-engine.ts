@@ -1,8 +1,12 @@
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readlinkSync,
   rmSync,
@@ -19,6 +23,13 @@ export interface WorkspaceRestoreItem {
   relativePath: string;
   baseline: WorkspaceRecoveryEntryInput;
   taskEnd: WorkspacePathFingerprint;
+}
+
+export interface WorkspaceRestoreIsolationContext {
+  kind: "fenced-physical-lease";
+  physicalWorkspaceId: string;
+  fencing: number;
+  assertHeld: () => void;
 }
 
 export type WorkspaceRestoreActionKind =
@@ -40,6 +51,7 @@ export interface WorkspaceRestorePreview {
   items: WorkspaceRestorePreviewEntry[];
   conflicts: WorkspaceRestorePreviewEntry[];
   canApply: boolean;
+  unavailableReason?: string;
 }
 
 export interface WorkspaceRestoreLogEntry {
@@ -84,6 +96,35 @@ function resolveSafeTarget(workspaceRoot: string, repositoryPath: string, relati
   ) {
     throw new Error("WORKSPACE_RESTORE_PATH_INVALID");
   }
+  if (
+    repositoryPath !== "." &&
+    (!repositoryPath ||
+      path.posix.isAbsolute(repositoryPath) ||
+      repositoryPath.includes("\\") ||
+      repositoryPath.split("/").some((part) => !part || part === "." || part === ".."))
+  ) {
+    throw new Error("WORKSPACE_RESTORE_PATH_INVALID");
+  }
+  // Reject static symlink ancestors as well as a symlink at the root itself.
+  let ancestor = path.parse(workspaceRoot).root;
+  for (const component of path.resolve(workspaceRoot).slice(ancestor.length).split(path.sep).filter(Boolean)) {
+    ancestor = path.join(ancestor, component);
+    if (lstatSync(ancestor).isSymbolicLink()) throw new Error("WORKSPACE_RESTORE_PATH_ESCAPE");
+  }
+  const components = [
+    ...(repositoryPath === "." ? [] : repositoryPath.split("/")),
+    ...relativePath.split("/").slice(0, -1),
+  ];
+  let parent = workspaceRoot;
+  for (const component of components) {
+    parent = path.join(parent, component);
+    try {
+      if (lstatSync(parent).isSymbolicLink()) throw new Error("WORKSPACE_RESTORE_PATH_ESCAPE");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      break;
+    }
+  }
   const repoRoot = path.resolve(workspaceRoot, repositoryPath);
   const fullPath = path.resolve(repoRoot, relativePath);
   if (!fullPath.startsWith(`${repoRoot}${path.sep}`)) {
@@ -105,8 +146,16 @@ export function inspectFilesystemFingerprint(targetPath: string): WorkspacePathF
     return { state: "symlink", mode: 0o777, sha256: sha256(linkTarget) };
   }
   if (info.isFile()) {
-    const content = readFileSync(targetPath);
-    return { state: "file", mode: info.mode & 0o777, sha256: sha256(content) };
+    // Open with O_NOFOLLOW to avoid symlink race between lstat and read.
+    const fd = openSync(targetPath, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0));
+    try {
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isFile()) throw new Error("WORKSPACE_RESTORE_UNSUPPORTED_FILE_TYPE");
+      const content = readFileSync(fd);
+      return { state: "file", mode: fdStat.mode & 0o777, sha256: sha256(content) };
+    } finally {
+      closeSync(fd);
+    }
   }
   if (info.isDirectory()) {
     return { state: "directory", mode: info.mode & 0o777 };
@@ -120,6 +169,9 @@ function classifyItem(workspaceRoot: string, item: WorkspaceRestoreItem): Worksp
     repositoryPath: item.repositoryPath,
     relativePath: item.relativePath,
   };
+  if (!Buffer.isBuffer(item.baseline.pathBytes) || !item.baseline.pathBytes.equals(Buffer.from(item.relativePath, "utf8"))) {
+    return { ...base, action: "conflict", reason: "WORKSPACE_RESTORE_PATH_MISMATCH" };
+  }
   let targetPath: string;
   try {
     targetPath = resolveSafeTarget(workspaceRoot, item.repositoryPath, item.relativePath);
@@ -151,31 +203,60 @@ function classifyItem(workspaceRoot: string, item: WorkspaceRestoreItem): Worksp
   return { ...base, action: "restore_modify" };
 }
 
+function assertIsolationAvailable(isolation: WorkspaceRestoreIsolationContext | undefined): asserts isolation is WorkspaceRestoreIsolationContext {
+  if (!isolation || isolation.kind !== "fenced-physical-lease" || !Number.isSafeInteger(isolation.fencing) || isolation.fencing < 1) {
+    throw new Error("WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE");
+  }
+  isolation.assertHeld();
+}
+
 export function previewWorkspaceRestore(input: {
   workspaceRoot: string;
   items: readonly WorkspaceRestoreItem[];
+  isolation?: WorkspaceRestoreIsolationContext;
 }): WorkspaceRestorePreview {
+  if (!input.isolation) {
+    const items: WorkspaceRestorePreviewEntry[] = input.items.map((item) => ({
+      repositoryId: item.repositoryId,
+      repositoryPath: item.repositoryPath,
+      relativePath: item.relativePath,
+      action: "conflict",
+      reason:
+        !Buffer.isBuffer(item.baseline.pathBytes) || !item.baseline.pathBytes.equals(Buffer.from(item.relativePath, "utf8"))
+          ? "WORKSPACE_RESTORE_PATH_MISMATCH"
+          : "WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE",
+    }));
+    const conflicts = items.filter((entry) => entry.action === "conflict");
+    return { items, conflicts, canApply: false, unavailableReason: "WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE" };
+  }
+  assertIsolationAvailable(input.isolation);
   const items = input.items.map((item) => classifyItem(input.workspaceRoot, item));
   const conflicts = items.filter((entry) => entry.action === "conflict");
   return { items, conflicts, canApply: conflicts.length === 0 };
 }
 
 /**
- * Apply Scheme C manual restore item-by-item (spec §5.3).
- * Refuses the entire batch before writing if any conflict exists.
- * Never runs git reset, git clean, or repo sync.
+ * Scheme C restore (spec §5.3).
+ * Fails closed with WORKSPACE_RESTORE_ISOLATION_UNAVAILABLE when no verified
+ * fenced physical lease isolation context is provided.
  */
 export function applyWorkspaceRestore(input: {
   workspaceRoot: string;
   items: readonly WorkspaceRestoreItem[];
   operator: string;
   now?: number;
+  isolation?: WorkspaceRestoreIsolationContext;
 }): { restored: WorkspaceRestoreLogEntry[] } {
   if (!input.operator || !input.operator.trim()) {
     throw new Error("WORKSPACE_RESTORE_OPERATOR_REQUIRED");
   }
+  assertIsolationAvailable(input.isolation);
   const now = input.now ?? Date.now();
-  const preview = previewWorkspaceRestore({ workspaceRoot: input.workspaceRoot, items: input.items });
+  const preview = previewWorkspaceRestore({
+    workspaceRoot: input.workspaceRoot,
+    items: input.items,
+    isolation: input.isolation,
+  });
   if (!preview.canApply) {
     throw new Error("WORKSPACE_RESTORE_CONFLICT");
   }
@@ -183,6 +264,7 @@ export function applyWorkspaceRestore(input: {
   for (let i = 0; i < input.items.length; i++) {
     const item = input.items[i]!;
     const plan = preview.items[i]!;
+    input.isolation.assertHeld();
     if (plan.action === "already_restored") {
       restored.push({
         repositoryId: item.repositoryId,

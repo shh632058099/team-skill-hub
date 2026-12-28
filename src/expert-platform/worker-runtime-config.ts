@@ -37,6 +37,7 @@ export interface ExpertWorkerRuntimeConfig {
   sshTargetsFile?: string;
   sshTargets?: SshTargetConfig[];
   enableMultiRepoExecution?: boolean;
+  multiRepoIsolationEnforced?: boolean;
 }
 
 function parseMcpCredentialFiles(raw: string | undefined): Record<string, string> {
@@ -267,5 +268,6 @@ export function parseExpertWorkerConfig(env: Record<string, string | undefined>)
     tlsKeyPath,
     ...(sshTargetsFile ? { sshTargetsFile, sshTargets } : {}),
     ...(env.EXPERT_WORKER_ENABLE_MULTI_REPO?.trim() === "true" ? { enableMultiRepoExecution: true } : {}),
+    ...(env.EXPERT_MULTI_REPO_ISOLATION_ENFORCED?.trim() === "true" ? { multiRepoIsolationEnforced: true } : {}),
   };
 }

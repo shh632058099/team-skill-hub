@@ -105,4 +105,6 @@ test("Issue delivery comment key is stable across stateRevision and readback req
   assert.equal(verifyDeliveryIssueComment({ body: `${marker}\n${urls.join("\n")}`, deliveryBatchId: "batch-1", expectedMrUrls: urls }), true);
   assert.equal(verifyDeliveryIssueComment({ body: `${marker}\n${urls[0]}`, deliveryBatchId: "batch-1", expectedMrUrls: urls }), false);
   assert.equal(verifyDeliveryIssueComment({ body: urls.join("\n"), deliveryBatchId: "batch-1", expectedMrUrls: urls }), false);
+  assert.equal(verifyDeliveryIssueComment({ body: `${marker}\n${urls.join("\n")}\nhttps://gitlab.example/old/merge_requests/3`, deliveryBatchId: "batch-1", expectedMrUrls: urls }), false);
+  assert.equal(verifyDeliveryIssueComment({ body: `${marker}\n${urls[0]}0\n${urls[1]}`, deliveryBatchId: "batch-1", expectedMrUrls: urls }), false);
 });

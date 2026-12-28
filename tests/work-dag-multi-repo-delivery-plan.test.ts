@@ -138,6 +138,7 @@ function multiRepoPlannerContext(subject: string): WorkDagPlannerContext {
 test("WorkDagSeedPlanner emits per-repo prepare, push, and change_request nodes for multi-repo delivery", async () => {
   const subject = `workspace:${"a".repeat(64)}`;
   const ctx = multiRepoPlannerContext(subject);
+  ctx.runtime = { ...ctx.runtime, facts: { ...ctx.runtime.facts, "workspace.changed_repositories": "mr-e2e-demo-app,mr-e2e-demo-bsp" } };
   const planner = new WorkDagSeedPlanner();
   const graph = await planner.propose(ctx, "replan");
 
@@ -179,6 +180,15 @@ test("WorkDagSeedPlanner emits per-repo prepare, push, and change_request nodes 
     reasonCode: "replan",
   });
   assert.equal(validation.accepted, true, `Expected valid DAG, got: ${JSON.stringify(validation)}`);
+});
+
+test("WorkDagSeedPlanner refuses delivery without a valid nonempty changed repository set", async () => {
+  const planner = new WorkDagSeedPlanner();
+  for (const fact of [undefined, "", "mr-e2e-demo-app,unknown"]) {
+    const ctx = multiRepoPlannerContext(`workspace:${"c".repeat(64)}`);
+    if (fact !== undefined) ctx.runtime = { ...ctx.runtime, facts: { ...ctx.runtime.facts, "workspace.changed_repositories": fact } };
+    await assert.rejects(() => planner.propose(ctx, "replan"), /WORKSPACE_CHANGED_REPOSITORIES_INVALID/);
+  }
 });
 
 test("WorkDagSeedPlanner excludes unchanged repositories when workspace.changed_repositories is recorded", async () => {

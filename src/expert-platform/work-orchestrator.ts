@@ -29,6 +29,12 @@ import { subjectForResource } from "./work-dag.js";
 import { buildProviderExecutionDiagnostics } from "./work-dag-output-contracts.js";
 import { deterministicWorkspaceFailureCode } from "./executor-failure.js";
 import { parseAgentReviewResult } from "./work-review.js";
+import {
+  evaluateFrozenDeliveryBatch,
+  type BoundDeliveryBatchEvidence,
+  type DeliveryBatchFacts,
+} from "./workspace-delivery-batch.js";
+import type { FrozenDeliveryBatch, WorkspaceDeliveryBatchStore } from "./workspace-delivery-batch-store.js";
 
 export interface SubmitWorkInput extends WorkSubmission {
   sourceSessionId?: string;
@@ -358,7 +364,30 @@ export class WorkOrchestrator {
     private readonly workerAvailable: (workerId: string, now: number) => boolean = () => true,
     private readonly publications?: WorkPublicationStore,
     private readonly changeRequests?: WorkChangeRequestStore,
+    private readonly deliveryBatches?: WorkspaceDeliveryBatchStore,
   ) {}
+
+  freezeDeliveryBatch(batch: Omit<FrozenDeliveryBatch, "batchId">): FrozenDeliveryBatch {
+    if (!this.deliveryBatches) throw new Error("DELIVERY_BATCH_STORE_UNAVAILABLE");
+    return this.deliveryBatches.freeze(batch);
+  }
+
+  evaluateMultiRepoDeliveryBatch(input: {
+    workAttemptId: string;
+    members: readonly BoundDeliveryBatchEvidence[];
+    issueRequired: boolean;
+    issueEvidence?: { batchId: string; workAttemptId: string; subjectRevision: string; verified: boolean };
+  }): DeliveryBatchFacts {
+    if (!this.deliveryBatches) throw new Error("DELIVERY_BATCH_STORE_UNAVAILABLE");
+    const batch = this.deliveryBatches.get(input.workAttemptId);
+    if (!batch) throw new Error("DELIVERY_BATCH_NOT_FOUND");
+    return evaluateFrozenDeliveryBatch({
+      batch,
+      members: input.members,
+      issueRequired: input.issueRequired,
+      ...(input.issueEvidence ? { issueEvidence: input.issueEvidence } : {}),
+    });
+  }
 
   stageWork(input: SubmitWorkInput, now = Date.now()): WorkDetail {
     const work = this.workStore.createOrReuseWork(input, now);
@@ -1178,6 +1207,95 @@ export class WorkOrchestrator {
         multiRepoAuth && target.repositoryId
           ? multiRepoAuth.repositories.find((entry) => entry.repository.id === target.repositoryId) ?? null
           : null;
+      // Multi-repository publication requires a frozen delivery batch bound to
+      // this exact attempt, composite subject revision, and expected repository member.
+      if (multiRepoAuth) {
+        let frozenBatch = this.deliveryBatches?.get(attempt.workAttemptId) ?? null;
+        if (!frozenBatch && this.deliveryBatches && target.repositoryId) {
+          const reviewedDag =
+            work.orchestrationEngine === "dynamic-dag" &&
+            this.workStore.getDagContext(workItemId).facts["review.accepted"] === true;
+          const reviewedLegacy = this.workStore
+            .listReviewDecisions(workItemId)
+            .some((r) => r.decision === "accepted" && r.subjectRevision === subjectRevision);
+          const reviewedTask = this.tasks
+            .listByWorkAttempt(attempt.workAttemptId, principalId, scope)
+            .filter(
+              (candidate) =>
+                candidate.executionKind === "agent" &&
+                candidate.status === "succeeded" &&
+                candidate.workspaceChangeSummary !== null &&
+                "workspace:" + candidate.workspaceChangeSummary.contentRevision === subjectRevision,
+            )
+            .at(-1);
+          if ((reviewedDag || reviewedLegacy) && reviewedTask?.workspaceChangeSummary) {
+            const freeze = attempt.workspaceId
+              ? this.workStore.getWorkspaceBaseFreeze(this.workStore.getWorkspace(attempt.workspaceId).workspaceKey)
+              : null;
+            const currentDagRev =
+              work.orchestrationEngine === "dynamic-dag" && work.currentDagRevision > 0
+                ? this.workStore.getDagRevision(workItemId, work.currentDagRevision)
+                : null;
+            const plannedPubRepoIds = new Set<string>(
+              (currentDagRev?.graph.nodes ?? [])
+                .filter((node) => node.kind === "publication")
+                .map((node) =>
+                  node.resource?.startsWith("repo:")
+                    ? node.resource.slice("repo:".length)
+                    : (work.repositoryId ?? target.repositoryId),
+                )
+                .filter((id): id is string => Boolean(id)),
+            );
+            const changedMembers = multiRepoAuth.repositories
+              .filter((entry) => {
+                if (plannedPubRepoIds.size > 0) {
+                  return plannedPubRepoIds.has(entry.repository.id);
+                }
+                const relPrefix = entry.repositoryPath === "." ? "" : `${entry.repositoryPath}/`;
+                const allChanged = [
+                  ...reviewedTask.workspaceChangeSummary!.changedFiles,
+                  ...reviewedTask.workspaceChangeSummary!.addedFiles,
+                  ...reviewedTask.workspaceChangeSummary!.deletedFiles,
+                ];
+                return (
+                  entry.repository.id === target.repositoryId ||
+                  allChanged.some((p) => (relPrefix ? p.startsWith(relPrefix) : true))
+                );
+              })
+              .map((entry) => {
+                const frozenRepo = freeze?.repositories?.find(
+                  (r) => r.repositoryId === entry.repository.id || r.baseline?.repositoryPath === entry.repositoryPath,
+                );
+                return {
+                  repositoryId: entry.repository.id,
+                  targetProject: entry.repository.url,
+                  targetBranch: entry.repository.branch ?? "main",
+                  policyRevision: entry.repository.publicationPolicy?.version ?? 1,
+                  approvalRequired: false,
+                  changeSummary: {
+                    ...reviewedTask.workspaceChangeSummary!,
+                    baseCommit: frozenRepo?.baseline?.baseCommit ?? reviewedTask.workspaceChangeSummary!.baseCommit,
+                  },
+                };
+              });
+            if (changedMembers.length > 0) {
+              frozenBatch = this.deliveryBatches.freeze({
+                workItemId,
+                workAttemptId: attempt.workAttemptId,
+                subjectRevision,
+                members: changedMembers,
+              });
+            }
+          }
+        }
+        const expectedMember =
+          frozenBatch && frozenBatch.subjectRevision === subjectRevision && target.repositoryId
+            ? frozenBatch.members.find((member) => member.repositoryId === target.repositoryId) ?? null
+            : null;
+        if (!frozenBatch || !expectedMember) {
+          throw new Error("PUBLICATION_SOURCE_STALE");
+        }
+      }
       const workspace =
         (multiRepoEntry && attempt.workspaceId ? this.workStore.getWorkspace(attempt.workspaceId) : null) ??
         this.workStore.getWorkspaceForResource(attempt.workAttemptId, target.resourceKey) ??
@@ -2868,7 +2986,7 @@ export class WorkOrchestrator {
             waits: this.workStore.listDagWaits(workItemId),
             lateResults: this.workStore.listDagLateResults(workItemId),
             decisions: this.workStore.listDagDecisions(workItemId),
-            completion: this.workStore.evaluateDagCompletion(workItemId),
+            completion: this.workStore.evaluateDagCompletion(workItemId, dagContext ?? undefined),
           }
         : null;
     const gate: CompletionGateResult = dag
@@ -2889,7 +3007,7 @@ export class WorkOrchestrator {
       turns,
       workspace,
       verification: {
-        requiredEvidence: this.workStore.getEffectiveRequiredEvidence(workItemId),
+        requiredEvidence: this.workStore.getEffectiveRequiredEvidence(workItemId, dagContext ?? undefined),
         requiredSteps: currentTask?.validationSnapshot ?? work.policyContextSeed.verificationSteps ?? [],
         results: verificationResults,
         passed: verificationResults.filter((item) => item.status === "passed").length,

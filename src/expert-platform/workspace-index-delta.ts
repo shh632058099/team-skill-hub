@@ -6,6 +6,7 @@ import type { RemoteCommandTransport } from "./remote-command-transport.js";
 export async function captureRawWorkspaceIndex(
   transport: RemoteCommandTransport,
   repositoryRoot: string,
+  expectedDigest?: string,
 ): Promise<Buffer> {
   const result = await transport.exec({
     cwd: repositoryRoot,
@@ -13,7 +14,7 @@ export async function captureRawWorkspaceIndex(
     timeoutMs: 30000,
     maxStdoutBytes: 24_000_000,
     maxStderrBytes: 65_536,
-    env: { GIT_OPTIONAL_LOCKS: "0" },
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
   });
   const encoded = result.stdout;
   if (result.exitCode !== 0 || result.timedOut || result.cancelled || encoded.length > 24_000_000 ||
@@ -30,6 +31,9 @@ export async function captureRawWorkspaceIndex(
     return timingSafeEqual(actual, bytes.subarray(-length));
   });
   if (!checksumValid) throw new Error("WORKSPACE_RAW_INDEX_CAPTURE_FAILED");
+  if (expectedDigest !== undefined && (!/^[a-f0-9]{64}$/i.test(expectedDigest) || createHash("sha256").update(bytes).digest("hex") !== expectedDigest.toLowerCase())) {
+    throw new Error("WORKSPACE_BASELINE_INDEX_DRIFT");
+  }
   return bytes;
 }
 
@@ -44,7 +48,7 @@ export async function captureWorkspaceIndex(
     timeoutMs: 30000,
     maxStdoutBytes: 24_000_000,
     maxStderrBytes: 65_536,
-    env: { GIT_OPTIONAL_LOCKS: "0" },
+    env: { GIT_OPTIONAL_LOCKS: "0", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" },
   });
   const encoded = result.stdout;
   if (

@@ -214,6 +214,7 @@ function taskBelongsToExecution(tasks: ExpertTaskStore, context: WorkDagExecutio
 }
 
 function taskTerminalResult(
+  workStore: WorkOrchestrationStore,
   tasks: ExpertTaskStore,
   context: WorkDagExecutionContext,
   onSucceeded: (task: TaskRecord) => DagNodeResult,
@@ -234,12 +235,28 @@ function taskTerminalResult(
     }
     return { status: "failed", summary: rawReason };
   }
+  const alreadyKnownWorkspaceRevision =
+    task.workspaceChangeSummary !== null &&
+    (`workspace:${task.workspaceChangeSummary.contentRevision}` === context.execution.subjectRevision ||
+      (task.workspaceKey !== null &&
+        workStore
+          .listAttempts(context.work.workItemId)
+          .flatMap((attempt) =>
+            tasks.listByWorkAttempt(attempt.workAttemptId, context.work.principalId, context.work.scope),
+          )
+          .some(
+            (prior) =>
+              prior.taskId !== task.taskId &&
+              prior.status === "succeeded" &&
+              prior.workspaceKey === task.workspaceKey &&
+              prior.workspaceChangeSummary?.contentRevision === task.workspaceChangeSummary!.contentRevision,
+          )));
   if (
     context.node.kind === "agent" &&
     !context.node.mutates &&
     task.executionWorkspaceAccess === "read-only" &&
     task.workspaceChangeSummary &&
-    `workspace:${task.workspaceChangeSummary.contentRevision}` !== context.execution.subjectRevision &&
+    !alreadyKnownWorkspaceRevision &&
     (task.workspaceChangeSummary.diffStat.filesChanged > 0 ||
       task.workspaceChangeSummary.changedFiles.length > 0 ||
       task.workspaceChangeSummary.addedFiles.length > 0 ||
@@ -685,8 +702,14 @@ class ExpertTaskDagAdapterBase {
       currentAttempt: WorkAttemptRecord,
       currentResolved: ResolvedDispatch,
     ): WorkspaceRecord | null => {
+      const attemptsDesc = [...this.workStore.listAttempts(context.work.workItemId)].reverse();
+      const effectiveAuth =
+        currentResolved.workspaceAuthorization ??
+        attemptsDesc
+          .map((c) => (c.dispatchBinding as ResolvedDispatch | null)?.workspaceAuthorization)
+          .find((auth) => Boolean(auth?.repositories?.length));
       if (
-        !currentResolved.workspaceAuthorization?.repositories.some(
+        !effectiveAuth?.repositories.some(
           (entry) => entry.repository.id === currentResolved.repositoryId,
         )
       ) {
@@ -696,11 +719,11 @@ class ExpertTaskDagAdapterBase {
         const direct = this.workStore.getWorkspace(currentAttempt.workspaceId);
         if (direct && direct.state !== "removed" && direct.state !== "failed") return direct;
       }
-      for (const candidate of [...this.workStore.listAttempts(context.work.workItemId)].reverse()) {
+      for (const candidate of attemptsDesc) {
         if (candidate.workAttemptId === currentAttempt.workAttemptId || !candidate.workspaceId) continue;
         const ws = this.workStore.getWorkspace(candidate.workspaceId);
         if (!ws || ws.state === "removed" || ws.state === "failed") continue;
-        if (ws.resourceKey === "workspace" || ws.repositoryId === currentResolved.workspaceAuthorization.repositories[0]?.repository.id) {
+        if (ws.resourceKey === "workspace" || ws.repositoryId === effectiveAuth.repositories[0]?.repository.id) {
           return ws;
         }
       }
@@ -799,8 +822,14 @@ class ExpertTaskDagAdapterBase {
   ): TaskRecord {
     const resource = repositoryResource(context);
     const sharedMultiRepoWorkspace = (() => {
+      const attemptsDesc = [...this.workStore.listAttempts(context.work.workItemId)].reverse();
+      const effectiveAuth =
+        resolved.workspaceAuthorization ??
+        attemptsDesc
+          .map((c) => (c.dispatchBinding as ResolvedDispatch | null)?.workspaceAuthorization)
+          .find((auth) => Boolean(auth?.repositories?.length));
       if (
-        !resolved.workspaceAuthorization?.repositories.some(
+        !effectiveAuth?.repositories.some(
           (entry) => entry.repository.id === resolved.repositoryId,
         )
       ) {
@@ -810,11 +839,11 @@ class ExpertTaskDagAdapterBase {
         const direct = this.workStore.getWorkspace(attempt.workspaceId);
         if (direct && direct.state !== "removed" && direct.state !== "failed") return direct;
       }
-      for (const candidate of [...this.workStore.listAttempts(context.work.workItemId)].reverse()) {
+      for (const candidate of attemptsDesc) {
         if (candidate.workAttemptId === attempt.workAttemptId || !candidate.workspaceId) continue;
         const ws = this.workStore.getWorkspace(candidate.workspaceId);
         if (!ws || ws.state === "removed" || ws.state === "failed") continue;
-        if (ws.resourceKey === "workspace" || ws.repositoryId === resolved.workspaceAuthorization.repositories[0]?.repository.id) {
+        if (ws.resourceKey === "workspace" || ws.repositoryId === effectiveAuth.repositories[0]?.repository.id) {
           return ws;
         }
       }
@@ -1094,7 +1123,7 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
       await this.execute(context);
       return null;
     }
-    return taskTerminalResult(this.tasks, context, (task) => {
+    return taskTerminalResult(this.workStore, this.tasks, context, (task) => {
       const subject = taskSubject(task);
       const priorRuntime = this.workStore.getDagContext(context.work.workItemId);
       const priorSubject = subjectForResource(priorRuntime, context.node.resource);
@@ -1295,7 +1324,7 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
       await this.execute(context);
       return null;
     }
-    return taskTerminalResult(this.tasks, context, (task) => {
+    return taskTerminalResult(this.workStore, this.tasks, context, (task) => {
       const reportedSubject = task.verificationResults.find((result) =>
         Boolean(result.subjectRevision),
       )?.subjectRevision;
