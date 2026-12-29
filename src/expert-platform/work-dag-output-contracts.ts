@@ -338,6 +338,13 @@ export function createWorkDagOutputContractSnapshot(
     consumers: PREDICATE,
     maySatisfyRequirement: true,
   });
+  addNodeFact(facts, "workspace.changed_repositories", [...agents, ...reviewers, ...verifiers], primaryResource, {
+    valueType: "string",
+    scope: "resource",
+    validity: RESOURCE_STATE,
+    consumers: PREDICATE,
+    maySatisfyRequirement: false,
+  });
   addNodeFact(facts, "verification.completed", verifiers, primaryResource, {
     valueType: "boolean",
     scope: "execution",

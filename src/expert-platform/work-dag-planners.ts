@@ -166,6 +166,7 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
     }
 
     const evidenceTypes = new Set<string>();
+    const evidenceByResource = new Map<string, Set<string>>();
     let needsReview = false;
     let needsPublication = false;
     let needsChangeRequest = false;
@@ -179,9 +180,17 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
       const state = obligationState(obligation, input.runtime, executions);
       const predicate = state === "unresolved_condition" ? obligation.condition : obligation.satisfaction;
       switch (predicate.kind) {
-        case "evidence":
+        case "evidence": {
           evidenceTypes.add(predicate.type);
+          const res = obligation.resource ?? "workspace";
+          let resSet = evidenceByResource.get(res);
+          if (!resSet) {
+            resSet = new Set<string>();
+            evidenceByResource.set(res, resSet);
+          }
+          resSet.add(predicate.type);
           break;
+        }
         case "fact":
           switch (predicate.key) {
             case "attempt.latest_succeeded":
@@ -236,6 +245,10 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
 
     const needsExpertResult = evidenceTypes.delete("expert_result");
     evidenceTypes.delete("publication");
+    for (const resSet of evidenceByResource.values()) {
+      resSet.delete("expert_result");
+      resSet.delete("publication");
+    }
     const needsAgent = forcedRepair || needsExpertResult || needsOpenWorldAgent;
 
     if (needsAgent) {
@@ -267,8 +280,23 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
       return { nodes, edges };
     }
 
-    for (const evidenceType of [...evidenceTypes].sort()) {
-      add("verification", evidenceType);
+    const nonEmptyEvidenceResources = [...evidenceByResource.entries()]
+      .filter(([, set]) => set.size > 0)
+      .sort(([a], [b]) => a.localeCompare(b));
+    const hasRepoSpecificEvidence = nonEmptyEvidenceResources.some(([res]) => res.startsWith("repo:"));
+    if (hasRepoSpecificEvidence) {
+      for (const [res, set] of nonEmptyEvidenceResources) {
+        for (const evidenceType of [...set].sort()) {
+          add("verification", evidenceType, {
+            resource: res,
+            subject: subjectForResource(input.runtime, res),
+          });
+        }
+      }
+    } else {
+      for (const evidenceType of [...evidenceTypes].sort()) {
+        add("verification", evidenceType);
+      }
     }
 
     if (needsReview) {
@@ -337,7 +365,6 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
 
         for (let idx = 0; idx < deliveryResources.length; idx += 1) {
           const repoResource = deliveryResources[idx]!;
-          const prep = prepareNodes[idx]!;
           const repoSubject = subjectForResource(input.runtime, repoResource) ?? input.runtime.subject;
           const pushNode: DagNode = {
             id: "publication:r" + revision + ":" + ++sequence,
@@ -349,7 +376,11 @@ export class WorkDagSeedPlanner implements WorkDagPlanner {
             requirements: [],
           };
           nodes.push(pushNode);
-          edges.push({ from: approvalNode ? approvalNode.id : prep.id, to: pushNode.id });
+          if (approvalNode) {
+            edges.push({ from: approvalNode.id, to: pushNode.id });
+          } else {
+            for (const prep of prepareNodes) edges.push({ from: prep.id, to: pushNode.id });
+          }
           pushNodes.push(pushNode);
         }
       }

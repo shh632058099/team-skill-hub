@@ -42,6 +42,8 @@ export interface ExpertWorkerRuntimeConfig {
   multiRepoWorkspacePath?: string;
   multiRepoBuildDirs?: string[];
   multiRepoNestedRepoPaths?: string[];
+  physicalLeaseDbPath?: string;
+  checkpointDbPath?: string;
 }
 
 function parseMcpCredentialFiles(raw: string | undefined): Record<string, string> {
@@ -291,5 +293,7 @@ export function parseExpertWorkerConfig(env: Record<string, string | undefined>)
             .filter(Boolean),
         }
       : {}),
+    ...(env.EXPERT_PHYSICAL_LEASE_DB?.trim() ? { physicalLeaseDbPath: env.EXPERT_PHYSICAL_LEASE_DB.trim() } : {}),
+    ...(env.EXPERT_CHECKPOINT_DB?.trim() ? { checkpointDbPath: env.EXPERT_CHECKPOINT_DB.trim() } : {}),
   };
 }

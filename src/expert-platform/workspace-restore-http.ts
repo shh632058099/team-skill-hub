@@ -1,5 +1,10 @@
+import { execFileSync } from "node:child_process";
+import path from "node:path";
 import type { WorkspaceCheckpointStore } from "./workspace-checkpoint-store.js";
-import type { WorkspaceRecoveryArtifactStore } from "./workspace-recovery-artifact-store.js";
+import type {
+  WorkspaceRecoveryArtifactStore,
+  WorkspaceRecoveryEntryInput,
+} from "./workspace-recovery-artifact-store.js";
 import {
   applyWorkspaceRestore,
   previewWorkspaceRestore,
@@ -24,9 +29,42 @@ export interface WorkspaceRestoreHttpContext {
 
 const RESTORE_NOTICE = "恢复仅影响当前工作区现场，远端分支、提交和 MR 保持不变。";
 
+function loadBaselineEntryFromGitCommit(
+  workspaceRoot: string,
+  repositoryPath: string,
+  baseCommit: string,
+  relativePath: string,
+): WorkspaceRecoveryEntryInput {
+  const repoRoot = repositoryPath === "." ? workspaceRoot : path.posix.join(workspaceRoot, repositoryPath);
+  const pathBytes = Buffer.from(relativePath, "utf8");
+  const lsOut = execFileSync(
+    "git",
+    ["-c", "safe.directory=*", "ls-tree", "-z", baseCommit, "--", relativePath],
+    { cwd: repoRoot, encoding: "buffer" },
+  );
+  if (lsOut.length === 0) {
+    // Path did not exist at baseline commit -> newly added file by task; restore deletes it.
+    return { pathBytes, baselineState: "absent" };
+  }
+  const firstEntry = lsOut.toString("utf8").split("\0")[0] ?? "";
+  const modeStr = firstEntry.split(" ")[0] ?? "";
+  const blob = execFileSync(
+    "git",
+    ["-c", "safe.directory=*", "show", `${baseCommit}:${relativePath}`],
+    { cwd: repoRoot, encoding: "buffer" },
+  );
+  if (modeStr === "120000") {
+    return { pathBytes, baselineState: "present", type: "symlink", mode: 0o120000, linkTargetBytes: blob };
+  }
+  const mode = modeStr === "100755" ? 0o100755 : 0o100644;
+  return { pathBytes, baselineState: "present", type: "file", mode, content: blob };
+}
+
 /**
  * Load verified baseline recovery entries from WorkspaceRecoveryArtifactStore and pair them
  * with the attempt's last trusted taskEnd fingerprints from WorkspaceCheckpointStore (spec §5.2).
+ * Covers BOTH pre-existing dirty baseline entries AND originally-clean tracked or newly-added
+ * files modified during the task (reconstructed from the frozen baseline Git commit).
  * Fails closed with WORKSPACE_RESTORE_MANUAL_REVIEW_REQUIRED if no trusted checkpoint exists.
  */
 export function loadRestoreItemsFromStores(
@@ -46,8 +84,10 @@ export function loadRestoreItemsFromStores(
     if (!repoCheckpoint) {
       throw new Error("WORKSPACE_RESTORE_MANUAL_REVIEW_REQUIRED");
     }
+    const seenPaths = new Set<string>();
     for (const entry of repo.entries) {
       const relativePath = entry.pathBytes.toString("utf8");
+      seenPaths.add(relativePath);
       const taskEnd = repoCheckpoint.paths[relativePath];
       if (!taskEnd) {
         throw new Error("WORKSPACE_RESTORE_MANUAL_REVIEW_REQUIRED");
@@ -57,6 +97,27 @@ export function loadRestoreItemsFromStores(
         repositoryPath: repo.repositoryPath,
         relativePath,
         baseline: entry,
+        taskEnd,
+      });
+    }
+    for (const [relativePath, taskEnd] of Object.entries(repoCheckpoint.paths)) {
+      if (seenPaths.has(relativePath)) continue;
+      let baseline: WorkspaceRecoveryEntryInput;
+      try {
+        baseline = loadBaselineEntryFromGitCommit(
+          artifact.physicalWorkspaceId,
+          repo.repositoryPath,
+          repo.baseCommit,
+          relativePath,
+        );
+      } catch {
+        throw new Error("WORKSPACE_RESTORE_MANUAL_REVIEW_REQUIRED");
+      }
+      items.push({
+        repositoryId: repo.repositoryId,
+        repositoryPath: repo.repositoryPath,
+        relativePath,
+        baseline,
         taskEnd,
       });
     }

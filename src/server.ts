@@ -356,6 +356,7 @@ export async function startServer(
       publications,
       changeRequests,
       deliveryBatches,
+      { get: (workAttemptId) => restoreRecordStore.get(workAttemptId) },
     );
     mcpExpertRuntime = {
       expertTaskStore: tasks,

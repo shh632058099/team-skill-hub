@@ -58,6 +58,7 @@ export interface SshTargetConfig {
   host: string;
   port: number;
   user: string;
+  roleUsers?: Partial<Record<"developer" | "build" | "test" | "reviewer" | "publisher", string>>;
   privateKeyPath: string;
   knownHostsPath: string;
   workspacePath: string;

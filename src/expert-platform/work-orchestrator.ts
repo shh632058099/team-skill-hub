@@ -414,6 +414,7 @@ export class WorkOrchestrator {
     private readonly publications?: WorkPublicationStore,
     private readonly changeRequests?: WorkChangeRequestStore,
     private readonly deliveryBatches?: WorkspaceDeliveryBatchStore,
+    private readonly restoreRecords?: { get: (workAttemptId: string) => { status: string } | null },
   ) {}
 
   freezeDeliveryBatch(batch: Omit<FrozenDeliveryBatch, "batchId">): FrozenDeliveryBatch {
@@ -1327,29 +1328,87 @@ export class WorkOrchestrator {
       // Multi-repository publication requires a frozen delivery batch bound to
       // this exact attempt, composite subject revision, and expected repository member.
       if (multiRepoAuth) {
+        const reviewedTaskForBatch = this.tasks
+          .listByWorkAttempt(attempt.workAttemptId, principalId, scope)
+          .filter(
+            (candidate) =>
+              candidate.executionKind === "agent" &&
+              candidate.status === "succeeded" &&
+              candidate.workspaceChangeSummary !== null &&
+              "workspace:" + candidate.workspaceChangeSummary.contentRevision === subjectRevision,
+          )
+          .at(-1);
+        const nonRootRepoPrefixes = multiRepoAuth.repositories
+          .map((r) => r.repositoryPath)
+          .filter((p) => p !== ".")
+          .map((p) => `${p.replace(/\/+$/, "")}/`);
+        const repoOwnsChangedPath = (repoPath: string, changedPath: string): boolean => {
+          if (repoPath === ".") {
+            return !nonRootRepoPrefixes.some((prefix) => changedPath.startsWith(prefix));
+          }
+          const prefix = `${repoPath.replace(/\/+$/, "")}/`;
+          if (!changedPath.startsWith(prefix)) return false;
+          // Exclude deeper nested authorized repositories if any
+          return !nonRootRepoPrefixes.some(
+            (other) => other !== prefix && other.startsWith(prefix) && changedPath.startsWith(other),
+          );
+        };
+        const allReviewedChangedPaths = reviewedTaskForBatch?.workspaceChangeSummary
+          ? [
+              ...reviewedTaskForBatch.workspaceChangeSummary.changedFiles,
+              ...reviewedTaskForBatch.workspaceChangeSummary.addedFiles,
+              ...reviewedTaskForBatch.workspaceChangeSummary.deletedFiles,
+            ]
+          : [];
+        const reviewedChangedRepoIds = multiRepoAuth.repositories
+          .filter((entry) => allReviewedChangedPaths.some((p) => repoOwnsChangedPath(entry.repositoryPath, p)))
+          .map((entry) => entry.repository.id);
+
         if (attempt.sequence > 1 && this.deliveryBatches && target.repositoryId) {
           const priorAttempt = attempts
             .filter((candidate) => candidate.sequence < attempt.sequence)
             .sort((a, b) => b.sequence - a.sequence)[0];
           const priorBatch = priorAttempt ? this.deliveryBatches.get(priorAttempt.workAttemptId) : null;
-          if (priorBatch) {
-            const priorPubs = this.publications.listPublications(workItemId).filter((p) => p.workAttemptId === priorAttempt!.workAttemptId);
-            const priorCrs = this.changeRequests?.listForWork(workItemId).filter((c) => c.workAttemptId === priorAttempt!.workAttemptId) ?? [];
+          if (priorBatch && priorAttempt) {
+            const priorPubs = this.publications
+              .listPublications(workItemId)
+              .filter((p) => p.workAttemptId === priorAttempt.workAttemptId);
+            const priorCrs =
+              this.changeRequests
+                ?.listForWork(workItemId)
+                .filter((c) => c.workAttemptId === priorAttempt.workAttemptId) ?? [];
             const priorDeliveredRepos = priorBatch.members
               .filter((m) => {
                 const pub = priorPubs.find((p) => p.repositoryId === m.repositoryId && p.state === "pushed");
-                const cr = pub ? priorCrs.find((c) => c.publicationId === pub.publicationId && c.state === "created") : undefined;
+                const cr = pub
+                  ? priorCrs.find((c) => c.publicationId === pub.publicationId && c.state === "created")
+                  : undefined;
                 return Boolean(pub && cr);
               })
               .map((m) => m.repositoryId);
+            const priorRestoreRecord = this.restoreRecords?.get(priorAttempt.workAttemptId) ?? null;
+            const previousAttemptRestoreState =
+              priorRestoreRecord === null
+                ? "recovery_missing"
+                : priorRestoreRecord.status === "restored"
+                  ? "restored"
+                  : priorRestoreRecord.status === "manual_review_required"
+                    ? "external_drift"
+                    : "pending";
             const redeliveryPlan = this.checkCrossAttemptRedelivery({
               previousBatch: priorBatch,
               deliveredRepositoryIds: priorDeliveredRepos,
-              previousAttemptRestoreState: "restored",
-              newAttemptDeltaRepositoryIds: [target.repositoryId],
+              previousAttemptRestoreState,
+              newAttemptDeltaRepositoryIds:
+                reviewedChangedRepoIds.length > 0 ? reviewedChangedRepoIds : [target.repositoryId],
             });
             if (!redeliveryPlan.canStartNewBaseline) {
               throw new Error("REDELIVERY_RESTORE_CONFIRMATION_REQUIRED");
+            }
+            if (redeliveryPlan.unaccountedRepositoryIds.length > 0) {
+              throw new Error(
+                `REDELIVERY_UNDELIVERED_REPO_UNACCOUNTED:${redeliveryPlan.unaccountedRepositoryIds.join(",")}`,
+              );
             }
           }
         }
@@ -1361,53 +1420,27 @@ export class WorkOrchestrator {
           const reviewedLegacy = this.workStore
             .listReviewDecisions(workItemId)
             .some((r) => r.decision === "accepted" && r.subjectRevision === subjectRevision);
-          const reviewedTask = this.tasks
-            .listByWorkAttempt(attempt.workAttemptId, principalId, scope)
-            .filter(
-              (candidate) =>
-                candidate.executionKind === "agent" &&
-                candidate.status === "succeeded" &&
-                candidate.workspaceChangeSummary !== null &&
-                "workspace:" + candidate.workspaceChangeSummary.contentRevision === subjectRevision,
-            )
-            .at(-1);
+          const reviewedTask = reviewedTaskForBatch;
           if ((reviewedDag || reviewedLegacy) && reviewedTask?.workspaceChangeSummary) {
             const freeze = attempt.workspaceId
               ? this.workStore.getWorkspaceBaseFreeze(this.workStore.getWorkspace(attempt.workspaceId).workspaceKey)
               : null;
-            const currentDagRev =
-              work.orchestrationEngine === "dynamic-dag" && work.currentDagRevision > 0
-                ? this.workStore.getDagRevision(workItemId, work.currentDagRevision)
-                : null;
-            const plannedPubRepoIds = new Set<string>(
-              (currentDagRev?.graph.nodes ?? [])
-                .filter((node) => node.kind === "publication")
-                .map((node) =>
-                  node.resource?.startsWith("repo:")
-                    ? node.resource.slice("repo:".length)
-                    : (work.repositoryId ?? target.repositoryId),
-                )
-                .filter((id): id is string => Boolean(id)),
-            );
+            // Spec §4.2.1: Derive frozen delivery batch members strictly from reviewed non-empty per-repo net delta,
+            // never trusting DAG publication nodes alone (if DAG omitted a changed repo B, B must still be required).
             const changedMembers = multiRepoAuth.repositories
-              .filter((entry) => {
-                if (plannedPubRepoIds.size > 0) {
-                  return plannedPubRepoIds.has(entry.repository.id);
-                }
-                const relPrefix = entry.repositoryPath === "." ? "" : `${entry.repositoryPath}/`;
-                const allChanged = [
-                  ...reviewedTask.workspaceChangeSummary!.changedFiles,
-                  ...reviewedTask.workspaceChangeSummary!.addedFiles,
-                  ...reviewedTask.workspaceChangeSummary!.deletedFiles,
-                ];
-                return (
-                  entry.repository.id === target.repositoryId ||
-                  allChanged.some((p) => (relPrefix ? p.startsWith(relPrefix) : true))
-                );
-              })
+              .filter((entry) => allReviewedChangedPaths.some((p) => repoOwnsChangedPath(entry.repositoryPath, p)))
               .map((entry) => {
                 const frozenRepo = freeze?.repositories?.find(
                   (r) => r.repositoryId === entry.repository.id || r.baseline?.repositoryPath === entry.repositoryPath,
+                );
+                const repoChanged = reviewedTask.workspaceChangeSummary!.changedFiles.filter((p) =>
+                  repoOwnsChangedPath(entry.repositoryPath, p),
+                );
+                const repoAdded = reviewedTask.workspaceChangeSummary!.addedFiles.filter((p) =>
+                  repoOwnsChangedPath(entry.repositoryPath, p),
+                );
+                const repoDeleted = reviewedTask.workspaceChangeSummary!.deletedFiles.filter((p) =>
+                  repoOwnsChangedPath(entry.repositoryPath, p),
                 );
                 return {
                   repositoryId: entry.repository.id,
@@ -1418,6 +1451,13 @@ export class WorkOrchestrator {
                   changeSummary: {
                     ...reviewedTask.workspaceChangeSummary!,
                     baseCommit: frozenRepo?.baseline?.baseCommit ?? reviewedTask.workspaceChangeSummary!.baseCommit,
+                    changedFiles: repoChanged,
+                    addedFiles: repoAdded,
+                    deletedFiles: repoDeleted,
+                    diffStat: {
+                      ...reviewedTask.workspaceChangeSummary!.diffStat,
+                      filesChanged: repoChanged.length + repoAdded.length + repoDeleted.length,
+                    },
                   },
                 };
               });

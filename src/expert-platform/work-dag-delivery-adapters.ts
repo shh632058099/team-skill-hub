@@ -183,12 +183,40 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
       target.subjectRevision ?? "missing",
     ].join(":");
   }
+  private allBatchMembersPrepared(workItemId: string, publication: WorkPublicationRecord): boolean {
+    if (!this.deliveryBatches) return true;
+    const batch = this.deliveryBatches.get(publication.workAttemptId);
+    if (!batch) return true;
+    if (batch.subjectRevision !== publication.sourceSubjectRevision) return false;
+    const pubs = this.publications.listPublications(workItemId);
+    return batch.members.every((member) => {
+      const memberPub = pubs.find(
+        (item) =>
+          item.workAttemptId === batch.workAttemptId &&
+          item.repositoryId === member.repositoryId &&
+          item.sourceSubjectRevision === batch.subjectRevision,
+      );
+      return Boolean(
+        memberPub &&
+          memberPub.commitSha &&
+          (memberPub.state === "prepared" ||
+            memberPub.state === "approved" ||
+            memberPub.state === "pushing" ||
+            memberPub.state === "pushed"),
+      );
+    });
+  }
+
   private maybeApprovePush(
     context: WorkDagExecutionContext,
     publication: WorkPublicationRecord,
     now: number,
   ): WorkPublicationRecord | DagNodeResult {
     if (publication.state !== "prepared") return publication;
+    // Spec §4.2.1: Do not approve/start push for any member until ALL frozen batch members have been prepared and verified.
+    if (!this.allBatchMembersPrepared(context.work.workItemId, publication)) {
+      return publication;
+    }
     const publicationApprovalKey = approvalRequirementFactKey("publish_work_branch", "publication_artifact");
     const publicationApprovalRequired = this.store
       .getEffectiveDagObligations(context.work.workItemId)
@@ -308,20 +336,21 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
     if (publication.state !== "pushed" || !publication.commitSha || !publication.artifactRef) return null;
     const subject = "publication:" + publication.publicationId + ":" + publication.commitSha;
     const batch = this.deliveryBatches?.get(publication.workAttemptId) ?? null;
-    const allBatchPushed =
-      !batch ||
-      batch.subjectRevision !== publication.sourceSubjectRevision ||
-      batch.members.every((member) => {
-        const pub = this.publications
-          .listPublications(context.work.workItemId)
-          .find(
-            (item) =>
-              item.workAttemptId === batch.workAttemptId &&
-              item.repositoryId === member.repositoryId &&
-              item.sourceSubjectRevision === batch.subjectRevision,
-          );
-        return Boolean(pub && pub.state === "pushed" && pub.commitSha);
-      });
+    // Spec §4.2.1: Fail closed if frozen batch exists and subjectRevision mismatches; require ALL members pushed.
+    const allBatchPushed = !batch
+      ? true
+      : batch.subjectRevision === publication.sourceSubjectRevision &&
+        batch.members.every((member) => {
+          const pub = this.publications
+            .listPublications(context.work.workItemId)
+            .find(
+              (item) =>
+                item.workAttemptId === batch.workAttemptId &&
+                item.repositoryId === member.repositoryId &&
+                item.sourceSubjectRevision === batch.subjectRevision,
+            );
+          return Boolean(pub && pub.state === "pushed" && pub.commitSha);
+        });
     return {
       status: "succeeded",
       summary: "Publication pushed",
@@ -406,7 +435,9 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
     const facts: Array<{ key: string; value: boolean }> = [];
     if (this.deliveryBatches) {
       const batch = this.deliveryBatches.get(publication.workAttemptId);
-      if (batch && batch.subjectRevision === publication.sourceSubjectRevision) {
+      if (!batch) {
+        facts.push({ key: "change_request.created", value: true });
+      } else if (batch.subjectRevision === publication.sourceSubjectRevision) {
         const workPubs = this.publications.listPublications(context.work.workItemId);
         const allBatchCreated = batch.members.every((member) => {
           const memberPub = workPubs.find(
@@ -433,9 +464,8 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
             }
           }
         }
-      } else {
-        facts.push({ key: "change_request.created", value: true });
       }
+      // If batch exists with mismatched subjectRevision: fail closed (emit NO change_request.created fact).
     } else {
       facts.push({ key: "change_request.created", value: true });
     }

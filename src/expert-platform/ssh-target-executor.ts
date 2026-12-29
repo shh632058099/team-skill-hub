@@ -632,6 +632,17 @@ export class SshTargetExecutor implements ExecutionBackend {
       .map((item) => validateRelativePath(item));
   }
 
+  async inspectRemotePaths(
+    _binding: WorkspaceExecutionBinding & { kind: "ssh-target" },
+    repoPathOverride: string | undefined,
+    relativePaths: readonly string[],
+  ): Promise<Map<string, { mode: ChangeEntry["mode"]; digest: string; lines: number }>> {
+    const repoRealPath = repoPathOverride
+      ? path.posix.resolve(repoPathOverride)
+      : path.posix.resolve(this.target.workspacePath, this.target.repositoryPath ?? ".");
+    return this.inspectRemoteFilesBatch(repoRealPath, relativePaths);
+  }
+
   private async inspectRemoteFilesBatch(
     repoRealPath: string,
     relativePaths: readonly string[],
@@ -812,9 +823,16 @@ export class SshTargetExecutor implements ExecutionBackend {
       "indices",
       `${req.workspaceKey}-${Date.now()}.idx`,
     );
+    const pubObjDir = path.posix.join(
+      this.target.tmpDir ?? this.target.stateDir,
+      "pub-objects",
+      createHash("sha256").update(`${req.workspaceKey}:${repoRealPath}`).digest("hex").slice(0, 16),
+    );
     const scriptParts = [
       `set -e`,
       `mkdir -p ${shellQuote(path.posix.dirname(tempIndex))}`,
+      `ORIG_OBJ_DIR=$(cd "$(git rev-parse --git-path objects)" && pwd)`,
+      `if [ ! -w "$ORIG_OBJ_DIR" ]; then mkdir -p ${shellQuote(pubObjDir)}; export GIT_ALTERNATE_OBJECT_DIRECTORIES="$ORIG_OBJ_DIR"; export GIT_OBJECT_DIRECTORY=${shellQuote(pubObjDir)}; fi`,
       `export GIT_INDEX_FILE=${shellQuote(tempIndex)}`,
       `trap 'rm -f ${shellQuote(tempIndex)}' EXIT`,
       `git read-tree ${shellQuote(req.baseCommit)}`,
@@ -883,8 +901,14 @@ export class SshTargetExecutor implements ExecutionBackend {
 
     let askpassPath: string | undefined;
     try {
+      const pubObjDir = path.posix.join(
+        this.target.tmpDir ?? this.target.stateDir,
+        "pub-objects",
+        createHash("sha256").update(`${req.workspaceKey}:${repoRealPath}`).digest("hex").slice(0, 16),
+      );
       const env: Record<string, string> = {
         GIT_OPTIONAL_LOCKS: "0",
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: pubObjDir,
         GIT_CONFIG_COUNT: "1",
         GIT_CONFIG_KEY_0: "safe.directory",
         GIT_CONFIG_VALUE_0: "*",
@@ -986,8 +1010,14 @@ export class SshTargetExecutor implements ExecutionBackend {
     } });
     let askpassPath: string | undefined;
     try {
+      const pubObjDir = path.posix.join(
+        this.target.tmpDir ?? this.target.stateDir,
+        "pub-objects",
+        createHash("sha256").update(`${req.workspaceKey}:${repoRealPath}`).digest("hex").slice(0, 16),
+      );
       const env: Record<string, string> = {
         GIT_OPTIONAL_LOCKS: "0",
+        GIT_ALTERNATE_OBJECT_DIRECTORIES: pubObjDir,
         GIT_CONFIG_COUNT: "1",
         GIT_CONFIG_KEY_0: "safe.directory",
         GIT_CONFIG_VALUE_0: "*",

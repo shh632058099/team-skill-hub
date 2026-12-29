@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -146,6 +147,12 @@ test("Docker agent executor uses role-enforced multiRepoIsolation mounts when co
   try {
     const ws = path.join(root, "demo");
     mkdirSync(path.join(ws, "meta-app"), { recursive: true });
+    execFileSync("git", ["init", "-b", "main"], { cwd: ws });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: ws });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: ws });
+    writeFileSync(path.join(ws, "meta-app/app.c"), "int a = 1;\n");
+    execFileSync("git", ["add", "meta-app/app.c"], { cwd: ws });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: ws });
     let capturedArgs: readonly string[] = [];
 
     const execute = createDockerAgentExecutor({
@@ -205,6 +212,7 @@ test("Docker agent executor uses role-enforced multiRepoIsolation mounts when co
 
     const result = await execute(multiRepoClaim, new AbortController().signal);
     assert.equal(typeof result === "string" ? result : result.result, "done");
+    assert.ok(typeof result === "object" && result.workspaceChangeSummary?.contentRevision);
     assert.ok(capturedArgs.includes(`type=bind,src=${ws},dst=/workspace,readonly`));
     assert.ok(capturedArgs.includes(`type=bind,src=${path.join(ws, "meta-app")},dst=/workspace/meta-app`));
   } finally {

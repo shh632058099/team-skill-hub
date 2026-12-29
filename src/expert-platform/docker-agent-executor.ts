@@ -6,13 +6,14 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import type { Claim } from "./task-store.js";
 import type { ExecutionEnvironmentBinding } from "./verification-policy.js";
 import type { ExpertModelConfig } from "./expert-store.js";
@@ -29,6 +30,8 @@ import { parseAgentExecutionResult, requiresAgentOutcomeProtocol } from "./agent
 import { parseClaudeResult, buildClaudeArgs } from "./claude-runtime.js";
 import { buildAgentDockerArgs } from "./agent-container-executor.js";
 import type { MultiRepoDockerMountInput } from "./workspace-role-isolation.js";
+import { assertCompositeSubjectStable, computeWorkspaceSubjectRevision } from "./workspace-subject-revision.js";
+import { validateWorkspaceDelta } from "./workspace-delta-guard.js";
 import { runAgentProcess, type AgentProcessOptions } from "./agent-process.js";
 import { ExecutorFailureError } from "./executor-diagnostic.js";
 import { safeExecutorFailureCode } from "./executor-failure.js";
@@ -79,6 +82,20 @@ export interface DockerAgentExecutorOptions {
   resolveMultiRepoIsolation?: (claim: Claim) => MultiRepoDockerMountInput | undefined;
   physicalLeaseStore?: import("./workspace-physical-lease.js").WorkspacePhysicalLeaseStore;
   workerId?: string;
+  onMultiRepoFreeze?: (input: {
+    claim: Claim;
+    workspacePath: string;
+    repositories: Array<{
+      repositoryId: string;
+      repositoryPath: string;
+      repositoryIdentity: string;
+      baseCommit: string;
+      branch: string;
+      detached: boolean;
+      indexDigest: string;
+      initialSummary: WorkspaceChangeSummary;
+    }>;
+  }) => Promise<void>;
   verificationTmpfsMb?: number;
   maxOutputBytes?: number;
   onStage?: (claim: Claim, stage: string, details?: string) => Promise<void>;
@@ -347,7 +364,8 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
     if (multiRepoIsolation && !existsSync(multiRepoIsolation.workspacePath)) {
       throw new Error("MULTI_REPO_WORKSPACE_NOT_FOUND");
     }
-    const physicalWorkspaceId = multiRepoIsolation ? `docker:${multiRepoIsolation.workspacePath}` : null;
+    const canonicalDockerWorkspace = multiRepoIsolation ? realpathSync(multiRepoIsolation.workspacePath) : null;
+    const physicalWorkspaceId = canonicalDockerWorkspace ? `docker:${canonicalDockerWorkspace}` : null;
     let physicalLeaseFencing: number | null = null;
     if (physicalWorkspaceId && options.physicalLeaseStore) {
       const acquired = options.physicalLeaseStore.acquire({
@@ -359,6 +377,123 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       });
       physicalLeaseFencing = acquired.fencing;
     }
+    const collectDockerMultiRepoState = async () => {
+      if (!multiRepoIsolation || !claim.deploymentSnapshot?.workspaceAuthorization) return null;
+      const authRepos = claim.deploymentSnapshot.workspaceAuthorization.repositories;
+      const changedFiles: string[] = [];
+      const addedFiles: string[] = [];
+      const deletedFiles: string[] = [];
+      let insertions = 0;
+      let deletions = 0;
+      const repoEntries: Array<{
+        repositoryId: string;
+        repositoryPath: string;
+        repositoryIdentity: string;
+        baseCommit: string;
+        branch: string;
+        detached: boolean;
+        indexDigest: string;
+        initialSummary: WorkspaceChangeSummary;
+        summary: WorkspaceChangeSummary;
+      }> = [];
+      const subjectRepos = [];
+      const deltaScopes = [];
+      const prefixPath = (repoPath: string, file: string) =>
+        repoPath === "." ? file : `${repoPath.replace(/\/+$/, "")}/${file}`;
+      for (const authRepo of authRepos) {
+        const repoRoot =
+          authRepo.repositoryPath === "."
+            ? canonicalDockerWorkspace!
+            : path.resolve(canonicalDockerWorkspace!, authRepo.repositoryPath);
+        const baseCommit = execFileSync("git", ["-c", "safe.directory=*", "rev-parse", "HEAD"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+        }).trim();
+        const branchRaw = execFileSync("git", ["-c", "safe.directory=*", "symbolic-ref", "--quiet", "--short", "HEAD"], {
+          cwd: repoRoot,
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        }).trim();
+        const indexDigest = createHash("sha256")
+          .update(
+            execFileSync("git", ["-c", "safe.directory=*", "ls-files", "--stage", "-z"], {
+              cwd: repoRoot,
+              env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+            }),
+          )
+          .digest("hex");
+        const repoSummary = await computeWorkspaceChangeSummary(repoRoot, baseCommit);
+        for (const f of repoSummary.changedFiles) changedFiles.push(prefixPath(authRepo.repositoryPath, f));
+        for (const f of repoSummary.addedFiles) addedFiles.push(prefixPath(authRepo.repositoryPath, f));
+        for (const f of repoSummary.deletedFiles) deletedFiles.push(prefixPath(authRepo.repositoryPath, f));
+        insertions += repoSummary.diffStat.insertions;
+        deletions += repoSummary.diffStat.deletions;
+        repoEntries.push({
+          repositoryId: authRepo.repository.id,
+          repositoryPath: authRepo.repositoryPath,
+          repositoryIdentity: repoRoot,
+          baseCommit,
+          branch: branchRaw || "HEAD",
+          detached: !branchRaw,
+          indexDigest,
+          initialSummary: repoSummary,
+          summary: repoSummary,
+        });
+        subjectRepos.push({
+          repositoryId: authRepo.repository.id,
+          repositoryPath: authRepo.repositoryPath,
+          baseCommit,
+          headCommit: baseCommit,
+          baselineDigest: createHash("sha256").update(JSON.stringify(repoSummary)).digest("hex"),
+          indexDigest,
+          contentRevision: repoSummary.contentRevision,
+        });
+        deltaScopes.push({
+          repositoryId: authRepo.repository.id,
+          editablePaths: authRepo.editablePaths,
+          protectedPaths: [] as string[],
+          changedPaths: [...repoSummary.changedFiles, ...repoSummary.addedFiles, ...repoSummary.deletedFiles],
+          stagedPaths: [] as string[],
+          nestedRepositoryPaths: authRepos
+            .filter(
+              (other) =>
+                other.repositoryPath !== authRepo.repositoryPath &&
+                (authRepo.repositoryPath === "." || other.repositoryPath.startsWith(`${authRepo.repositoryPath}/`)),
+            )
+            .map((other) =>
+              authRepo.repositoryPath === "."
+                ? other.repositoryPath
+                : other.repositoryPath.slice(authRepo.repositoryPath.length + 1),
+            ),
+        });
+      }
+      const sortPaths = (items: string[]) => [...new Set(items)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      const sortedChanged = sortPaths(changedFiles);
+      const sortedAdded = sortPaths(addedFiles);
+      const sortedDeleted = sortPaths(deletedFiles);
+      const compositeSubject = computeWorkspaceSubjectRevision({
+        environmentIdentity: `docker:${canonicalDockerWorkspace}`,
+        verificationConfigRevision: createHash("sha256")
+          .update(JSON.stringify(claim.validationSnapshot ?? []))
+          .digest("hex")
+          .slice(0, 16),
+        repositories: subjectRepos,
+      });
+      const contentRevision = compositeSubject.slice("workspace:".length);
+      const aggregatedSummary: WorkspaceChangeSummary = {
+        baseCommit: (repoEntries[0]?.baseCommit ?? "0".repeat(40)).toLowerCase(),
+        changedFiles: sortedChanged,
+        addedFiles: sortedAdded,
+        deletedFiles: sortedDeleted,
+        diffStat: {
+          filesChanged: sortedChanged.length + sortedAdded.length + sortedDeleted.length,
+          insertions,
+          deletions,
+        },
+        contentRevision,
+      };
+      return { repoEntries, aggregatedSummary, compositeSubject, deltaScopes };
+    };
     try {
     const backend = options.backend ?? "claude";
     if (backend !== "codex" && backend !== "claude") throw new Error("INVALID_EXECUTOR_BACKEND");
@@ -500,6 +635,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
     if (workspaceAccess === "read-write" && !preparedRepository && !multiRepoIsolation) {
       throw new Error("WORKSPACE_WRITE_REPOSITORY_REQUIRED");
     }
+    const dockerMultiRepoInitial = multiRepoIsolation ? await collectDockerMultiRepoState() : null;
     if (preparedRepository && claim.workspaceKey) {
       if (!options.onStage) throw new Error("WORKSPACE_REPORT_UNAVAILABLE");
       await options.onStage(
@@ -515,6 +651,33 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
             : {}),
         }),
       );
+    } else if (dockerMultiRepoInitial && claim.workspaceKey && canonicalDockerWorkspace) {
+      if (!options.onStage) throw new Error("WORKSPACE_REPORT_UNAVAILABLE");
+      await options.onStage(
+        claim,
+        "workspace.ready",
+        JSON.stringify({
+          workspaceKey: claim.workspaceKey,
+          path: canonicalDockerWorkspace,
+          commitSha: dockerMultiRepoInitial.aggregatedSummary.baseCommit,
+          permissionModel: workspacePermissionModel,
+          ...(workspacePermissionModel === "single-uid-v2"
+            ? { ownerUid: workspaceOwnerUid, ownerGid: workspaceOwnerGid }
+            : {}),
+        }),
+      );
+      if (
+        claim.executionKind === "agent" &&
+        workspaceAccess === "read-write" &&
+        !claim.baseCommit &&
+        options.onMultiRepoFreeze
+      ) {
+        await options.onMultiRepoFreeze({
+          claim,
+          workspacePath: canonicalDockerWorkspace,
+          repositories: dockerMultiRepoInitial.repoEntries,
+        });
+      }
     }
     if (executionEnvironment?.revision === 0 && claim.workspaceKey) {
       if (!options.onStage) throw new Error("WORKSPACE_REPORT_UNAVAILABLE");
@@ -535,7 +698,11 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       if ((claim.validationSnapshot?.length ?? 0) === 0) throw new Error("VERIFICATION_POLICY_REQUIRED");
       const workerGroupId = typeof process.getgid === "function" && process.getgid() > 0 ? process.getgid() : 10001;
       let workspaceChangeSummary: WorkspaceChangeSummary | undefined;
-      if (claim.workspaceKey && preparedRepository) {
+      let startCompositeSubject: string | null = null;
+      if (dockerMultiRepoInitial) {
+        workspaceChangeSummary = dockerMultiRepoInitial.aggregatedSummary;
+        startCompositeSubject = dockerMultiRepoInitial.compositeSubject;
+      } else if (claim.workspaceKey && preparedRepository) {
         workspaceChangeSummary = await computeWorkspaceChangeSummary(
           preparedRepository.path,
           preparedRepository.commitSha,
@@ -559,6 +726,15 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           ...(multiRepoIsolation ? { multiRepoIsolation } : {}),
         },
       );
+      if (dockerMultiRepoInitial && startCompositeSubject) {
+        const afterMultiRepo = await collectDockerMultiRepoState();
+        if (!afterMultiRepo) throw new Error("VERIFICATION_SUBJECT_DRIFT");
+        assertCompositeSubjectStable({
+          expectedSubject: startCompositeSubject,
+          startSubject: startCompositeSubject,
+          endSubject: afterMultiRepo.compositeSubject,
+        });
+      }
       const validationPolicyHash = createHash("sha256")
         .update(JSON.stringify(claim.validationSnapshot ?? []))
         .digest("hex")
@@ -573,13 +749,16 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           `image:${inheritedEnvironment.image}`,
         ].join("|");
       const verifierIdentity = `team-skill-hub-worker@1|policy:${validationPolicyHash}`;
-      const fallbackCommit = preparedRepository?.commitSha ?? claim.baseCommit ?? "0".repeat(40);
-      const verificationSubject =
-        workspaceChangeSummary && workspaceChangeSummary.diffStat.filesChanged > 0
+      const fallbackCommit =
+        preparedRepository?.commitSha ??
+        dockerMultiRepoInitial?.aggregatedSummary.baseCommit ??
+        claim.baseCommit ??
+        "0".repeat(40);
+      const verificationSubject = dockerMultiRepoInitial
+        ? dockerMultiRepoInitial.compositeSubject
+        : workspaceChangeSummary && workspaceChangeSummary.diffStat.filesChanged > 0
           ? `workspace:${workspaceChangeSummary.contentRevision}`
-          : preparedRepository
-            ? preparedRepository.commitSha
-            : `workspace:${createHash("sha256").update(`${verificationDir}|${validationPolicyHash}`).digest("hex")}`;
+          : preparedRepository!.commitSha;
       const verificationResults = rawVerification.map((verification) => ({
         ...verification,
         subjectRevision: verificationSubject,
@@ -1082,6 +1261,34 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         }));
       }
       await report("container.completed");
+      if (!preparedRepository && dockerMultiRepoInitial) {
+        const postMultiRepo = await collectDockerMultiRepoState();
+        if (postMultiRepo) {
+          if (workspaceAccess === "read-write") {
+            validateWorkspaceDelta(postMultiRepo.deltaScopes, 500);
+          } else {
+            assertCompositeSubjectStable({
+              expectedSubject: dockerMultiRepoInitial.compositeSubject,
+              startSubject: dockerMultiRepoInitial.compositeSubject,
+              endSubject: postMultiRepo.compositeSubject,
+            });
+          }
+          workspaceChangeSummary = postMultiRepo.aggregatedSummary;
+        }
+        return {
+          result,
+          source: {
+            repositoryUrl: claim.repositoryUrl,
+            repositoryBranch: claim.repositoryBranch,
+            commitSha: dockerMultiRepoInitial.aggregatedSummary.baseCommit,
+          },
+          ...(verificationResults ? { verificationResults } : {}),
+          ...(workspaceChangeSummary ? { workspaceChangeSummary } : {}),
+          ...(runtimeSessionId ? { runtimeSessionId } : {}),
+          ...(executionEnvironment ? { executionEnvironment } : {}),
+          ...(executionOutcome ? { executionOutcome } : {}),
+        };
+      }
       return preparedRepository
         ? {
             result,

@@ -7571,6 +7571,49 @@ export class WorkOrchestrationStore {
         });
       }
 
+      const frozenBatchState = this.evaluateFrozenDeliveryBatchStages(
+        workItemId,
+        work,
+        latestAttempt?.workAttemptId ?? null,
+      );
+      if (frozenBatchState) {
+        const batchSubject =
+          (primaryResource ? resourceSubjects[primaryResource] : null) ?? work.currentSubjectRevision ?? null;
+        for (const [key, value] of [
+          ["publication.succeeded", frozenBatchState.publicationSucceeded],
+          ["change_request.created", frozenBatchState.changeRequestCreated],
+        ] as const) {
+          if (!value) continue;
+          const contract = getFactContract(key, currentOutputSnapshot);
+          if (!contract) continue;
+          facts[key] = true;
+          const existingNonStale = projectedFacts.some(
+            (record) =>
+              record.key === key &&
+              record.value === true &&
+              !record.stale &&
+              canonicalResourceIdentity(record.resource, primaryResource) === primaryResource,
+          );
+          if (!existingNonStale) {
+            projectedFacts.push({
+              factId: "platform-batch:" + (latestAttempt?.workAttemptId ?? workItemId) + ":" + key,
+              key,
+              value: true,
+              subject: batchSubject,
+              resource: primaryResource ?? "workspace",
+              sourceExecutionId: "platform-batch:" + (latestAttempt?.workAttemptId ?? workItemId),
+              contractVersion: currentOutputSnapshot.version,
+              contractDigest: contract.digest,
+              requirementSemanticsDigest: "",
+              relevantPolicyDigest: "",
+              sourceKind: "platform_compatibility",
+              stale: false,
+              createdAt: latestAttempt?.finishedAt ?? latestAttempt?.startedAt ?? work.updatedAt,
+            });
+          }
+        }
+      }
+
       const projectedApprovalKeys = new Set<string>();
       for (const obligation of currentObligations) {
         if (obligation.satisfaction.kind !== "fact") continue;
@@ -9823,21 +9866,33 @@ export class WorkOrchestrationStore {
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'").get(),
     );
     if (!hasBatchTable) return null;
-    const batchRow =
-      (this.db
-        .prepare(
-          "SELECT batch_id, work_attempt_id, subject_revision, members_json FROM workspace_delivery_batches WHERE work_item_id=? AND work_attempt_id=? LIMIT 1",
-        )
-        .get(workItemId, workAttemptId) as
-        | { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string }
-        | undefined) ??
-      (this.db
-        .prepare(
-          "SELECT batch_id, work_attempt_id, subject_revision, members_json FROM workspace_delivery_batches WHERE work_item_id=? ORDER BY rowid DESC LIMIT 1",
-        )
-        .get(workItemId) as
-        | { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string }
-        | undefined);
+    // Spec §4.2.1: Bind strictly to the current attempt's frozen delivery batch.
+    // Only follow an explicit parent_work_attempt_id when a read-only followup attempt has no own batch.
+    let batchRow = this.db
+      .prepare(
+        "SELECT batch_id, work_attempt_id, subject_revision, members_json FROM workspace_delivery_batches WHERE work_item_id=? AND work_attempt_id=? LIMIT 1",
+      )
+      .get(workItemId, workAttemptId) as
+      | { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string }
+      | undefined;
+    if (!batchRow) {
+      const attemptRow = this.db
+        .prepare("SELECT parent_work_attempt_id, reason FROM work_attempts WHERE work_attempt_id=? AND work_item_id=?")
+        .get(workAttemptId, workItemId) as { parent_work_attempt_id: string | null; reason: string } | undefined;
+      // Only follow explicit parent_work_attempt_id for non-rework followup attempts (never human_rework/review_rework).
+      if (
+        attemptRow?.parent_work_attempt_id &&
+        (attemptRow.reason === "initial" || attemptRow.reason === "policy_replan")
+      ) {
+        batchRow = this.db
+          .prepare(
+            "SELECT batch_id, work_attempt_id, subject_revision, members_json FROM workspace_delivery_batches WHERE work_item_id=? AND work_attempt_id=? LIMIT 1",
+          )
+          .get(workItemId, attemptRow.parent_work_attempt_id) as
+          | { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string }
+          | undefined;
+      }
+    }
     if (!batchRow) return null;
     let members: Array<{ repositoryId: string }> = [];
     try {

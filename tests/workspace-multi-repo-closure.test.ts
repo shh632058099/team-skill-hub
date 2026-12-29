@@ -10,6 +10,10 @@ import { WorkChangeRequestStore } from "../src/expert-platform/work-change-reque
 import { WorkspaceDeliveryBatchStore } from "../src/expert-platform/workspace-delivery-batch-store.js";
 import { GitLabChangeRequestExecutor } from "../src/expert-platform/gitlab-change-request-executor.js";
 import { computeWorkspaceChangeSummary } from "../src/expert-platform/workspace-change-summary.js";
+import { WorkspaceRecoveryArtifactStore } from "../src/expert-platform/workspace-recovery-artifact-store.js";
+import { WorkspaceCheckpointStore } from "../src/expert-platform/workspace-checkpoint-store.js";
+import { loadRestoreItemsFromStores } from "../src/expert-platform/workspace-restore-http.js";
+import { applyWorkspaceRestore, inspectFilesystemFingerprint } from "../src/expert-platform/workspace-restore-engine.js";
 
 test("four-stage delivery batch gate enforces all members and sequential stage completion (spec §4.2.3)", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "multi-repo-closure-gate-"));
@@ -361,6 +365,111 @@ test("computeWorkspaceChangeSummary skips nested Git repo and handles regular fi
     assert.deepEqual(summary.changedFiles, ["a.txt"]);
     assert.deepEqual(summary.addedFiles, []);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadRestoreItemsFromStores restores originally-clean modified tracked files and deletes task-added files (spec §5.2)", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "multi-repo-clean-restore-"));
+  const repoDir = path.join(dir, "repo");
+  const artifactRoot = path.join(dir, "artifacts");
+  const cpDb = path.join(dir, "checkpoints.sqlite");
+  mkdirSync(repoDir, { recursive: true });
+  const artifactStore = new WorkspaceRecoveryArtifactStore(artifactRoot);
+  const checkpointStore = new WorkspaceCheckpointStore(cpDb);
+  try {
+    execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    mkdirSync(path.join(repoDir, "meta-app"), { recursive: true });
+    writeFileSync(path.join(repoDir, "meta-app/version.c"), 'const char *v = "baseline";\n');
+    execFileSync("git", ["add", "meta-app/version.c"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "baseline"], { cwd: repoDir });
+    const baseCommit = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+    const indexBytes = execFileSync("git", ["ls-files", "--stage", "-z"], { cwd: repoDir });
+
+    // Freeze with clean baseline (entries = [])
+    const ref = artifactStore.create({
+      physicalWorkspaceId: repoDir,
+      workItemId: "wi-clean-restore",
+      workAttemptId: "wa-clean-restore",
+      workspaceKey: "wk-clean-restore",
+      repositories: [
+        {
+          repositoryId: "demo-app",
+          repositoryPath: ".",
+          baseCommit,
+          branch: "main",
+          detached: false,
+          indexBytes,
+          entries: [],
+        },
+      ],
+    });
+
+    // Task modifies originally-clean tracked file AND adds a brand-new untracked file
+    writeFileSync(path.join(repoDir, "meta-app/version.c"), 'const char *v = "task-edit";\n');
+    writeFileSync(path.join(repoDir, "meta-app/new_file.c"), "int added = 1;\n");
+    const modFp = inspectFilesystemFingerprint(path.join(repoDir, "meta-app/version.c"));
+    const addFp = inspectFilesystemFingerprint(path.join(repoDir, "meta-app/new_file.c"));
+
+    checkpointStore.save({
+      physicalWorkspaceId: repoDir,
+      workAttemptId: "wa-clean-restore",
+      baselineId: baseCommit,
+      fencing: 1,
+      capturedAt: Date.now(),
+      repositories: [
+        {
+          repositoryId: "demo-app",
+          repositoryPath: ".",
+          repositoryIdentity: repoDir,
+          headCommit: baseCommit,
+          branch: "main",
+          detached: false,
+          indexDigest: "0".repeat(64),
+          rawIndexDigest: "0".repeat(64),
+          paths: {
+            "meta-app/version.c": modFp,
+            "meta-app/new_file.c": addFp,
+          },
+        },
+      ],
+    });
+
+    const items = loadRestoreItemsFromStores(artifactStore, checkpointStore, {
+      workAttemptId: "wa-clean-restore",
+      workItemId: "wi-clean-restore",
+      physicalWorkspaceId: repoDir,
+      workspaceKey: "wk-clean-restore",
+      artifactId: ref.artifactId,
+      manifestDigest: ref.manifestDigest,
+      createdAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+      status: "available",
+      updatedAt: Date.now(),
+    });
+    assert.equal(items.length, 2);
+
+    const applied = applyWorkspaceRestore({
+      workspaceRoot: repoDir,
+      items,
+      operator: "admin",
+      isolation: {
+        kind: "fenced-physical-lease",
+        physicalWorkspaceId: repoDir,
+        fencing: 1,
+        assertHeld: () => {},
+      },
+    });
+    assert.equal(applied.restored.length, 2);
+    assert.equal(
+      execFileSync("cat", [path.join(repoDir, "meta-app/version.c")], { encoding: "utf8" }),
+      'const char *v = "baseline";\n',
+    );
+    assert.equal(inspectFilesystemFingerprint(path.join(repoDir, "meta-app/new_file.c")).state, "absent");
+  } finally {
+    checkpointStore.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

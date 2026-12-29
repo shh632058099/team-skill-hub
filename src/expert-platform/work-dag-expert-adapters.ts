@@ -1140,7 +1140,14 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
             task.workspaceChangeSummary.changedFiles.length > 0 ||
             task.workspaceChangeSummary.addedFiles.length > 0 ||
             task.workspaceChangeSummary.deletedFiles.length > 0;
-      updateDagSubject(this.workStore, context, subject);
+      const authReposForSubject = task.deploymentSnapshot?.workspaceAuthorization?.repositories ?? [];
+      if (authReposForSubject.length > 1 && !context.node.resource?.startsWith("repo:")) {
+        for (const entry of authReposForSubject) {
+          this.workStore.setDagResourceSubject(context.work.workItemId, `repo:${entry.repository.id}`, subject);
+        }
+      } else {
+        updateDagSubject(this.workStore, context, subject);
+      }
       const structuredOutcome =
         task.structuredSubmission?.kind === "agent_outcome" &&
         task.runId &&
@@ -1192,6 +1199,33 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
           ...(task.executionEnvironment ? { executionEnvironment: task.executionEnvironment } : {}),
         };
       }
+      const changedRepoIds = (() => {
+        if (!task.workspaceChangeSummary) return undefined;
+        const authRepos = task.deploymentSnapshot?.workspaceAuthorization?.repositories ?? [];
+        if (authRepos.length === 0) return undefined;
+        const allChangedPaths = [
+          ...task.workspaceChangeSummary.changedFiles,
+          ...task.workspaceChangeSummary.addedFiles,
+          ...task.workspaceChangeSummary.deletedFiles,
+        ].map((p) => p.replace(/\\/g, "/").replace(/^\.\/+/, ""));
+        if (allChangedPaths.length === 0) return [] as string[];
+        const normalizedRepos = authRepos
+          .map((entry) => ({
+            id: entry.repository.id,
+            prefix: entry.repositoryPath.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, ""),
+          }))
+          .sort((a, b) => (b.prefix === "." ? -1 : b.prefix.length) - (a.prefix === "." ? -1 : a.prefix.length));
+        const matched = new Set<string>();
+        for (const filePath of allChangedPaths) {
+          const owner = normalizedRepos.find((r) =>
+            r.prefix === "." || r.prefix === ""
+              ? true
+              : filePath === r.prefix || filePath.startsWith(`${r.prefix}/`),
+          );
+          if (owner) matched.add(owner.id);
+        }
+        return [...matched].sort();
+      })();
       return {
         status: "succeeded",
         summary: parsedHandoff.summary || "Agent completed",
@@ -1199,6 +1233,9 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
         facts: [
           { key: "agent.completed", value: true },
           ...(workspaceChanged === undefined ? [] : [{ key: "workspace.changed", value: workspaceChanged }]),
+          ...(changedRepoIds && changedRepoIds.length > 0
+            ? [{ key: "workspace.changed_repositories", value: changedRepoIds.join(",") }]
+            : []),
         ],
         evidence: [
           {
@@ -1336,7 +1373,14 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
           ? cleanWorkspace.baseCommit
           : reportedSubject;
       if (subject && context.execution.subjectRevision !== null && subject !== context.execution.subjectRevision) {
+        const authReposForSubject = task.deploymentSnapshot?.workspaceAuthorization?.repositories ?? [];
+      if (authReposForSubject.length > 1 && !context.node.resource?.startsWith("repo:")) {
+        for (const entry of authReposForSubject) {
+          this.workStore.setDagResourceSubject(context.work.workItemId, `repo:${entry.repository.id}`, subject);
+        }
+      } else {
         updateDagSubject(this.workStore, context, subject);
+      }
         return {
           status: "failed",
           summary: "STALE_VERIFICATION_SUBJECT",
