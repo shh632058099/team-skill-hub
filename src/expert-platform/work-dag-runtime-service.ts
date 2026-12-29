@@ -454,7 +454,8 @@ export class WorkDagRuntime {
       (item) =>
         item === "policy:latest_work_attempt_succeeded" ||
         item === "PLAN_DEADLOCK" ||
-        item.startsWith("ACTIVE_WORK_ATTEMPT:"),
+        item.startsWith("ACTIVE_WORK_ATTEMPT:") ||
+        item.startsWith("DELIVERY_BATCH_STAGE_PENDING:"),
     );
   }
 

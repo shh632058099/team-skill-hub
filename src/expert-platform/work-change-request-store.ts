@@ -519,6 +519,22 @@ export class WorkChangeRequestStore {
     }
   }
 
+  listReconcilableUnknown(now = Date.now(), limit = 20): WorkChangeRequestRecord[] {
+    // Transition expired `creating` leases whose HTTP response was lost into reconcilable unknown state (Spec §4.2.2).
+    this.db
+      .prepare(
+        "UPDATE work_change_requests SET state='blocked',last_error_code='CHANGE_REQUEST_OUTCOME_UNKNOWN',operation_lease_until=NULL,operation_claimed_worker_id=NULL,updated_at=? " +
+          "WHERE state='creating' AND operation_lease_until IS NOT NULL AND operation_lease_until<=?",
+      )
+      .run(now, now);
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM work_change_requests WHERE state='blocked' AND last_error_code IN ('CHANGE_REQUEST_OUTCOME_UNKNOWN','WORK_CANCELLED_OUTCOME_UNKNOWN') ORDER BY updated_at ASC LIMIT ?",
+      )
+      .all(Math.max(1, Math.min(100, limit))) as Row[];
+    return rows.map((row) => this.fromRow(row));
+  }
+
   reconcileUnknown(
     changeRequestId: string,
     result: ChangeRequestReconciliationResult,

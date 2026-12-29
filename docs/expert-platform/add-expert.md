@@ -716,7 +716,9 @@ sudo chmod 600 \
 }
 ```
 
-#### 示例 2：多仓库 / Yocto 工程（工程根编译，针对子仓库发布 MR）
+#### 示例 2：大型/Yocto 工程单子仓模式（工程根编译，仅针对单个子仓库发布 MR）
+
+> **注意**：下面的 `repositoryPath` 仅覆盖**单个**子仓库。如果你的工程需要在一个 WorkItem 内同时修改多个 Git 仓库/Layer 并分别创建多个 MR，请不要使用 `repositoryPath`，直接按 **[第 8.6 节（多仓库 / 多 Layer 工程配置）](#86-多仓库--多-layer-工程配置yocto--repo-工作区)** 使用 `editablePaths`。
 
 ```json
 {
@@ -826,7 +828,7 @@ Worker 启动时会先扫描并补清本地恢复日志 `ssh-recovery-records.js
 - **实时活动流**：SSH 远端 Claude 开发与只读评审默认使用 `--output-format stream-json --verbose`，实时向 Hub 上报 `model.started`、`model.active`、`model.output`、`tool.activity`、`model.completed`、`model.usage`。
 - **会话检查点与角色隔离**：仅 `developer` 角色按 `workspaceKey/developer/<taskId>/gen-<N>` 在仓库外白名单保存/恢复会话文件（`0700`/`0600`，排除凭据/配置/历史/符号链接，缺失或不匹配明确报错）；`reviewer` 固定 `--no-session-persistence`，与开发会话完全隔离。
 - **预存脏修改隔离**：`prepareWorkspace` 冻结初始 `initialDirtyDigests`；自动发布时自动排除未触碰的预存脏文件（不夹带进 MR），若任务改动了预存脏文件则以 `PUBLICATION_PREEXISTING_DIRTY_CONFLICT` 阻塞核对。
-- **只读快照校验**：Reviewer 执行前后采集 HEAD、`git write-tree` 与文件内容摘要，即使同名文件或状态不变，只要内容变化就会以 `READ_ONLY_WORKSPACE_MODIFIED` 拒绝发布。
+- **只读快照校验**：Reviewer 执行前后逐仓采集 `HEAD`、`GIT_OPTIONAL_LOCKS=0 git ls-files --stage -z | sha256sum`（不运行会尝试创建 `index.lock` 的 `git write-tree`）与文件内容摘要，同时检查未合并索引；即使同名文件或状态不变，只要内容变化或只读采集异常就会以 `READ_ONLY_WORKSPACE_MODIFIED` / `READ_ONLY_SNAPSHOT_FAILED` 拒绝发布。
 - **双层租约与故障隔离**：所有任务、发布、清理请求与完成回执均校验操作代次 + 目标机租约代次；超时/取消经第二条 SSH 连接核对 `PGID + lstart` 终止远端进程组，无法确认停止时上报 `REMOTE_CANCEL_UNCONFIRMED` 并隔离目标（`quarantined=1`）。
 
 快速验收清单：
@@ -835,6 +837,214 @@ Worker 启动时会先扫描并补清本地恢复日志 `ssh-recovery-records.js
 - [ ] 从真实 GitLab Issue（带触发标签）或 `submit_work` 触发，WorkItem 在 Admin **Work Items** 可见并走完 `agent → build → unit-test → review → publication → MR → completed`。
 - [ ] 任务运行记录中可见实时 `stream-json` 活动事件；开发与评审使用不同的 `runtime_session_id`。
 - [ ] 远端原 `HEAD`、分支、构建目录与预存未触碰脏文件保持不变；无残留 `model.env` / `mcp.json` / `askpass-*.sh`；`work_workspace_cleanup_requests` 记录为 `remove_workspace=0`、`status=succeeded`。
+
+## 8.6 多仓库 / 多 Layer 工程配置（Yocto / `repo` 工作区）
+
+当一个工程包含多个独立 Git 仓库（例如 Android `repo` 管理的 Yocto 工程，含主仓、BSP 子仓、公共 Layer 子仓与只读第三方嵌套仓），且需要在一个 WorkItem 内完成**跨仓修改 → 联合编译/测试 → 共享 Claude Reviewer 评审 → 每个有改动仓库各自创建 MR 并互链 → Issue 回写**时，使用多仓库 Workspace 模式。
+
+### 8.6.1 核心概念与单仓模式的区别
+
+| 维度 | 单仓库模式（`repositoryPath`） | 多仓库模式（`editablePaths` + `workspaceRepositories`） |
+| --- | --- | --- |
+| 目标机配置字段 | `repositoryPath`（单字符串） | `editablePaths`（非空相对路径数组，**与 `repositoryPath` 互斥**） |
+| 物理工作区归属 | SSH 目标不删源码；Docker 默认临时 clone | `ownership = external`、`cleanup_policy = retain`，跳过 clone/checkout，直接复用已有工程树 |
+| 写入边界 | 整个目标仓库可写 | **按角色隔离**：Developer 仅允许写授权 `editablePaths`；其余源码、只读嵌套仓、`.git` 与上层 `.repo` 只读 |
+| 变更与验证版本 | 单仓 commit 或单仓 summary | 跨仓聚合 `workspaceChangeSummary` 与复合 `subjectRevision`（`workspace:<sha256>`）；验证前后与跨步骤均做检查点/漂移校验 |
+| 交付与 MR | 单个仓库 1 个 MR | 联合评审通过后冻结交付批次（`FrozenDeliveryBatch`）；**每个有净增量的仓库各自推分支并建 MR**，零改动仓跳过 |
+| 现场恢复 | 无方案 C 恢复记录 | **方案 C 默认保留现场**；基线冻结时自动上传恢复制品并注册 `WorkspaceRestoreRecord`，用户可在 Admin 预览/恢复 |
+
+### 8.6.2 步骤 1：配置 SSH 目标机清单（`editablePaths`）
+
+在 Worker 主机的 SSH 目标机清单 JSON（例如 `/etc/team-skill-hub-worker/ssh-targets-multi-repo.json`）中，用 **`editablePaths`** 替代 `repositoryPath`：
+
+```json
+{
+  "targets": [
+    {
+      "targetRef": "yocto-demo-ssh-live",
+      "host": "10.0.0.30",
+      "port": 22,
+      "user": "builder",
+      "privateKeyPath": "/etc/team-skill-hub-worker/keys/multi-repo-ssh-01/id_ed25519",
+      "knownHostsPath": "/etc/team-skill-hub-worker/keys/multi-repo-ssh-01/known_hosts",
+      "workspacePath": "/srv/yocto/demo",
+      "editablePaths": ["meta-app", "bsp/meta-board", "meta-common"],
+      "buildDir": "/srv/yocto/demo/build",
+      "stateDir": "/var/tmp/team-skill-hub-ssh-state",
+      "tmpDir": "/var/tmp/team-skill-hub-ssh-state/tmp",
+      "envSetupCommand": "source ./envsetup.sh",
+      "cliPaths": {
+        "claude": "/usr/local/bin/claude"
+      },
+      "allowRoot": false,
+      "commands": {
+        "build": { "argv": ["make", "-B", "all"], "timeoutMs": 600000 },
+        "unitTest": { "argv": ["bash", "tests/check-output.sh"], "timeoutMs": 600000 }
+      }
+    }
+  ]
+}
+```
+
+配置约束：
+
+- `editablePaths` 必须是非空数组，元素均为相对于 `workspacePath` 的规范子目录路径；**禁止**绝对路径、`..`、不存在的目录、符号链接逃逸工作区、或指向 `.git`/`.repo`。
+- `editablePaths` 与 `repositoryPath` **互斥**，同一目标不能同时填写。
+- 平台通过 `realpath` 与 `git rev-parse --show-toplevel` 自动把每个目录归属到对应的 Git 仓库根；父目录授权**不会**渗透到内部独立嵌套仓库（例如未授权的 `vendor/` 只读嵌套仓会被自动识别并排除出父仓 untracked 枚举，不会触发 `UNSUPPORTED_WORKSPACE_CHANGE_TYPE`）。
+- 同一 Git 仓库下多个 Layer 目录会自动合并为同一仓库的可写范围，最终只生成一个 MR。
+
+### 8.6.3 步骤 2：配置目标机 OS 权限隔离（SSH 入口）
+
+在启动任何写任务前，Worker 会执行 `verifySshRoleWriteBoundary` 探测未授权路径是否可写（fail-close）。因此在目标机上需按最小权限规划目录属主（假设 SSH 登录账号为 `builder`）：
+
+1. **只读保护**：`workspacePath` 根目录、未授权源码（如顶层 `Makefile`、`main.c`）、未授权嵌套仓（如 `vendor/`）、各仓库的 `.git` 目录本身及 `HEAD`/`index`/`config`、以及上层 `.repo` 目录均归 `root` 所有且对 `builder` 只读（`a+rX,go-w`）。
+2. **授权可写**：`editablePaths` 指定的业务目录（如 `meta-app/`、`bsp/meta-board/`、`meta-common/`，但保留其 `.git` 只读）以及构建输出目录（如 `build/`）归 `builder` 可写。
+3. **受控发布对象写入**：如需由同一账号执行受控临时索引 `commit-tree` 与推送工作分支，可仅放开目标发布仓库的 `.git/objects` 与 `.git/refs/heads/<branchPrefix>` 写权限，同时保持 `.git` 根、`HEAD`、`index` 与 `config` 只读（只读快照与临时索引均使用 `GIT_CONFIG_COUNT=1 safe.directory=*` 与 `GIT_OPTIONAL_LOCKS=0`）。
+
+### 8.6.4 步骤 3：配置多仓库 Worker 环境变量（SSH / Docker 双入口）
+
+在 Worker 实例环境文件 `/etc/team-skill-hub-worker/workers/<instance>.env` 中开启多仓库与隔离门禁：
+
+```dotenv
+EXPERT_WORKER_ID=multi-repo-ssh-01
+EXPERT_CAPABILITY=multi-repo
+EXPERT_ID=multi-repo-dev
+EXPERT_EXECUTOR_BACKEND=claude
+EXPERT_RUNTIME_PROFILES=claude-readonly,claude-workspace-write
+
+# 1. 多仓库执行与隔离确认开关（两项均需为 true，Worker 才会向 Hub 声明支持 task schema v3）
+EXPERT_WORKER_ENABLE_MULTI_REPO=true
+EXPERT_MULTI_REPO_ISOLATION_ENFORCED=true
+
+# 2. SSH 入口：指向含 editablePaths 的目标机清单
+EXPERT_SSH_TARGETS_FILE=/etc/team-skill-hub-worker/ssh-targets-multi-repo.json
+# 可选：若目标机为 build/reviewer 配置了独立只读 SSH 账号，可开启严格只读探针（同时校验 editablePaths 不可写）
+# EXPERT_SSH_STRICT_READONLY_PROBES=true
+
+# 3. Docker 已有工程入口（仅使用 Docker 直接挂载已有宿主机多仓库工程时配置，跳过单仓 clone/checkout）
+# EXPERT_MULTI_REPO_WORKSPACE_PATH=/srv/yocto/demo
+# EXPERT_MULTI_REPO_BUILD_DIRS=build
+# EXPERT_MULTI_REPO_NESTED_REPOS=vendor/third-party
+
+# 4. 各仓 Git 推送凭据映射（用于工作分支 push；GitLab MR 由 Hub 端 Provider 统一创建）
+GITLAB_MULTI_REPO_TOKEN=通过安全方式配置实际Token
+EXPERT_GIT_CREDENTIALS_JSON='{"gitlab-multi-repo":{"type":"https-token","tokenEnv":"GITLAB_MULTI_REPO_TOKEN"}}'
+```
+
+> **安全门禁说明**：未同时设置 `EXPERT_WORKER_ENABLE_MULTI_REPO=true` 与 `EXPERT_MULTI_REPO_ISOLATION_ENFORCED=true` 时，Worker 仅向 Hub 声明 `supportedTaskSchemaVersions: [1, 2]`，不会领取 v3 多仓库写任务；即使被强制下发也会以 `MULTI_REPO_ISOLATION_UNAVAILABLE` fail-close，绝不会降级为整仓可写。
+>
+> 启用多仓库后，Worker 会在实例本地 `worker-state/` 目录自动持久化 `physical-leases.sqlite`（跨入口物理工作区互斥锁；同一宿主路径的 SSH 与 Docker 入口会自动注册 alias 共享同一把锁）与 `checkpoints.sqlite`（开发节点后持久化检查点，验证/续跑前自动核对是否发生锁外外部修改）。
+
+### 8.6.5 步骤 4：配置 Hub 执行配置（Deployment）与多仓库映射
+
+在 Hub 中为该多仓库专家配置 Deployment 时，需要同时声明：
+
+1. **`repositories[]`**：列出所有参与授权的 Git 仓库（每个仓库独立的 `id`、`url`、`branch`、`credentialRef`、`provider` 和 `publicationPolicy`）。
+   - 支持非 `origin` 远端（如 `repo` 工程常见的 `"allowedPushRemote": "local"`）；发布前会校验有效 fetch URL 与全部 push URL 均匹配授权仓库项目，拒绝未授权 `pushurl` 或多推送目的地。
+2. **`workspaceRepositories[]`**：显式将每个 `repositoryId` 绑定到工作区内的 `repositoryPath` 与仓库内可写子目录 `editablePaths`。
+
+完整 Deployment 结构示例（可通过 Admin API `PUT /admin/api/expert-config/deployments/<id>` 管理）：
+
+```json
+{
+  "id": "multi-repo-ssh-live",
+  "expertId": "multi-repo-dev",
+  "active": true,
+  "principals": ["<实际 principal.id>"],
+  "runtimeProfile": "claude-workspace-write",
+  "executor": {
+    "backend": "claude",
+    "environment": { "kind": "ssh-target", "targetRef": "yocto-demo-ssh-live" },
+    "modelConfig": {
+      "providerId": "anthropic",
+      "model": "claude-sonnet-4-5",
+      "baseUrl": "https://your-model-gateway/v1",
+      "credentialRef": "model-default",
+      "allowedEnvNames": ["ANTHROPIC_AUTH_TOKEN"]
+    }
+  },
+  "repositories": [
+    {
+      "id": "demo-app",
+      "url": "http://gitlab.example/group/mr-e2e-demo-app.git",
+      "branch": "main",
+      "provider": "gitlab",
+      "credentialRef": "gitlab-multi-repo",
+      "publicationPolicy": {
+        "version": 1,
+        "permissions": ["prepare-commit", "push-work-branch", "create-change-request"],
+        "branchPrefix": "skillhub/mr-live/",
+        "protectedBranches": ["main"],
+        "allowedPushRemote": "local",
+        "credentialRef": "gitlab-multi-repo",
+        "allowForcePush": false,
+        "allowDeleteRef": false
+      }
+    },
+    {
+      "id": "demo-bsp",
+      "url": "http://gitlab.example/group/mr-e2e-demo-bsp.git",
+      "branch": "main",
+      "provider": "gitlab",
+      "credentialRef": "gitlab-multi-repo",
+      "publicationPolicy": {
+        "version": 1,
+        "permissions": ["prepare-commit", "push-work-branch", "create-change-request"],
+        "branchPrefix": "skillhub/mr-live/",
+        "protectedBranches": ["main"],
+        "allowedPushRemote": "local",
+        "credentialRef": "gitlab-multi-repo",
+        "allowForcePush": false,
+        "allowDeleteRef": false
+      }
+    },
+    {
+      "id": "demo-common",
+      "url": "http://gitlab.example/group/mr-e2e-demo-common.git",
+      "branch": "main",
+      "provider": "gitlab",
+      "credentialRef": "gitlab-multi-repo"
+    }
+  ],
+  "workspaceRepositories": [
+    { "repositoryId": "demo-app", "repositoryPath": ".", "editablePaths": ["meta-app"] },
+    { "repositoryId": "demo-bsp", "repositoryPath": "bsp", "editablePaths": ["meta-board"] },
+    { "repositoryId": "demo-common", "repositoryPath": "meta-common", "editablePaths": ["."] }
+  ]
+}
+```
+
+- **`workspaceRepositories` 规则**：`repositoryId` 必须在 `repositories[]` 中唯一存在；`repositoryPath` 唯一且不重复；`editablePaths` 为该仓库根内的相对路径（`"bsp"` 仓库内写 `["meta-board"]`，对应工作区路径 `bsp/meta-board`）。
+- **GitLab Issue 自动触发配置**：在 Hub 的 GitLab Issue 集成映射中，将主仓库 `projectId` 唯一绑定到该 `deploymentId` 与主 `repositoryId`，并显式配置：
+  ```json
+  {
+    "triggerLabel": "skillhub-run",
+    "workspaceMutationAuthorization": "allowed"
+  }
+  ```
+  同一 `projectId` 只能出现一次；需要切换 SSH 与 Docker 入口验收时，按轮次顺序修改映射并重启/重载 Hub 生效。
+- **共享 Reviewer**：Admin 的「自动 Reviewer」只需配置一个只读 `claude` Deployment；多仓库工作流会自动复用同一共享工作区与 `ownerWorkerId` 逐仓只读评审。
+
+### 8.6.6 四阶段交付门禁、Admin 观测与方案 C 现场恢复
+
+多仓库有增量的交付任务严格按以下四个阶段依次核验，**全部满足后 WorkItem 才允许转为 `completed`**：
+
+1. **`publication.succeeded`**：冻结批次中**全部**有改动仓库均完成审批、推送并核对远端 SHA（零改动仓库如 `demo-common` 自动跳过，不创建分支和 MR）。
+2. **`change_request.created`**：全部预期仓库均创建唯一 MR，且远端项目/源分支/目标分支/SHA 一致；若发生响应丢失或租约过期，`GitLabChangeRequestExecutor` 会先按分支和 SHA 对账复用，不重复建单。
+3. **`delivery.description_synced`**：系统自动将真实联合构建/测试/评审证据、预存基线影响与同批次关联 MR 链接写入每条 MR 的托管区块（保留人工备注）并回读校验。
+4. **`delivery.issue_synced`**：对于 `gitlab_issue` 来源，在 WorkItem **非终态**即回写带批次标记的汇总评论（列出全部 MR 链接）并回读确认；其他来源自动豁免。
+
+**Admin 页面观测与方案 C 恢复**：
+
+- **Work 详情页**顶部操作栏、「结果与验证」区与「代码变更请求详情」均会列出**全部仓库的 MR**（多仓时自动带仓库名，如 `打开 MR #24 (demo-app)`、`打开 MR #20 (demo-bsp)`），「仓库」与「代码变更」展示聚合后的全部仓库与改动文件。
+- **方案 C 现场保留与恢复**：任务结束（无论成功、失败或阻塞）默认保留工作区现场，且 `work_workspaces` 标记 `ownership=external`、`state=retained`。Work 详情页会展示恢复记录状态、有效期及「预览恢复 / 恢复本次修改」按钮（恢复仅还原本地现场，不影响已创建的远端分支和 MR；若物理工作区位于远端 SSH 主机而非 Hub 本机挂载目录，API 会返回 `WORKSPACE_RESTORE_REMOTE_TARGET_REQUIRED` 提示在目标 Worker 侧执行恢复）。
+
+快速多仓库验收检查项：
+
+- [ ] Worker 日志正常注册且无 `MULTI_REPO_ISOLATION_UNAVAILABLE`，`/admin/api/expert-config/ssh-targets` 显示目标 `ready`。
+- [ ] 带 `triggerLabel` 的 GitLab Issue 触发唯一 WorkItem，全程复用单一共享工作区，且 `ownership=external`、`cleanup_policy=retain`。
+- [ ] 修改两个仓库（如 `demo-app`、`demo-bsp`）、保留第三仓（`demo-common`）与只读嵌套仓（`vendor/`）不动，最终恰好生成 2 个 MR，第三仓 0 MR。
+- [ ] 两个 MR 描述均含真实联合验证证据与彼此链接；来源 Issue 在非终态完成汇总评论回读；Admin 详情页同时显示全部 MR、聚合改动文件和方案 C 恢复状态。
 
 ## 9. 端到端验收
 
@@ -1066,6 +1276,13 @@ sudo journalctl -u "team-skill-hub-worker@${INSTANCE}" -n 100 --no-pager
 | `READ_ONLY_WORKSPACE_MODIFIED` | 只读评审期间工作区 HEAD、索引树或文件内容发生变化 | 阻止自动发布并排查评审期间是否有外部修改或误写行为 |
 | `SSH_SESSION_CHECKPOINT_MISSING` / `SSH_SESSION_CHECKPOINT_MISMATCH` | 续跑所需会话检查点缺失、代次已轮换或会话 ID 不匹配 | 不得静默新开会话冒充恢复；核对检查点目录或触发新代次任务 |
 | `REMOTE_CANCEL_UNCONFIRMED` / `TARGET_QUARANTINED` | 超时/取消时无法确认远端进程组已停止，目标已被隔离 | 登录目标机确认旧进程组已退出并清理后，由管理员解除隔离并恢复 Worker |
+| `MULTI_REPO_ISOLATION_UNAVAILABLE` | 未开启多仓库隔离开关、目标未配置角色边界或 Docker 未配置 `EXPERT_MULTI_REPO_WORKSPACE_PATH` | 在 Worker env 设置 `EXPERT_WORKER_ENABLE_MULTI_REPO=true` 与 `EXPERT_MULTI_REPO_ISOLATION_ENFORCED=true`，确认目标机目录权限隔离（SSH）或宿主机工程路径（Docker）后重启 Worker |
+| `SSH_ROLE_WRITE_BOUNDARY_VIOLATED` | 启动前探测发现未授权目录、`.git` 或 `.repo` 对执行账号可写 | 按第 8.6.3 节收紧工作区根、未授权源码、`.git` 根与 `.repo` 的目录写权限，不要放宽隔离门禁 |
+| `WORKSPACE_DELTA_OUT_OF_SCOPE` | 编码节点修改或暂存了 `editablePaths` 之外的文件、未授权嵌套仓或预存受保护脏文件 | 核对改动与暂存区内容并修正业务范围或授权 `editablePaths` |
+| `WORKSPACE_CHECKPOINT_DRIFT` / `VERIFICATION_SUBJECT_DRIFT` | 失去工程锁期间或验证前后现场源码被外部改动，与可信检查点或预期联合版本不一致 | 排查并发操作或外部编辑；确认现场干净后重新执行验证/任务 |
+| `PUBLICATION_REMOTE_UNAUTHORIZED` | 仓库 remote URL 或 `pushurl` 与授权目标项目不一致，或配置了多个推送目的地 | 核对目标机 `git remote -v` 与 Deployment `publicationPolicy.allowedPushRemote` 及仓库 URL |
+| `REDELIVERY_RESTORE_CONFIRMATION_REQUIRED` | 跨 Attempt 重交付时，前一次 Attempt 遗留现场尚未确认方案 C 恢复 | 先按方案 C 预览并恢复前次改动（或核实已不在现场），再发起新基线重交付 |
+| `WORKSPACE_RESTORE_REMOTE_TARGET_REQUIRED` | 在 Hub 容器直接触发恢复预览/恢复，但物理目录位于远端 SSH 目标机 | 在归属该 SSH 目标的 Worker 侧执行方案 C 恢复，或针对同机挂载的 Docker 工程使用 Hub HTTP 恢复接口 |
 
 ### `EXECUTION_FAILED`
 

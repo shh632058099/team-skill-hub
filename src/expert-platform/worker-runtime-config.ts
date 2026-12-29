@@ -38,6 +38,10 @@ export interface ExpertWorkerRuntimeConfig {
   sshTargets?: SshTargetConfig[];
   enableMultiRepoExecution?: boolean;
   multiRepoIsolationEnforced?: boolean;
+  strictSshRoleReadOnlyProbes?: boolean;
+  multiRepoWorkspacePath?: string;
+  multiRepoBuildDirs?: string[];
+  multiRepoNestedRepoPaths?: string[];
 }
 
 function parseMcpCredentialFiles(raw: string | undefined): Record<string, string> {
@@ -269,5 +273,23 @@ export function parseExpertWorkerConfig(env: Record<string, string | undefined>)
     ...(sshTargetsFile ? { sshTargetsFile, sshTargets } : {}),
     ...(env.EXPERT_WORKER_ENABLE_MULTI_REPO?.trim() === "true" ? { enableMultiRepoExecution: true } : {}),
     ...(env.EXPERT_MULTI_REPO_ISOLATION_ENFORCED?.trim() === "true" ? { multiRepoIsolationEnforced: true } : {}),
+    ...(env.EXPERT_SSH_STRICT_READONLY_PROBES?.trim() === "true" ? { strictSshRoleReadOnlyProbes: true } : {}),
+    ...(env.EXPERT_MULTI_REPO_WORKSPACE_PATH?.trim()
+      ? { multiRepoWorkspacePath: env.EXPERT_MULTI_REPO_WORKSPACE_PATH.trim() }
+      : {}),
+    ...(env.EXPERT_MULTI_REPO_BUILD_DIRS?.trim()
+      ? {
+          multiRepoBuildDirs: env.EXPERT_MULTI_REPO_BUILD_DIRS.split(",")
+            .map((v) => v.trim())
+            .filter(Boolean),
+        }
+      : {}),
+    ...(env.EXPERT_MULTI_REPO_NESTED_REPOS?.trim()
+      ? {
+          multiRepoNestedRepoPaths: env.EXPERT_MULTI_REPO_NESTED_REPOS.split(",")
+            .map((v) => v.trim())
+            .filter(Boolean),
+        }
+      : {}),
   };
 }

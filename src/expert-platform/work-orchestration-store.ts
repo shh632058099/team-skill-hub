@@ -366,6 +366,7 @@ export interface WorkspaceRecord {
   environmentFailureAt: number | null;
   state: "allocating" | "ready" | "in_use" | "retained" | "cleaning" | "removed" | "failed";
   cleanupPolicy: "on_terminal" | "retain";
+  ownership?: "platform-managed" | "external";
   createdAt: number;
   lastUsedAt: number;
 }
@@ -1612,6 +1613,7 @@ export class WorkOrchestrationStore {
       const permissionModelExpr = columns.has("permission_model") ? "permission_model" : "'shared-gid-v1'";
       const ownerUidExpr = columns.has("owner_uid") ? "owner_uid" : "NULL";
       const ownerGidExpr = columns.has("owner_gid") ? "owner_gid" : "NULL";
+      const ownershipExpr = columns.has("ownership") ? "ownership" : "'platform-managed'";
       this.db.exec(
         [
           "CREATE TABLE work_workspaces_v3 (",
@@ -1629,10 +1631,11 @@ export class WorkOrchestrationStore {
           " environment_failure_revision INTEGER, environment_failure_code TEXT, environment_failure_at INTEGER, execution_environment_json TEXT, base_commit_frozen_json TEXT,",
           " state TEXT NOT NULL CHECK(state IN ('allocating','ready','in_use','retained','cleaning','removed','failed')),",
           " cleanup_policy TEXT NOT NULL CHECK(cleanup_policy IN ('on_terminal','retain')),",
+          " ownership TEXT NOT NULL DEFAULT 'platform-managed' CHECK(ownership IN ('platform-managed','external')),",
           " created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL,",
           " UNIQUE(work_attempt_id,resource_key)",
           ");",
-          "INSERT INTO work_workspaces_v3(workspace_id,workspace_key,work_item_id,work_attempt_id,resource_key,repository_id,owner_worker_id,permission_model,owner_uid,owner_gid,path,repository_url,branch,base_commit,environment_revision,environment_base_image,environment_base_digest,environment_image,environment_image_digest,environment_identity,environment_packages_json,environment_updated_at,environment_lease_worker_id,environment_lease_run_id,environment_lease_task_fencing,environment_lease_until,environment_failure_revision,environment_failure_code,environment_failure_at,execution_environment_json,base_commit_frozen_json,state,cleanup_policy,created_at,last_used_at) " +
+          "INSERT INTO work_workspaces_v3(workspace_id,workspace_key,work_item_id,work_attempt_id,resource_key,repository_id,owner_worker_id,permission_model,owner_uid,owner_gid,path,repository_url,branch,base_commit,environment_revision,environment_base_image,environment_base_digest,environment_image,environment_image_digest,environment_identity,environment_packages_json,environment_updated_at,environment_lease_worker_id,environment_lease_run_id,environment_lease_task_fencing,environment_lease_until,environment_failure_revision,environment_failure_code,environment_failure_at,execution_environment_json,base_commit_frozen_json,state,cleanup_policy,ownership,created_at,last_used_at) " +
             "SELECT workspace_id,workspace_key,work_item_id,work_attempt_id," +
             resourceExpr +
             "," +
@@ -1643,7 +1646,9 @@ export class WorkOrchestrationStore {
             ownerUidExpr +
             "," +
             ownerGidExpr +
-            ",path,repository_url,branch,base_commit,environment_revision,environment_base_image,environment_base_digest,environment_image,environment_image_digest,environment_identity,environment_packages_json,environment_updated_at,environment_lease_worker_id,environment_lease_run_id,environment_lease_task_fencing,environment_lease_until,environment_failure_revision,environment_failure_code,environment_failure_at,execution_environment_json,base_commit_frozen_json,state,cleanup_policy,created_at,last_used_at FROM work_workspaces;",
+            ",path,repository_url,branch,base_commit,environment_revision,environment_base_image,environment_base_digest,environment_image,environment_image_digest,environment_identity,environment_packages_json,environment_updated_at,environment_lease_worker_id,environment_lease_run_id,environment_lease_task_fencing,environment_lease_until,environment_failure_revision,environment_failure_code,environment_failure_at,execution_environment_json,base_commit_frozen_json,state,cleanup_policy," +
+            ownershipExpr +
+            ",created_at,last_used_at FROM work_workspaces;",
           "DROP TABLE work_workspaces;",
           "ALTER TABLE work_workspaces_v3 RENAME TO work_workspaces;",
           "CREATE INDEX IF NOT EXISTS idx_work_workspace_attempt_resource ON work_workspaces(work_attempt_id,resource_key);",
@@ -1930,6 +1935,9 @@ export class WorkOrchestrationStore {
           reference: input.recoveryArtifact,
         },
       });
+      this.db
+        .prepare("UPDATE work_workspaces SET ownership='external',cleanup_policy='retain' WHERE workspace_key=? AND work_item_id=?")
+        .run(input.workspaceKey, claim.workItemId);
       this.db.exec("COMMIT");
       return result;
     } catch (error) {
@@ -2395,6 +2403,25 @@ export class WorkOrchestrationStore {
       }
       throw error;
     }
+  }
+
+  listRecentWorks(principalId: string, scope: string, limit = 20): WorkItemRecord[] {
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM work_items WHERE principal_id=? AND scope=? ORDER BY created_at DESC LIMIT ?",
+      )
+      .all(principalId, scope, Math.max(1, Math.min(100, limit))) as Row[];
+    return rows.map((row) => this.fromWorkRow(row));
+  }
+
+  recordAdvisoryEvent(
+    workItemId: string,
+    workAttemptId: string | null,
+    eventType: string,
+    details: Record<string, unknown>,
+    now = Date.now(),
+  ): void {
+    this.event(workItemId, workAttemptId, eventType, JSON.stringify(details), now);
   }
 
   listWorkBySourceType(sourceType: string, limit = 100): WorkItemRecord[] {
@@ -2879,11 +2906,21 @@ export class WorkOrchestrationStore {
       branch?: string;
       baseCommit?: string;
       cleanupPolicy?: "on_terminal" | "retain";
+      ownership?: "platform-managed" | "external";
     },
     now = Date.now(),
   ): WorkspaceRecord {
     const attempt = this.getWorkAttempt(workAttemptId);
-    const cleanupPolicy = input.cleanupPolicy ?? "on_terminal";
+    const binding = attempt.dispatchBinding as
+      | { workspaceExecution?: { kind?: string }; workspaceAuthorization?: unknown }
+      | null
+      | undefined;
+    const ownership: "platform-managed" | "external" =
+      input.ownership ??
+      (binding?.workspaceExecution?.kind === "ssh-target" || binding?.workspaceAuthorization !== undefined
+        ? "external"
+        : "platform-managed");
+    const cleanupPolicy = input.cleanupPolicy ?? (ownership === "external" ? "retain" : "on_terminal");
     const resourceKey = requiredText(input.resourceKey ?? "workspace", 200);
     if (!resourceKey) throw new Error("INVALID_WORKSPACE_RESOURCE");
     const work = this.getWorkInternal(workItemId);
@@ -2899,12 +2936,16 @@ export class WorkOrchestrationStore {
       .prepare("SELECT * FROM work_workspaces WHERE work_attempt_id=? AND resource_key=?")
       .get(workAttemptId, resourceKey) as Row | undefined;
     if (existing) {
+      const existingCleanupPolicy = String(existing.cleanup_policy);
+      const cleanupPolicyMatches =
+        existingCleanupPolicy === cleanupPolicy ||
+        (existingCleanupPolicy === "retain" && String(existing.ownership ?? "platform-managed") === "external");
       if (
         (existing.repository_id ?? null) !== repositoryId ||
         (existing.repository_url ?? null) !== (input.repositoryUrl?.trim() || null) ||
         (existing.branch ?? null) !== (input.branch?.trim() || null) ||
         (input.baseCommit !== undefined && (existing.base_commit ?? null) !== (input.baseCommit.trim() || null)) ||
-        String(existing.cleanup_policy) !== cleanupPolicy
+        !cleanupPolicyMatches
       ) {
         throw new Error("WORKSPACE_IDENTITY_CONFLICT");
       }
@@ -2925,7 +2966,7 @@ export class WorkOrchestrationStore {
     try {
       this.db
         .prepare(
-          "INSERT INTO work_workspaces(workspace_id,workspace_key,work_item_id,work_attempt_id,resource_key,repository_id,repository_url,branch,base_commit,state,cleanup_policy,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,'allocating',?,?,?)",
+          "INSERT INTO work_workspaces(workspace_id,workspace_key,work_item_id,work_attempt_id,resource_key,repository_id,repository_url,branch,base_commit,state,cleanup_policy,ownership,created_at,last_used_at) VALUES(?,?,?,?,?,?,?,?,?,'allocating',?,?,?,?)",
         )
         .run(
           workspaceId,
@@ -2938,6 +2979,7 @@ export class WorkOrchestrationStore {
           input.branch?.trim() || null,
           input.baseCommit?.trim() || null,
           cleanupPolicy,
+          ownership,
           now,
           now,
         );
@@ -3686,7 +3728,7 @@ export class WorkOrchestrationStore {
       const wsParams = hasLeaseTable ? [normalizedWorker, now, normalizedWorker, now] : [normalizedWorker, now];
       const row = this.db
         .prepare(
-          "SELECT r.*,w.permission_model,w.owner_uid,w.owner_gid,w.execution_environment_json FROM work_workspace_cleanup_requests r JOIN work_workspaces w ON w.workspace_id=r.workspace_id WHERE r.owner_worker_id=? AND (r.status='pending' OR (r.status='running' AND r.lease_until<?))" +
+          "SELECT r.*,w.permission_model,w.owner_uid,w.owner_gid,w.ownership,w.execution_environment_json FROM work_workspace_cleanup_requests r JOIN work_workspaces w ON w.workspace_id=r.workspace_id WHERE r.owner_worker_id=? AND (r.status='pending' OR (r.status='running' AND r.lease_until<?))" +
             wsNoPendingRunsSql +
             wsNoActivePubSql +
             wsLeaseFilterSql +
@@ -3718,7 +3760,9 @@ export class WorkOrchestrationStore {
         ownerGid: row.owner_gid == null ? null : Number(row.owner_gid),
         fencing,
         removeWorkspace:
-          executionEnvironment?.kind === "ssh-target" || Boolean(this.getWorkspaceBaseFreeze(String(row.workspace_key)))
+          String(row.ownership ?? "platform-managed") === "external" ||
+          executionEnvironment?.kind === "ssh-target" ||
+          Boolean(this.getWorkspaceBaseFreeze(String(row.workspace_key)))
             ? false
             : Number(row.remove_workspace ?? 1) !== 0,
         executionEnvironment,
@@ -4737,7 +4781,13 @@ export class WorkOrchestrationStore {
           )
           .get(workItemId, publicationSubject, String(publication?.artifact_ref ?? "")) as Row | undefined)
       : undefined;
-    if (hasPublicationTable) {
+    const frozenBatchState = this.evaluateFrozenDeliveryBatchStages(workItemId, work, latestAttempt ? String(latestAttempt.work_attempt_id) : null);
+    if (frozenBatchState) {
+      facts["publication.succeeded"] = frozenBatchState.publicationSucceeded;
+      facts["change_request.created"] = frozenBatchState.changeRequestCreated;
+      facts["delivery.description_synced"] = frozenBatchState.descriptionSynced;
+      facts["delivery.issue_synced"] = frozenBatchState.issueSynced;
+    } else if (hasPublicationTable) {
       facts["publication.succeeded"] = publication?.state === "pushed" && Boolean(publicationEvidence);
     }
 
@@ -4748,7 +4798,7 @@ export class WorkOrchestrationStore {
           )
           .get(workItemId, publicationSubject) as Row | undefined)
       : undefined;
-    if (hasPublicationTable) {
+    if (hasPublicationTable && !frozenBatchState) {
       facts["change_request.created"] = Boolean(changeRequestEvidence);
     }
 
@@ -9683,6 +9733,24 @@ export class WorkOrchestrationStore {
     }));
     const core = completion(obligations, executions, context);
     const missing = [...core.missing];
+    const latestAttemptRow = this.db
+      .prepare("SELECT work_attempt_id FROM work_attempts WHERE work_item_id=? ORDER BY sequence DESC LIMIT 1")
+      .get(workItemId) as { work_attempt_id?: string } | undefined;
+    const frozenBatchState = this.evaluateFrozenDeliveryBatchStages(
+      workItemId,
+      work,
+      latestAttemptRow?.work_attempt_id ?? null,
+    );
+    const deliveryStagePending: string[] = [];
+    if (frozenBatchState && work.status !== "cancelled") {
+      if (!frozenBatchState.publicationSucceeded) deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:publication.succeeded");
+      else if (!frozenBatchState.changeRequestCreated) deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:change_request.created");
+      else if (!frozenBatchState.descriptionSynced) deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:delivery.description_synced");
+      else if (!frozenBatchState.issueSynced) deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:delivery.issue_synced");
+      for (const item of deliveryStagePending) {
+        if (!missing.includes(item)) missing.push(item);
+      }
+    }
     const activeAttempt = this.getActiveAttempt(workItemId);
     if (activeAttempt) missing.push("ACTIVE_WORK_ATTEMPT:" + activeAttempt.workAttemptId);
 
@@ -9697,7 +9765,12 @@ export class WorkOrchestrationStore {
         return state === "pending" || state === "claimed" || state === "running";
       })
       .map((node) => node.id);
-    const outstanding = missing.filter((item) => item !== "WORK_CANCELLED" && !item.startsWith("ACTIVE_WORK_ATTEMPT:"));
+    const outstanding = missing.filter(
+      (item) =>
+        item !== "WORK_CANCELLED" &&
+        !item.startsWith("ACTIVE_WORK_ATTEMPT:") &&
+        !item.startsWith("DELIVERY_BATCH_STAGE_PENDING:"),
+    );
     const deadlocked =
       work.status !== "cancelled" &&
       detectPlanDeadlock({
@@ -9708,13 +9781,153 @@ export class WorkOrchestrationStore {
       });
     if (deadlocked && !missing.includes("PLAN_DEADLOCK")) missing.push("PLAN_DEADLOCK");
     return {
-      ready: core.ready && !activeAttempt && !deadlocked,
+      ready: core.ready && deliveryStagePending.length === 0 && !activeAttempt && !deadlocked,
       deadlocked,
       missing,
       readyNodeIds: ready,
       runningNodeIds: running,
       waitingNodeIds: waiting,
       environmentDigest,
+    };
+  }
+
+  recordDeliveryBatchFact(
+    workItemId: string,
+    factKey: "delivery.description_synced" | "delivery.issue_synced",
+    value: boolean,
+    now = Date.now(),
+  ): void {
+    const work = this.getWorkInternal(workItemId);
+    const subject = work.currentSubjectRevision ?? "workspace:delivery";
+    this.db
+      .prepare(
+        "INSERT INTO work_dag_facts(work_item_id,fact_key,value_json,subject_revision,source_node_execution_id,updated_at) VALUES(?,?,?,?,NULL,?) ON CONFLICT(work_item_id,fact_key) DO UPDATE SET value_json=excluded.value_json,subject_revision=excluded.subject_revision,updated_at=excluded.updated_at",
+      )
+      .run(workItemId, factKey, JSON.stringify(value), subject, now);
+  }
+
+  evaluateFrozenDeliveryBatchStages(
+    workItemId: string,
+    work: WorkItemRecord,
+    workAttemptId: string | null,
+  ): {
+    batchId: string;
+    memberRepositories: string[];
+    publicationSucceeded: boolean;
+    changeRequestCreated: boolean;
+    descriptionSynced: boolean;
+    issueSynced: boolean;
+  } | null {
+    if (!workAttemptId) return null;
+    const hasBatchTable = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'").get(),
+    );
+    if (!hasBatchTable) return null;
+    const batchRow =
+      (this.db
+        .prepare(
+          "SELECT batch_id, work_attempt_id, subject_revision, members_json FROM workspace_delivery_batches WHERE work_item_id=? AND work_attempt_id=? LIMIT 1",
+        )
+        .get(workItemId, workAttemptId) as
+        | { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string }
+        | undefined) ??
+      (this.db
+        .prepare(
+          "SELECT batch_id, work_attempt_id, subject_revision, members_json FROM workspace_delivery_batches WHERE work_item_id=? ORDER BY rowid DESC LIMIT 1",
+        )
+        .get(workItemId) as
+        | { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string }
+        | undefined);
+    if (!batchRow) return null;
+    let members: Array<{ repositoryId: string }> = [];
+    try {
+      const parsed = JSON.parse(batchRow.members_json);
+      if (Array.isArray(parsed)) members = parsed as Array<{ repositoryId: string }>;
+    } catch {
+      return null;
+    }
+    const memberRepositories = members.map((m) => m.repositoryId).filter(Boolean);
+    if (memberRepositories.length === 0) return null;
+    const hasPubs = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_publications'").get(),
+    );
+    const hasCrs = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_change_requests'").get(),
+    );
+    if (!hasPubs || !hasCrs) {
+      return {
+        batchId: batchRow.batch_id,
+        memberRepositories,
+        publicationSucceeded: false,
+        changeRequestCreated: false,
+        descriptionSynced: false,
+        issueSynced: false,
+      };
+    }
+    const pubRows = this.db
+      .prepare(
+        "SELECT publication_id, repository_id, state, commit_sha FROM work_publications WHERE work_item_id=? AND work_attempt_id=? AND source_subject_revision=?",
+      )
+      .all(workItemId, batchRow.work_attempt_id, batchRow.subject_revision) as Array<{
+      publication_id: string;
+      repository_id: string;
+      state: string;
+      commit_sha: string | null;
+    }>;
+    const pubByRepo = new Map(pubRows.map((row) => [row.repository_id, row]));
+    const publicationSucceeded = memberRepositories.every((repoId) => {
+      const pub = pubByRepo.get(repoId);
+      return Boolean(pub && pub.state === "pushed" && pub.commit_sha);
+    });
+    const crRows = this.db
+      .prepare("SELECT publication_id, state, url FROM work_change_requests WHERE work_item_id=? AND work_attempt_id=?")
+      .all(workItemId, batchRow.work_attempt_id) as Array<{
+      publication_id: string;
+      state: string;
+      url: string | null;
+    }>;
+    const crByPub = new Map(crRows.map((row) => [row.publication_id, row]));
+    const changeRequestCreated =
+      publicationSucceeded &&
+      memberRepositories.every((repoId) => {
+        const pub = pubByRepo.get(repoId);
+        const cr = pub ? crByPub.get(pub.publication_id) : undefined;
+        return Boolean(cr && cr.state === "created" && cr.url);
+      });
+    const hasDescSyncTable = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_description_sync'")
+        .get(),
+    );
+    const descRows = hasDescSyncTable
+      ? (this.db
+          .prepare("SELECT repository_id, status FROM workspace_delivery_description_sync WHERE batch_id=?")
+          .all(batchRow.batch_id) as Array<{ repository_id: string; status: string }>)
+      : [];
+    const descByRepo = new Map(descRows.map((row) => [row.repository_id, row.status]));
+    const descriptionSynced =
+      changeRequestCreated && memberRepositories.every((repoId) => descByRepo.get(repoId) === "synced");
+    const hasIssueSyncTable = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_issue_sync'")
+        .get(),
+    );
+    const issueRow = hasIssueSyncTable
+      ? (this.db
+          .prepare("SELECT status FROM workspace_delivery_issue_sync WHERE batch_id=? LIMIT 1")
+          .get(batchRow.batch_id) as { status: string } | undefined)
+      : undefined;
+    const issueRequired = work.sourceType === "gitlab_issue";
+    const issueSynced =
+      descriptionSynced &&
+      (!issueRequired || issueRow?.status === "synced" || issueRow?.status === "exempt");
+    return {
+      batchId: batchRow.batch_id,
+      memberRepositories,
+      publicationSucceeded,
+      changeRequestCreated,
+      descriptionSynced,
+      issueSynced,
     };
   }
 
@@ -10189,6 +10402,7 @@ export class WorkOrchestrationStore {
       environmentFailureAt: row.environment_failure_at == null ? null : Number(row.environment_failure_at),
       state: String(row.state) as WorkspaceRecord["state"],
       cleanupPolicy: String(row.cleanup_policy) as WorkspaceRecord["cleanupPolicy"],
+      ownership: row.ownership === "external" ? "external" : "platform-managed",
       createdAt: Number(row.created_at),
       lastUsedAt: Number(row.last_used_at),
     };

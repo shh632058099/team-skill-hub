@@ -1,6 +1,7 @@
 import {
   appendFileSync,
   chmodSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -75,6 +76,9 @@ export interface DockerAgentExecutorOptions {
   timeoutMs: number;
   idleTimeoutMs?: number;
   multiRepoIsolation?: MultiRepoDockerMountInput;
+  resolveMultiRepoIsolation?: (claim: Claim) => MultiRepoDockerMountInput | undefined;
+  physicalLeaseStore?: import("./workspace-physical-lease.js").WorkspacePhysicalLeaseStore;
+  workerId?: string;
   verificationTmpfsMb?: number;
   maxOutputBytes?: number;
   onStage?: (claim: Claim, stage: string, details?: string) => Promise<void>;
@@ -336,9 +340,26 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
   > => {
     // Single-repository Docker mounts cannot enforce per-repository write
     // boundaries; require an explicit role-enforced multiRepoIsolation mount config.
-    if (claim.deploymentSnapshot?.workspaceAuthorization !== undefined && !options.multiRepoIsolation) {
+    const multiRepoIsolation = options.multiRepoIsolation ?? options.resolveMultiRepoIsolation?.(claim);
+    if (claim.deploymentSnapshot?.workspaceAuthorization !== undefined && !multiRepoIsolation) {
       throw new Error("MULTI_REPO_ISOLATION_UNAVAILABLE");
     }
+    if (multiRepoIsolation && !existsSync(multiRepoIsolation.workspacePath)) {
+      throw new Error("MULTI_REPO_WORKSPACE_NOT_FOUND");
+    }
+    const physicalWorkspaceId = multiRepoIsolation ? `docker:${multiRepoIsolation.workspacePath}` : null;
+    let physicalLeaseFencing: number | null = null;
+    if (physicalWorkspaceId && options.physicalLeaseStore) {
+      const acquired = options.physicalLeaseStore.acquire({
+        physicalWorkspaceId,
+        workItemId: claim.workItemId ?? claim.taskId,
+        workerId: options.workerId ?? claim.workerId,
+        now: Date.now(),
+        durationMs: Math.max(options.timeoutMs ?? 120_000, 60_000),
+      });
+      physicalLeaseFencing = acquired.fencing;
+    }
+    try {
     const backend = options.backend ?? "claude";
     if (backend !== "codex" && backend !== "claude") throw new Error("INVALID_EXECUTOR_BACKEND");
     const inheritedEnvironment = resolveClaimExecutionEnvironment(claim, options.image);
@@ -456,7 +477,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
     try {
       const prepareWorkspace = options.prepareRepositoryWorkspace ?? prepareRepositoryWorkspace;
       preparedRepository =
-        claim.repositoryUrl && claim.repositoryBranch && claim.repositoryId
+        !multiRepoIsolation && claim.repositoryUrl && claim.repositoryBranch && claim.repositoryId
           ? await prepareWorkspace({
               id: claim.repositoryId,
               url: claim.repositoryUrl,
@@ -476,7 +497,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       throw error;
     }
     await report("repository.completed");
-    if (workspaceAccess === "read-write" && !preparedRepository && !options.multiRepoIsolation) {
+    if (workspaceAccess === "read-write" && !preparedRepository && !multiRepoIsolation) {
       throw new Error("WORKSPACE_WRITE_REPOSITORY_REQUIRED");
     }
     if (preparedRepository && claim.workspaceKey) {
@@ -507,13 +528,14 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         }),
       );
     }
-    const sourcePath = preparedRepository?.path ?? options.sourcePath;
+    const sourcePath = preparedRepository?.path ?? multiRepoIsolation?.workspacePath ?? options.sourcePath;
     if (claim.executionKind === "verification") {
-      if (!preparedRepository) throw new Error("VERIFICATION_WORKSPACE_UNAVAILABLE");
+      const verificationDir = preparedRepository?.path ?? multiRepoIsolation?.workspacePath;
+      if (!verificationDir) throw new Error("VERIFICATION_WORKSPACE_UNAVAILABLE");
       if ((claim.validationSnapshot?.length ?? 0) === 0) throw new Error("VERIFICATION_POLICY_REQUIRED");
       const workerGroupId = typeof process.getgid === "function" && process.getgid() > 0 ? process.getgid() : 10001;
       let workspaceChangeSummary: WorkspaceChangeSummary | undefined;
-      if (claim.workspaceKey) {
+      if (claim.workspaceKey && preparedRepository) {
         workspaceChangeSummary = await computeWorkspaceChangeSummary(
           preparedRepository.path,
           preparedRepository.commitSha,
@@ -524,7 +546,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       }
       const verificationRunner = options.runVerificationPolicy ?? runVerificationPolicy;
       const rawVerification = await verificationRunner(
-        preparedRepository.path,
+        verificationDir,
         claim.validationSnapshot ?? [],
         signal,
         {
@@ -534,6 +556,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
             ? { runAsUid: workerUid, runAsGid: workerGid }
             : { primaryGroupId: workerGroupId, supplementalGroupId: workerGroupId }),
           tmpfsSizeMb: options.verificationTmpfsMb ?? 1024,
+          ...(multiRepoIsolation ? { multiRepoIsolation } : {}),
         },
       );
       const validationPolicyHash = createHash("sha256")
@@ -550,10 +573,13 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           `image:${inheritedEnvironment.image}`,
         ].join("|");
       const verifierIdentity = `team-skill-hub-worker@1|policy:${validationPolicyHash}`;
+      const fallbackCommit = preparedRepository?.commitSha ?? claim.baseCommit ?? "0".repeat(40);
       const verificationSubject =
         workspaceChangeSummary && workspaceChangeSummary.diffStat.filesChanged > 0
           ? `workspace:${workspaceChangeSummary.contentRevision}`
-          : preparedRepository.commitSha;
+          : preparedRepository
+            ? preparedRepository.commitSha
+            : `workspace:${createHash("sha256").update(`${verificationDir}|${validationPolicyHash}`).digest("hex")}`;
       const verificationResults = rawVerification.map((verification) => ({
         ...verification,
         subjectRevision: verificationSubject,
@@ -572,7 +598,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
         source: {
           repositoryUrl: claim.repositoryUrl,
           repositoryBranch: claim.repositoryBranch,
-          commitSha: preparedRepository.commitSha,
+          commitSha: fallbackCommit,
         },
         verificationResults,
         ...(workspaceChangeSummary ? { workspaceChangeSummary } : {}),
@@ -803,11 +829,11 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           : {}),
         sourcePath,
         workspaceAccess,
-        ...(options.multiRepoIsolation
+        ...(multiRepoIsolation
           ? {
               multiRepoIsolation: {
-                ...options.multiRepoIsolation,
-                role: workspaceAccess === "read-only" ? "reviewer" : options.multiRepoIsolation.role,
+                ...multiRepoIsolation,
+                role: workspaceAccess === "read-only" ? "reviewer" : multiRepoIsolation.role,
               },
             }
           : {}),
@@ -990,7 +1016,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
       }
       let verificationResults: import("./verification-policy.js").VerificationEvidenceResult[] | undefined;
       if ((claim.validationSnapshot?.length ?? 0) > 0) {
-        const verificationWorkspacePath = preparedRepository?.path ?? options.multiRepoIsolation?.workspacePath;
+        const verificationWorkspacePath = preparedRepository?.path ?? multiRepoIsolation?.workspacePath;
         if (!verificationWorkspacePath) throw new Error("VERIFICATION_WORKSPACE_UNAVAILABLE");
         const currentEnvironment = installerBroker?.current();
         const verificationImage = currentEnvironment?.imageRef ?? inheritedEnvironment.image;
@@ -1017,7 +1043,7 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
           {
             image: verificationImage,
             containerNamePrefix: `task-${createHash("sha256").update(`${claim.taskId}:${claim.runId}`).digest("hex").slice(0, 20)}`,
-            ...(options.multiRepoIsolation ? { multiRepoIsolation: options.multiRepoIsolation } : {}),
+            ...(multiRepoIsolation ? { multiRepoIsolation } : {}),
             ...(workspacePermissionModel === "single-uid-v2"
               ? { runAsUid: workerUid, runAsGid: workerGid }
               : { primaryGroupId: workerGroupId, supplementalGroupId: workerGroupId }),
@@ -1076,6 +1102,20 @@ export function createDockerAgentExecutor(options: DockerAgentExecutorOptions) {
     } finally {
       if (installerBroker) await installerBroker.close();
       if (generatedConfigDir) rmSync(generatedConfigDir, { recursive: true, force: true });
+    }
+    } finally {
+      if (physicalWorkspaceId && physicalLeaseFencing !== null && options.physicalLeaseStore) {
+        try {
+          options.physicalLeaseStore.release({
+            physicalWorkspaceId,
+            workItemId: claim.workItemId ?? claim.taskId,
+            workerId: options.workerId ?? claim.workerId,
+            fencing: physicalLeaseFencing,
+          });
+        } catch {
+          /* best-effort physical lease release */
+        }
+      }
     }
   };
 }

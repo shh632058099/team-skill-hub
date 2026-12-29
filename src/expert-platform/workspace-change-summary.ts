@@ -228,8 +228,12 @@ export async function computeWorkspaceChangeSummary(
     const relative = validateRelativePath(entry);
     if (entry.endsWith("/")) {
       const directory = path.resolve(root, relative);
-      const gitRoot = await runGit(directory, ["rev-parse", "--show-toplevel"]);
-      if (await realpath(gitRoot.toString("utf8").trim()) === await realpath(directory)) continue;
+      try {
+        const gitRoot = await runGit(directory, ["rev-parse", "--show-toplevel"]);
+        if (await realpath(gitRoot.toString("utf8").trim()) === await realpath(directory)) continue;
+      } catch {
+        // Non-Git untracked empty directory; inspectPath will report unsupported if non-file.
+      }
     }
     untracked.push(relative);
   }

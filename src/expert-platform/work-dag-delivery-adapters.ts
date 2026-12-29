@@ -170,6 +170,7 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
     private readonly store: WorkOrchestrationStore,
     private readonly publications: PublicationReader,
     private readonly gateway: WorkDagDeliveryGateway,
+    private readonly deliveryBatches?: WorkspaceDeliveryBatchStore,
   ) {}
 
   correlationRef(context: WorkDagExecutionContext): string {
@@ -306,10 +307,25 @@ class PublicationDagAdapter implements WorkDagExecutorAdapter {
     publication = advanced;
     if (publication.state !== "pushed" || !publication.commitSha || !publication.artifactRef) return null;
     const subject = "publication:" + publication.publicationId + ":" + publication.commitSha;
+    const batch = this.deliveryBatches?.get(publication.workAttemptId) ?? null;
+    const allBatchPushed =
+      !batch ||
+      batch.subjectRevision !== publication.sourceSubjectRevision ||
+      batch.members.every((member) => {
+        const pub = this.publications
+          .listPublications(context.work.workItemId)
+          .find(
+            (item) =>
+              item.workAttemptId === batch.workAttemptId &&
+              item.repositoryId === member.repositoryId &&
+              item.sourceSubjectRevision === batch.subjectRevision,
+          );
+        return Boolean(pub && pub.state === "pushed" && pub.commitSha);
+      });
     return {
       status: "succeeded",
       summary: "Publication pushed",
-      facts: [{ key: "publication.succeeded", value: true }],
+      facts: allBatchPushed ? [{ key: "publication.succeeded", value: true }] : [],
       evidence: [
         {
           type: "publication",
@@ -387,22 +403,41 @@ class ChangeRequestDagAdapter implements WorkDagExecutorAdapter {
         .listPublications(context.work.workItemId)
         .find((item) => item.publicationId === request.publicationId) ?? null;
     if (!publication?.commitSha) return null;
-    const facts: Array<{ key: string; value: boolean }> = [{ key: "change_request.created", value: true }];
+    const facts: Array<{ key: string; value: boolean }> = [];
     if (this.deliveryBatches) {
       const batch = this.deliveryBatches.get(publication.workAttemptId);
       if (batch && batch.subjectRevision === publication.sourceSubjectRevision) {
-        const descSyncs = this.deliveryBatches.listDescriptionSyncs(batch.batchId);
-        const allDescsSynced = batch.members.every(
-          (member) => descSyncs.find((s) => s.repositoryId === member.repositoryId)?.status === "synced",
-        );
-        if (allDescsSynced) {
-          facts.push({ key: "delivery.description_synced", value: true });
-          const issueSync = this.deliveryBatches.getIssueSync(batch.batchId);
-          if (issueSync && (issueSync.status === "synced" || issueSync.status === "exempt")) {
-            facts.push({ key: "delivery.issue_synced", value: true });
+        const workPubs = this.publications.listPublications(context.work.workItemId);
+        const allBatchCreated = batch.members.every((member) => {
+          const memberPub = workPubs.find(
+            (item) =>
+              item.workAttemptId === batch.workAttemptId &&
+              item.repositoryId === member.repositoryId &&
+              item.sourceSubjectRevision === batch.subjectRevision,
+          );
+          if (!memberPub) return false;
+          const memberCr = this.requests.getByPublication(memberPub.publicationId);
+          return Boolean(memberCr && memberCr.state === "created" && memberCr.url);
+        });
+        if (allBatchCreated) {
+          facts.push({ key: "change_request.created", value: true });
+          const descSyncs = this.deliveryBatches.listDescriptionSyncs(batch.batchId);
+          const allDescsSynced = batch.members.every(
+            (member) => descSyncs.find((s) => s.repositoryId === member.repositoryId)?.status === "synced",
+          );
+          if (allDescsSynced) {
+            facts.push({ key: "delivery.description_synced", value: true });
+            const issueSync = this.deliveryBatches.getIssueSync(batch.batchId);
+            if (issueSync && (issueSync.status === "synced" || issueSync.status === "exempt")) {
+              facts.push({ key: "delivery.issue_synced", value: true });
+            }
           }
         }
+      } else {
+        facts.push({ key: "change_request.created", value: true });
       }
+    } else {
+      facts.push({ key: "change_request.created", value: true });
     }
     return {
       status: "succeeded",
@@ -430,7 +465,7 @@ export function createDeliveryDagAdapters(
   deliveryBatches?: WorkspaceDeliveryBatchStore,
 ): WorkDagExecutorAdapter[] {
   const result: WorkDagExecutorAdapter[] = [];
-  if (publications) result.push(new PublicationDagAdapter(store, publications, gateway));
+  if (publications) result.push(new PublicationDagAdapter(store, publications, gateway, deliveryBatches));
   if (publications && requests) {
     result.push(new ChangeRequestDagAdapter(store, publications, requests, gateway, originOverride, deliveryBatches));
   }

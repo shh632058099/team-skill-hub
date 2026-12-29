@@ -2,6 +2,7 @@ import { createMcpFastifyApp } from "@modelcontextprotocol/fastify";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createHash } from "node:crypto";
 import { diffLines } from "diff";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import * as z from "zod/v4";
@@ -330,6 +331,17 @@ export async function startServer(
         deliveryBatches,
         publications,
         changeRequests,
+        workStore: work,
+        onDeliveryBatchDescriptionsSynced: async (workItemId) => {
+          try {
+            work.recordDeliveryBatchFact(workItemId, "delivery.description_synced", true);
+          } catch {
+            /* best-effort fact projection */
+          }
+          if (gitLabIssueLifecycleSync) {
+            await gitLabIssueLifecycleSync.syncRecent().catch(() => {});
+          }
+        },
       });
     }
     const tasks = new ExpertTaskStore(workRuntimeDb);
@@ -439,7 +451,9 @@ export async function startServer(
         deliveryBatches,
         (projectId, targetWork) => {
           const api = gitLabIssueApis.get(projectId);
-          const issueIid = Number(targetWork.sourceRef);
+          // GitLab `source_ref` stores global `issue.id`, while REST API endpoints require project-scoped `issue.iid` from `source_url`.
+          const urlIidMatch = targetWork.sourceUrl ? /\/issues\/(\d+)\/?$/.exec(targetWork.sourceUrl) : null;
+          const issueIid = urlIidMatch ? Number(urlIidMatch[1]) : Number(targetWork.sourceRef);
           if (!api || !Number.isSafeInteger(issueIid) || issueIid < 1) return null;
           return {
             findCommentByMarker: async (marker) => {
@@ -457,6 +471,13 @@ export async function startServer(
               return { id: String(found.id), body: found.body };
             },
           };
+        },
+        (workItemId) => {
+          try {
+            work.recordDeliveryBatchFact(workItemId, "delivery.issue_synced", true);
+          } catch {
+            /* best-effort fact projection */
+          }
         },
       );
     }
@@ -1309,7 +1330,20 @@ export async function startServer(
       approvalDecisions: approvals.map((item) => ({ decision: item.decision })),
       interventionSummary: runtime.work.getWorkInterventionSummary(workItemId),
     });
-    return { ...detail, dagCardProjection, workspaces, reviews, approvals, events, runs, analytics };
+    const restoreRecord = [...detail.attempts]
+      .reverse()
+      .map((attempt) => restoreRecordStore.get(attempt.workAttemptId))
+      .find((item) => item !== null) ?? null;
+    const restoreStatus = restoreRecord
+      ? {
+          workAttemptId: restoreRecord.workAttemptId,
+          physicalWorkspaceId: restoreRecord.physicalWorkspaceId,
+          status: restoreRecord.status,
+          expiresAt: restoreRecord.expiresAt,
+          localPathAccessible: existsSync(restoreRecord.physicalWorkspaceId),
+        }
+      : null;
+    return { ...detail, dagCardProjection, workspaces, reviews, approvals, events, runs, analytics, restoreStatus };
   };
   const adminWorkError = (error: unknown, reply: any) => {
     const message = error instanceof Error ? error.message : String(error);
@@ -2275,8 +2309,22 @@ export async function startServer(
       const runtime = requireWorkRuntime();
       const work = runtime.work.getWorkInternal(request.params.id);
       const attemptId =
-        request.query.workAttemptId?.trim() || runtime.work.listAttempts(work.workItemId).at(-1)?.workAttemptId || "";
+        request.query.workAttemptId?.trim() ||
+        [...runtime.work.listAttempts(work.workItemId)]
+          .reverse()
+          .find((attempt) => restoreRecordStore.get(attempt.workAttemptId) !== null)?.workAttemptId ||
+        runtime.work.listAttempts(work.workItemId).at(-1)?.workAttemptId ||
+        "";
       if (!attemptId) return reply.code(404).send({ error: "WORKSPACE_RECOVERY_MISSING" });
+      const existingRecord = restoreRecordStore.get(attemptId);
+      if (existingRecord && !existsSync(existingRecord.physicalWorkspaceId)) {
+        return reply.code(409).send({
+          error: "WORKSPACE_RESTORE_REMOTE_TARGET_REQUIRED",
+          workAttemptId: attemptId,
+          physicalWorkspaceId: existingRecord.physicalWorkspaceId,
+          hint: "Physical workspace resides on a remote SSH host not mounted in this Hub container; execute Scheme C restore on the owning Worker host.",
+        });
+      }
       const heldLease: { current: { physicalWorkspaceId: string; fencing: number } | null } = { current: null };
       try {
         const result = handleWorkspaceRestorePreview(
@@ -2338,8 +2386,22 @@ export async function startServer(
       const runtime = requireWorkRuntime();
       const work = runtime.work.getWorkInternal(request.params.id);
       const attemptId =
-        request.body?.workAttemptId?.trim() || runtime.work.listAttempts(work.workItemId).at(-1)?.workAttemptId || "";
+        request.body?.workAttemptId?.trim() ||
+        [...runtime.work.listAttempts(work.workItemId)]
+          .reverse()
+          .find((attempt) => restoreRecordStore.get(attempt.workAttemptId) !== null)?.workAttemptId ||
+        runtime.work.listAttempts(work.workItemId).at(-1)?.workAttemptId ||
+        "";
       if (!attemptId) return reply.code(404).send({ error: "WORKSPACE_RECOVERY_MISSING" });
+      const existingRecord = restoreRecordStore.get(attemptId);
+      if (existingRecord && !existsSync(existingRecord.physicalWorkspaceId)) {
+        return reply.code(409).send({
+          error: "WORKSPACE_RESTORE_REMOTE_TARGET_REQUIRED",
+          workAttemptId: attemptId,
+          physicalWorkspaceId: existingRecord.physicalWorkspaceId,
+          hint: "Physical workspace resides on a remote SSH host not mounted in this Hub container; execute Scheme C restore on the owning Worker host.",
+        });
+      }
       const result = handleWorkspaceRestoreApply(
         {
           restoreRecordStore,

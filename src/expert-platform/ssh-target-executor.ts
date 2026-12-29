@@ -568,13 +568,17 @@ export class SshTargetExecutor implements ExecutionBackend {
     const entries: ChangeEntry[] = [];
     let untrackedInsertions = 0;
     const untrackedSet = new Set(untracked);
+    const sortedEntries = [...byPath.entries()].sort(([a], [b]) => compareWorkspacePath(a, b));
+    const filesToInspect = sortedEntries.filter(([, status]) => status !== "D").map(([fp]) => fp);
+    const inspectedMap = await this.inspectRemoteFilesBatch(repoRealPath, filesToInspect);
 
-    for (const [fp, status] of [...byPath.entries()].sort(([a], [b]) => compareWorkspacePath(a, b))) {
+    for (const [fp, status] of sortedEntries) {
       if (status === "D") {
         entries.push({ path: fp, status });
         continue;
       }
-      const inspected = await this.inspectRemoteFile(repoRealPath, fp);
+      const inspected = inspectedMap.get(fp);
+      if (!inspected) throw new Error("UNSUPPORTED_WORKSPACE_CHANGE_TYPE");
       entries.push({ path: fp, status, mode: inspected.mode, digest: inspected.digest });
       if (untrackedSet.has(fp)) untrackedInsertions += inspected.lines;
     }
@@ -599,6 +603,104 @@ export class SshTargetExecutor implements ExecutionBackend {
       },
       contentRevision,
     });
+  }
+
+  async collectStagedPaths(
+    binding: WorkspaceExecutionBinding & { kind: "ssh-target" },
+    repoPathOverride?: string,
+  ): Promise<string[]> {
+    const repoRealPath = repoPathOverride
+      ? path.posix.resolve(repoPathOverride)
+      : path.posix.resolve(this.target.workspacePath, this.target.repositoryPath ?? ".");
+    const safeGitEnv = {
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "safe.directory",
+      GIT_CONFIG_VALUE_0: "*",
+    };
+    const res = await this.transport.exec({
+      cwd: repoRealPath,
+      argv: ["git", "diff", "--cached", "--name-only", "-z"],
+      env: safeGitEnv,
+    });
+    if (res.exitCode !== 0) {
+      throw new Error(`WORKSPACE_GIT_FAILED: ${res.stderr.trim()}`);
+    }
+    return res.stdout
+      .split("\0")
+      .filter(Boolean)
+      .map((item) => validateRelativePath(item));
+  }
+
+  private async inspectRemoteFilesBatch(
+    repoRealPath: string,
+    relativePaths: readonly string[],
+  ): Promise<Map<string, { mode: ChangeEntry["mode"]; digest: string; lines: number }>> {
+    const result = new Map<string, { mode: ChangeEntry["mode"]; digest: string; lines: number }>();
+    if (relativePaths.length === 0) return result;
+    const prefix = repoRealPath.endsWith("/") ? repoRealPath : `${repoRealPath}/`;
+    const absPaths: string[] = [];
+    for (const relativePath of relativePaths) {
+      const abs = path.posix.resolve(repoRealPath, relativePath);
+      if (!abs.startsWith(prefix)) throw new Error("INVALID_WORKSPACE_CHANGE_PATH");
+      absPaths.push(abs);
+    }
+    if (relativePaths.length === 1) {
+      result.set(relativePaths[0]!, await this.inspectRemoteFile(repoRealPath, relativePaths[0]!));
+      return result;
+    }
+    // Batch all file inspections into a single remote bash call (Spec §3.4(4) / P2-1).
+    const chunkSize = 100;
+    for (let offset = 0; offset < relativePaths.length; offset += chunkSize) {
+      const sliceRel = relativePaths.slice(offset, offset + chunkSize);
+      const sliceAbs = absPaths.slice(offset, offset + chunkSize);
+      const script = [
+        `set -e`,
+        `for P in "$@"; do`,
+        `  if [ -L "$P" ]; then`,
+        `    T=$(readlink -- "$P" | base64 -w0 2>/dev/null || readlink -- "$P" | base64 | tr -d '\\n')`,
+        `    printf 'SYMLINK:%s\\n' "$T"`,
+        `  elif [ -f "$P" ]; then`,
+        `    if [ -x "$P" ]; then MODE=100755; else MODE=100644; fi`,
+        `    DIGEST=$(sha256sum -- "$P" | awk '{print $1}')`,
+        `    BYTES=$(wc -c < "$P" | tr -d ' ')`,
+        `    LINES=$(wc -l < "$P" | tr -d ' ')`,
+        `    printf 'FILE:%s:%s:%s:%s\\n' "$MODE" "$DIGEST" "$BYTES" "$LINES"`,
+        `  else`,
+        `    printf 'UNSUPPORTED\\n'`,
+        `    exit 2`,
+        `  fi`,
+        `done`,
+      ].join("\n");
+      const res = await this.transport.exec({ argv: ["bash", "-c", script, "--", ...sliceAbs] });
+      if (res.exitCode !== 0) {
+        throw new Error("UNSUPPORTED_WORKSPACE_CHANGE_TYPE");
+      }
+      const lines = res.stdout.replace(/\r?\n$/, "").split("\n");
+      if (lines.length !== sliceRel.length) {
+        throw new Error("UNSUPPORTED_WORKSPACE_CHANGE_TYPE");
+      }
+      for (let i = 0; i < sliceRel.length; i++) {
+        const line = lines[i]!;
+        if (line.startsWith("SYMLINK:")) {
+          const target = Buffer.from(line.slice("SYMLINK:".length), "base64").toString("utf8");
+          result.set(sliceRel[i]!, {
+            mode: "120000",
+            digest: createHash("sha256").update("symlink\0").update(target, "utf8").digest("hex"),
+            lines: 1,
+          });
+        } else {
+          const parts = line.split(":");
+          if (parts[0] !== "FILE" || parts.length < 5) throw new Error("UNSUPPORTED_WORKSPACE_CHANGE_TYPE");
+          const mode = parts[1] === "100755" ? "100755" : "100644";
+          const digest = parts[2]!;
+          const bytes = Number(parts[3]);
+          const lineCount = Number(parts[4]);
+          result.set(sliceRel[i]!, { mode, digest, lines: bytes > 0 ? Math.max(lineCount, 1) : 0 });
+        }
+      }
+    }
+    return result;
   }
 
   private async inspectRemoteFile(

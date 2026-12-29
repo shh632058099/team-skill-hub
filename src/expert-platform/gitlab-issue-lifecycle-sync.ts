@@ -19,6 +19,7 @@ export class GitLabIssueLifecycleSync {
       work: WorkItemRecord,
       batch: FrozenDeliveryBatch,
     ) => DeliveryIssueAdapter | null,
+    private readonly onBatchIssueSynced?: (workItemId: string, batchId: string) => void,
   ) {}
 
   async syncRecent(limit = 500): Promise<number> {
@@ -41,11 +42,12 @@ export class GitLabIssueLifecycleSync {
         if (activeAttempt) await publisher.publishStarted(work, activeAttempt);
 
         // Spec §4.2.3: Non-terminal multi-repo delivery comment sync & readback before completion.
-        const latestAttempt = detail.attempts.at(-1);
-        const frozenBatch =
-          latestAttempt && this.deliveryBatches
-            ? this.deliveryBatches.get(latestAttempt.workAttemptId)
-            : null;
+        const frozenBatch = this.deliveryBatches
+          ? ([...detail.attempts]
+              .reverse()
+              .map((attempt) => this.deliveryBatches!.get(attempt.workAttemptId))
+              .find((batch) => batch !== null) ?? null)
+          : null;
         if (
           frozenBatch &&
           this.deliveryBatches &&
@@ -63,18 +65,21 @@ export class GitLabIssueLifecycleSync {
               const expectedMrUrls = frozenBatch.members
                 .map((member) => descSyncs.find((s) => s.repositoryId === member.repositoryId)?.changeRequestUrl ?? "")
                 .filter(Boolean);
-              await syncBatchIssueComment({
+              const issueSyncResult = await syncBatchIssueComment({
                 store: this.deliveryBatches,
                 batch: frozenBatch,
                 source: {
                   kind: "gitlab-issue",
                   gitlabInstance: project.instanceUrl,
                   projectId: project.mapping.projectId,
-                  issueIid: work.sourceRef ?? work.workItemId,
+                  issueIid: work.sourceUrl?.match(/\/issues\/(\d+)\/?$/)?.[1] ?? work.sourceRef ?? work.workItemId,
                 },
                 expectedMrUrls,
                 adapter,
               });
+              if (issueSyncResult.synced) {
+                this.onBatchIssueSynced?.(work.workItemId, frozenBatch.batchId);
+              }
             }
           }
         }

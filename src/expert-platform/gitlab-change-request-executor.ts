@@ -12,7 +12,8 @@ import { syncBatchDescriptions } from "./workspace-delivery-coordinator.js";
 import { renderManagedDeliveryDescription } from "./workspace-delivery-description.js";
 
 type FetchLike = typeof fetch;
-type ChangeRequestStore = Pick<WorkChangeRequestStore, "claimForHubGitLab" | "complete">;
+type ChangeRequestStore = Pick<WorkChangeRequestStore, "claimForHubGitLab" | "complete"> &
+  Partial<Pick<WorkChangeRequestStore, "listReconcilableUnknown" | "reconcileUnknown">>;
 
 export interface GitLabChangeRequestExecutorOptions {
   instanceOrigin: string;
@@ -25,6 +26,24 @@ export interface GitLabChangeRequestExecutorOptions {
   deliveryBatches?: WorkspaceDeliveryBatchStore;
   publications?: Pick<WorkPublicationStore, "listPublications">;
   changeRequests?: Pick<WorkChangeRequestStore, "listForWork">;
+  workStore?: {
+    listDagEvidence?: (workItemId: string) => Array<{ type: string; passed: boolean; summary?: string | null; resourceIdentity?: string | null }>;
+    listEvidence?: (workItemId: string) => Array<{ type: string; status: string; summary?: string | null }>;
+    listReviewDecisions?: (workItemId: string) => Array<{ decision: string; reason?: string | null; subjectRevision: string }>;
+    listWorkspaces?: (workItemId: string) => Array<{ workspaceKey: string }>;
+    getWorkspaceBaseFreeze?: (workspaceKey: string) => {
+      initialSummaryJson?: string;
+      repositories?: Array<{
+        repositoryId?: string;
+        baseline?: {
+          repositoryPath?: string;
+          baseCommit?: string;
+          initialSummary?: { diffStat?: { filesChanged?: number } };
+        };
+      }>;
+    } | null;
+  };
+  onDeliveryBatchDescriptionsSynced?: (workItemId: string, batchId: string) => void | Promise<void>;
 }
 
 function required(value: string, code: string): string {
@@ -44,6 +63,8 @@ export class GitLabChangeRequestExecutor {
   private readonly deliveryBatches?: WorkspaceDeliveryBatchStore;
   private readonly publications?: Pick<WorkPublicationStore, "listPublications">;
   private readonly changeRequests?: Pick<WorkChangeRequestStore, "listForWork">;
+  private readonly workStore?: GitLabChangeRequestExecutorOptions["workStore"];
+  private readonly onDeliveryBatchDescriptionsSynced?: (workItemId: string, batchId: string) => void | Promise<void>;
 
   constructor(
     private readonly store: ChangeRequestStore,
@@ -63,6 +84,8 @@ export class GitLabChangeRequestExecutor {
     this.deliveryBatches = options.deliveryBatches;
     this.publications = options.publications;
     this.changeRequests = options.changeRequests;
+    this.workStore = options.workStore;
+    this.onDeliveryBatchDescriptionsSynced = options.onDeliveryBatchDescriptionsSynced;
     if (!Number.isSafeInteger(this.requestTimeoutMs) || this.requestTimeoutMs < 1 || this.requestTimeoutMs > 60_000) {
       throw new Error("CHANGE_REQUEST_STATUS_TIMEOUT_INVALID");
     }
@@ -77,7 +100,80 @@ export class GitLabChangeRequestExecutor {
     return undefined;
   }
 
+  async reconcileUnknownOnce(now = Date.now()): Promise<boolean> {
+    if (!this.store.listReconcilableUnknown || !this.store.reconcileUnknown) return false;
+    const candidates = this.store.listReconcilableUnknown(now, 10);
+    for (const record of candidates) {
+      const explicitProvider = this.explicitProviderFor(record.repositoryUrl, record.targetProvider);
+      const repoPathMatch = record.repositoryUrl.replace(/\.git$/i, "").match(/^https?:\/\/[^/]+\/(.+)$/i);
+      if (!repoPathMatch) continue;
+      const apiBase = this.originOverride ?? this.instanceOrigin;
+      const projectPath = encodeURIComponent(repoPathMatch[1]!);
+      try {
+        const query = new URLSearchParams({
+          source_branch: record.headBranch,
+          target_branch: record.baseBranch,
+          state: "all",
+        });
+        const res = await this.fetchImpl(`${apiBase}/api/v4/projects/${projectPath}/merge_requests?${query}`, {
+          headers: { "PRIVATE-TOKEN": this.apiToken },
+        });
+        if (!res.ok) continue;
+        const mrs = (await res.json()) as Array<{
+          iid?: number;
+          sha?: string;
+          state?: string;
+          web_url?: string;
+          source_branch?: string;
+          target_branch?: string;
+        }>;
+        const exact = mrs.filter(
+          (mr) =>
+            mr.source_branch === record.headBranch &&
+            mr.target_branch === record.baseBranch &&
+            typeof mr.sha === "string" &&
+            mr.sha.toLowerCase() === record.headCommit.toLowerCase(),
+        );
+        if (exact.length === 1 && exact[0]!.state === "opened" && exact[0]!.web_url && exact[0]!.iid != null) {
+          this.store.reconcileUnknown(
+            record.changeRequestId,
+            {
+              outcome: "created",
+              provider: "gitlab",
+              externalId: String(exact[0]!.iid),
+              url: exact[0]!.web_url,
+              headCommit: record.headCommit,
+              baseBranch: record.baseBranch,
+            },
+            now,
+            explicitProvider,
+            this.originOverride,
+          );
+          await this.syncDeliveryBatchDescriptionsIfReady(record.workItemId).catch(() => {});
+          return true;
+        }
+        if (exact.length === 0 && mrs.length === 0) {
+          this.store.reconcileUnknown(
+            record.changeRequestId,
+            { outcome: "not_created" },
+            now,
+            explicitProvider,
+            this.originOverride,
+          );
+          return true;
+        }
+        // Closed/merged or ambiguous MR stays blocked for operator review (Spec §4.2.2).
+      } catch {
+        /* transient reconciliation failure; keep unknown state for retry */
+      }
+    }
+    return false;
+  }
+
   async runOnce(): Promise<boolean> {
+    if (await this.reconcileUnknownOnce().catch(() => false)) {
+      return true;
+    }
     const claim = this.store.claimForHubGitLab(
       this.instanceOrigin,
       this.claimantId,
@@ -149,6 +245,38 @@ export class GitLabChangeRequestExecutor {
       if (!cr?.url) return false;
       crByRepo.set(member.repositoryId, cr);
     }
+    const evidenceFromDag = this.workStore?.listDagEvidence?.(workItemId) ?? [];
+    const evidenceFromWork = this.workStore?.listEvidence?.(workItemId) ?? [];
+    const buildItems = [
+      ...evidenceFromDag.filter((e) => e.type === "build").map((e) => `${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
+      ...evidenceFromWork.filter((e) => e.type === "build").map((e) => `${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
+    ];
+    const testItems = [
+      ...evidenceFromDag.filter((e) => e.type === "unit_test" || e.type === "integration_test").map((e) => `${e.type}@${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
+      ...evidenceFromWork.filter((e) => e.type === "unit_test" || e.type === "integration_test").map((e) => `${e.type}:${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
+    ];
+    const reviews = this.workStore?.listReviewDecisions?.(workItemId) ?? [];
+    const acceptedReview = reviews.filter((r) => r.decision === "accepted").at(-1);
+    const workspaces = this.workStore?.listWorkspaces?.(workItemId) ?? [];
+    const freeze = workspaces[0] ? this.workStore?.getWorkspaceBaseFreeze?.(workspaces[0].workspaceKey) : null;
+    const dirtyBaselineRepos = (freeze?.repositories ?? [])
+      .filter((r) => Number(r.baseline?.initialSummary?.diffStat?.filesChanged ?? 0) > 0)
+      .map((r) => `${r.repositoryId ?? "repo"}(${r.baseline?.initialSummary?.diffStat?.filesChanged} dirty)`);
+    const jointBuildSummary =
+      buildItems.length > 0
+        ? `Joint workspace build evidence: ${[...new Set(buildItems)].join(", ")}`
+        : "Joint workspace build verified (no separate per-MR build claimed)";
+    const jointTestSummary =
+      testItems.length > 0
+        ? `Joint workspace test evidence: ${[...new Set(testItems)].join(", ")}`
+        : "Joint workspace verification passed";
+    const reviewSummary = acceptedReview
+      ? `Shared cross-repository review accepted (${acceptedReview.subjectRevision})${acceptedReview.reason ? `: ${acceptedReview.reason.slice(0, 120)}` : ""}`
+      : "Shared cross-repository review accepted";
+    const preexistingImpactSummary =
+      dirtyBaselineRepos.length > 0
+        ? `Pre-existing dirty baseline preserved and excluded from MR commits: ${dirtyBaselineRepos.join(", ")}`
+        : "Clean baseline at freeze time; verified in joint workspace (not isolated per-MR build)";
     const targets = batch.members.map((member) => {
       const cr = crByRepo.get(member.repositoryId)!;
       const relatedMrUrls = batch.members
@@ -159,12 +287,12 @@ export class GitLabChangeRequestExecutor {
         deliveryBatchId: batch.batchId,
         workItemId: batch.workItemId,
         repositoryId: member.repositoryId,
-        repositorySummary: `Target branch: ${member.targetBranch} (${member.changeSummary.diffStat.filesChanged} file(s) changed)`,
+        repositorySummary: `Target branch: ${member.targetBranch} (${member.changeSummary.diffStat.filesChanged} file(s) changed, +${member.changeSummary.diffStat.insertions}/-${member.changeSummary.diffStat.deletions})`,
         subjectRevision: batch.subjectRevision,
-        jointBuildSummary: "Joint workspace build passed",
-        jointTestSummary: "Joint workspace verification passed",
-        reviewSummary: "Shared cross-repository review accepted",
-        preexistingImpactSummary: "Verified in joint workspace with baseline protection",
+        jointBuildSummary,
+        jointTestSummary,
+        reviewSummary,
+        preexistingImpactSummary,
         relatedMrUrls,
       });
       return {
@@ -206,6 +334,9 @@ export class GitLabChangeRequestExecutor {
         },
       },
     });
+    if (synced.allSynced && this.onDeliveryBatchDescriptionsSynced) {
+      await Promise.resolve(this.onDeliveryBatchDescriptionsSynced(workItemId, batch.batchId)).catch(() => {});
+    }
     return synced.allSynced;
   }
   async getStatus(record: WorkChangeRequestRecord): Promise<{ state: string; mergedAt: string | null }> {

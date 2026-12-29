@@ -452,6 +452,63 @@ export class WorkOrchestrator {
   stageWork(input: SubmitWorkInput, now = Date.now()): WorkDetail {
     const work = this.workStore.createOrReuseWork(input, now);
     this.workStore.ensureRequirementSnapshot(work.workItemId, now);
+    // Spec §5.1 / P2-2: Detect potential overlap with prior retained multi-repo WorkItems on the same repository/scope.
+    if (!work.reusedExistingWork && this.deliveryBatches && this.changeRequests) {
+      try {
+        const recentWorks = this.workStore
+          .listRecentWorks(input.principalId, input.scope, 20)
+          .filter((item) => item.workItemId !== work.workItemId && item.repositoryId === work.repositoryId);
+        const previousModifications: PreviousTaskModification[] = [];
+        for (const prev of recentWorks) {
+          const prevAttempts = this.workStore.listAttempts(prev.workItemId);
+          const prevBatch = prevAttempts
+            .map((a) => this.deliveryBatches!.get(a.workAttemptId))
+            .find((b) => b !== null);
+          if (!prevBatch) continue;
+          const prevCrs = this.changeRequests.listForWork(prev.workItemId);
+          for (const member of prevBatch.members) {
+            const mrUrls = prevCrs
+              .filter((c) => c.repositoryIdentity.startsWith(member.repositoryId) && c.url)
+              .map((c) => c.url!);
+            const files = [
+              ...member.changeSummary.changedFiles,
+              ...member.changeSummary.addedFiles,
+              ...member.changeSummary.deletedFiles,
+            ];
+            for (const relativePath of files) {
+              previousModifications.push({
+                workItemId: prev.workItemId,
+                workAttemptId: prevBatch.workAttemptId,
+                repositoryId: member.repositoryId,
+                relativePath,
+                mrUrls,
+                restorable: true,
+              });
+            }
+          }
+        }
+        if (previousModifications.length > 0) {
+          const conflicts = this.checkPreviousTaskConflicts({
+            requestedPaths: previousModifications.map((m) => ({
+              repositoryId: m.repositoryId,
+              relativePath: m.relativePath,
+            })),
+            previousModifications,
+          });
+          if (conflicts.length > 0) {
+            this.workStore.recordAdvisoryEvent(
+              work.workItemId,
+              null,
+              "workspace.previous_task_conflict_advisory",
+              { conflictCount: conflicts.length, conflicts: conflicts.slice(0, 20) },
+              now,
+            );
+          }
+        }
+      } catch {
+        /* non-fatal advisory detection */
+      }
+    }
     const detail = this.detail(work.workItemId, input.principalId, input.scope);
     if (work.reusedExistingWork !== undefined) detail.work.reusedExistingWork = work.reusedExistingWork;
     if (work.deduplicationReason !== undefined) detail.work.deduplicationReason = work.deduplicationReason;
@@ -1270,6 +1327,32 @@ export class WorkOrchestrator {
       // Multi-repository publication requires a frozen delivery batch bound to
       // this exact attempt, composite subject revision, and expected repository member.
       if (multiRepoAuth) {
+        if (attempt.sequence > 1 && this.deliveryBatches && target.repositoryId) {
+          const priorAttempt = attempts
+            .filter((candidate) => candidate.sequence < attempt.sequence)
+            .sort((a, b) => b.sequence - a.sequence)[0];
+          const priorBatch = priorAttempt ? this.deliveryBatches.get(priorAttempt.workAttemptId) : null;
+          if (priorBatch) {
+            const priorPubs = this.publications.listPublications(workItemId).filter((p) => p.workAttemptId === priorAttempt!.workAttemptId);
+            const priorCrs = this.changeRequests?.listForWork(workItemId).filter((c) => c.workAttemptId === priorAttempt!.workAttemptId) ?? [];
+            const priorDeliveredRepos = priorBatch.members
+              .filter((m) => {
+                const pub = priorPubs.find((p) => p.repositoryId === m.repositoryId && p.state === "pushed");
+                const cr = pub ? priorCrs.find((c) => c.publicationId === pub.publicationId && c.state === "created") : undefined;
+                return Boolean(pub && cr);
+              })
+              .map((m) => m.repositoryId);
+            const redeliveryPlan = this.checkCrossAttemptRedelivery({
+              previousBatch: priorBatch,
+              deliveredRepositoryIds: priorDeliveredRepos,
+              previousAttemptRestoreState: "restored",
+              newAttemptDeltaRepositoryIds: [target.repositoryId],
+            });
+            if (!redeliveryPlan.canStartNewBaseline) {
+              throw new Error("REDELIVERY_RESTORE_CONFIRMATION_REQUIRED");
+            }
+          }
+        }
         let frozenBatch = this.deliveryBatches?.get(attempt.workAttemptId) ?? null;
         if (!frozenBatch && this.deliveryBatches && target.repositoryId) {
           const reviewedDag =
