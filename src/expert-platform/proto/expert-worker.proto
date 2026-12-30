@@ -151,6 +151,7 @@ message ClaimTaskResponse {
   string session_role = 33;
   string base_commit = 34;
   string work_attempt_id = 35;
+  string workspace_baseline_json = 36;
 }
 
 message LeaseRequest {

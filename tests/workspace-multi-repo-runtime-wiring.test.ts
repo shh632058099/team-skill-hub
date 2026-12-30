@@ -10,6 +10,7 @@ import type { SshTargetConfig } from "../src/expert-platform/ssh-target-config.j
 import type { SshTargetExecutor } from "../src/expert-platform/ssh-target-executor.js";
 import type { Claim } from "../src/expert-platform/task-store.js";
 import { createExpertWorkerRuntime } from "../src/expert-platform/worker-daemon.js";
+import { WorkspaceCheckpointStore } from "../src/expert-platform/workspace-checkpoint-store.js";
 import { WorkspacePhysicalLeaseStore } from "../src/expert-platform/workspace-physical-lease.js";
 import { verifySshRoleWriteBoundary } from "../src/expert-platform/workspace-role-isolation.js";
 
@@ -208,7 +209,7 @@ test("Docker agent executor uses role-enforced multiRepoIsolation mounts when co
           verificationSteps: [],
         },
       },
-    } as Claim;
+    } as unknown as Claim;
 
     const result = await execute(multiRepoClaim, new AbortController().signal);
     assert.equal(typeof result === "string" ? result : result.result, "done");
@@ -216,6 +217,111 @@ test("Docker agent executor uses role-enforced multiRepoIsolation mounts when co
     assert.ok(capturedArgs.includes(`type=bind,src=${ws},dst=/workspace,readonly`));
     assert.ok(capturedArgs.includes(`type=bind,src=${path.join(ws, "meta-app")},dst=/workspace/meta-app`));
   } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("docker multi-repo executor collects detached HEAD repo and passes rawIndexDigest to onMultiRepoFreeze", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "multi-repo-docker-detached-"));
+  const ws = path.join(root, "ws");
+  const repoRoot = path.join(root, "repos");
+  const tempRoot = path.join(root, "tmp");
+  mkdirSync(path.join(ws, "meta-app"), { recursive: true });
+  mkdirSync(repoRoot, { recursive: true });
+  mkdirSync(tempRoot, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: ws });
+  execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: ws });
+  execFileSync("git", ["config", "user.name", "T"], { cwd: ws });
+  writeFileSync(path.join(ws, "meta-app", "a.c"), "int a = 1;\n");
+  execFileSync("git", ["add", "."], { cwd: ws });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: ws });
+  // Put repo into detached HEAD state (git symbolic-ref exits 1)
+  execFileSync("git", ["checkout", "--detach", "HEAD"], { cwd: ws });
+  const leaseDb = new DatabaseSync(":memory:");
+  const checkpointStore = new WorkspaceCheckpointStore(":memory:");
+  try {
+    let frozenRepos: Array<{ branch: string; detached: boolean; rawIndexDigest?: string }> = [];
+    const execute = createDockerAgentExecutor({
+      backend: "codex",
+      image: "expert-image",
+      sourcePath: ws,
+      network: "expert-network",
+      envNames: [],
+      timeoutMs: 10_000,
+      multiRepoIsolation: {
+        role: "developer",
+        workspacePath: ws,
+        editablePaths: ["meta-app"],
+        writableBuildOutputPaths: [],
+        nestedRepositoryPaths: [],
+      },
+      physicalLeaseStore: new WorkspacePhysicalLeaseStore(leaseDb),
+      checkpointStore,
+      onStage: async () => {},
+      onMultiRepoFreeze: async ({ claim, repositories }) => {
+        frozenRepos = repositories;
+        return {
+          version: 1,
+          freezeId: "detached-baseline",
+          workAttemptId: claim.workAttemptId,
+          workItemId: claim.workItemId,
+          workspaceKey: claim.workspaceKey,
+          authorization: { deploymentId: "dep-docker", configVersion: 1 },
+          repositories: repositories.map((baseline) => ({ repositoryId: baseline.repositoryId, baseline })),
+        } as unknown as NonNullable<Claim["workspaceBaseline"]>;
+      },
+      runProcess: async () => "done",
+    });
+    const detachedModelConfig = {
+      providerId: "router",
+      model: "test",
+      baseUrl: "https://example.test",
+      wireApi: "responses" as const,
+      allowedEnvNames: [],
+    };
+    const claim = {
+      workerId: "worker-1",
+      taskId: "t-detached",
+      runId: "r-detached",
+      fencing: 1,
+      problem: "verify detached head",
+      modelConfig: detachedModelConfig,
+      schemaVersion: 3,
+      workspaceKey: "ws-detached",
+      workItemId: "wi-detached",
+      workAttemptId: "att-detached",
+      executionKind: "agent",
+      executionWorkspaceAccess: "read-write",
+      deploymentSnapshot: {
+        deploymentId: "dep-docker",
+        configVersion: 1,
+        runtimeProfile: "codex-workspace-write",
+        repository: null,
+        executor: { backend: "codex", modelConfig: detachedModelConfig },
+        workspaceAuthorization: {
+          version: 1,
+          deploymentId: "dep-docker",
+          configVersion: 1,
+          repositories: [
+            {
+              repository: { id: "repo-a", url: "https://example.test/a", branch: "main" },
+              repositoryPath: ".",
+              editablePaths: ["meta-app"],
+            },
+          ],
+          verificationSteps: [],
+        },
+      },
+    } as unknown as Claim;
+
+    await execute(claim, new AbortController().signal);
+    assert.equal(frozenRepos.length, 1);
+    assert.equal(frozenRepos[0]!.detached, true);
+    assert.equal(frozenRepos[0]!.branch, "HEAD");
+    assert.match(frozenRepos[0]!.rawIndexDigest ?? "", /^[a-f0-9]{64}$/);
+  } finally {
+    checkpointStore.close();
+    leaseDb.close();
     rmSync(root, { recursive: true, force: true });
   }
 });

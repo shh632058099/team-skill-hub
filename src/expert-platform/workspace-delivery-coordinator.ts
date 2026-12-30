@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { FrozenDeliveryBatch, WorkspaceDeliveryBatchStore } from "./workspace-delivery-batch-store.js";
 import {
   buildDeliveryIssueCommentKey,
@@ -38,8 +39,13 @@ export async function syncBatchDescriptions(input: {
   const targetIds = input.targets.map((target) => target.repositoryId);
   const members = new Set(memberIds);
   const targets = new Set(targetIds);
-  if (!memberIds.length || members.size !== memberIds.length || targets.size !== targetIds.length ||
-      targets.size !== members.size || targetIds.some((id) => !members.has(id))) {
+  if (
+    !memberIds.length ||
+    members.size !== memberIds.length ||
+    targets.size !== targetIds.length ||
+    targets.size !== members.size ||
+    targetIds.some((id) => !members.has(id))
+  ) {
     return { allSynced: false, failedRepositoryIds: [...new Set([...memberIds, ...targetIds])] };
   }
   const previous = new Map(input.store.listDescriptionSyncs(input.batch.batchId).map((row) => [row.repositoryId, row]));
@@ -49,9 +55,13 @@ export async function syncBatchDescriptions(input: {
     const prev = previous.get(target.repositoryId);
     try {
       const { start, end } = managedRegionMarkers(input.batch.batchId);
-      if (!target.managedBlock.startsWith(start) || !target.managedBlock.endsWith(end) ||
-          target.managedBlock.split(start).length !== 2 || target.managedBlock.split(end).length !== 2 ||
-          digestManagedRegion(target.managedBlock) !== target.desiredDigest) {
+      if (
+        !target.managedBlock.startsWith(start) ||
+        !target.managedBlock.endsWith(end) ||
+        target.managedBlock.split(start).length !== 2 ||
+        target.managedBlock.split(end).length !== 2 ||
+        digestManagedRegion(target.managedBlock) !== target.desiredDigest
+      ) {
         throw new Error("MR_DESCRIPTION_INVALID_MANAGED_BLOCK");
       }
       const current = await input.adapter.readDescription(target);
@@ -67,8 +77,13 @@ export async function syncBatchDescriptions(input: {
       const readback = await input.adapter.readDescription(target);
       const begin = readback.indexOf(start);
       const finish = readback.indexOf(end);
-      if (begin < 0 || finish < begin || readback.split(start).length !== 2 || readback.split(end).length !== 2 ||
-          readback.slice(begin, finish + end.length) !== target.managedBlock) {
+      if (
+        begin < 0 ||
+        finish < begin ||
+        readback.split(start).length !== 2 ||
+        readback.split(end).length !== 2 ||
+        readback.slice(begin, finish + end.length) !== target.managedBlock
+      ) {
         throw new Error("MR_DESCRIPTION_READBACK_MISMATCH");
       }
       input.store.upsertDescriptionSync({
@@ -101,7 +116,9 @@ export async function syncBatchDescriptions(input: {
   }
 
   const allExpected = input.batch.members.every((member) => {
-    const record = input.store.listDescriptionSyncs(input.batch.batchId).find((r) => r.repositoryId === member.repositoryId);
+    const record = input.store
+      .listDescriptionSyncs(input.batch.batchId)
+      .find((r) => r.repositoryId === member.repositoryId);
     return record?.status === "synced";
   });
   return { allSynced: allExpected && failedRepositoryIds.length === 0, failedRepositoryIds };
@@ -151,10 +168,34 @@ export async function syncBatchIssueComment(input: {
     deliveryBatchId: input.batch.batchId,
   });
   const marker = buildDeliveryIssueCommentMarker(input.batch.batchId);
+  const ownerId = randomUUID();
+  const claimed = input.store.claimIssueSync({
+    batchId: input.batch.batchId,
+    ownerId,
+    now,
+    leaseMs: 30_000,
+  });
+  if (!claimed) {
+    const existingRecord = input.store.getIssueSync(input.batch.batchId);
+    if (existingRecord && (existingRecord.status === "synced" || existingRecord.status === "exempt")) {
+      return { synced: true, status: existingRecord.status, commentId: existingRecord.commentId };
+    }
+    return {
+      synced: false,
+      status: existingRecord?.status === "blocked" ? "blocked" : "failed",
+      commentId: existingRecord?.commentId ?? null,
+    };
+  }
+  const persist = (record: Parameters<WorkspaceDeliveryBatchStore["upsertIssueSyncIfClaimed"]>[0]) =>
+    input.store.upsertIssueSyncIfClaimed(record, ownerId, Date.now());
+  let createUnresolved = input.store.getIssueSync(input.batch.batchId)?.lastError === "DELIVERY_ISSUE_CREATE_IN_FLIGHT";
   try {
     const existing = await input.adapter.findCommentByMarker(marker);
+    if (!input.store.ownsIssueSyncClaim(input.batch.batchId, ownerId)) {
+      return { synced: false, status: "failed", commentId: null };
+    }
     if (existing.length > 1) {
-      input.store.upsertIssueSync({
+      persist({
         batchId: input.batch.batchId,
         commentKey,
         commentId: null,
@@ -168,45 +209,86 @@ export async function syncBatchIssueComment(input: {
     let commentId: string;
     if (existing.length === 1) {
       commentId = existing[0]!.id;
+    } else if (createUnresolved) {
+      // Previous create outcome was ambiguous. Finding zero comments is not proof
+      // that GitLab rejected it, so do not issue another POST automatically.
+      persist({
+        batchId: input.batch.batchId,
+        commentKey,
+        commentId: null,
+        expectedUrls: [...input.expectedMrUrls],
+        status: "failed",
+        lastError: "DELIVERY_ISSUE_CREATE_IN_FLIGHT",
+        updatedAt: Date.now(),
+      });
+      return { synced: false, status: "failed", commentId: null };
     } else {
-      const body = [marker, "多仓库交付已完成，本次关联 MR：", ...input.expectedMrUrls.map((url) => `- ${url}`)].join("\n");
+      const body = [marker, "多仓库交付已完成，本次关联 MR：", ...input.expectedMrUrls.map((url) => `- ${url}`)].join(
+        "\n",
+      );
+      if (
+        !persist({
+          batchId: input.batch.batchId,
+          commentKey,
+          commentId: null,
+          expectedUrls: [...input.expectedMrUrls],
+          status: "pending",
+          lastError: "DELIVERY_ISSUE_CREATE_IN_FLIGHT",
+          updatedAt: Date.now(),
+        })
+      ) {
+        return { synced: false, status: "failed", commentId: null };
+      }
+      createUnresolved = true;
       const created = await input.adapter.createComment(body, commentKey);
       commentId = created.id;
     }
     const readback = await input.adapter.readComment(commentId);
-    if (!verifyDeliveryIssueComment({ body: readback.body, deliveryBatchId: input.batch.batchId, expectedMrUrls: input.expectedMrUrls })) {
-      input.store.upsertIssueSync({
+    if (
+      !verifyDeliveryIssueComment({
+        body: readback.body,
+        deliveryBatchId: input.batch.batchId,
+        expectedMrUrls: input.expectedMrUrls,
+      })
+    ) {
+      persist({
         batchId: input.batch.batchId,
         commentKey,
         commentId,
         expectedUrls: [...input.expectedMrUrls],
         status: "failed",
-        lastError: "DELIVERY_ISSUE_READBACK_MISMATCH",
-        updatedAt: now,
+        lastError: createUnresolved ? "DELIVERY_ISSUE_CREATE_IN_FLIGHT" : "DELIVERY_ISSUE_READBACK_MISMATCH",
+        updatedAt: Date.now(),
       });
       return { synced: false, status: "failed", commentId };
     }
-    input.store.upsertIssueSync({
-      batchId: input.batch.batchId,
-      commentKey,
-      commentId,
-      expectedUrls: [...input.expectedMrUrls],
-      status: "synced",
-      lastError: null,
-      updatedAt: now,
-    });
+    if (
+      !persist({
+        batchId: input.batch.batchId,
+        commentKey,
+        commentId,
+        expectedUrls: [...input.expectedMrUrls],
+        status: "synced",
+        lastError: null,
+        updatedAt: Date.now(),
+      })
+    ) {
+      return { synced: false, status: "failed", commentId };
+    }
     return { synced: true, status: "synced", commentId };
   } catch (error) {
     const message = error instanceof Error ? error.message : "DELIVERY_ISSUE_SYNC_FAILED";
-    input.store.upsertIssueSync({
+    persist({
       batchId: input.batch.batchId,
       commentKey,
       commentId: null,
       expectedUrls: [...input.expectedMrUrls],
       status: "failed",
-      lastError: message,
-      updatedAt: now,
+      lastError: createUnresolved ? "DELIVERY_ISSUE_CREATE_IN_FLIGHT" : message,
+      updatedAt: Date.now(),
     });
     return { synced: false, status: "failed", commentId: null };
+  } finally {
+    input.store.releaseIssueSyncClaim(input.batch.batchId, ownerId);
   }
 }

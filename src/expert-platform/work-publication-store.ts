@@ -22,6 +22,7 @@ export interface PublicationExecutionSnapshot {
   allowedPushRemote: string;
   credentialRef?: string;
   expectedContentRevision: string;
+  expectedSubjectRevision?: string;
   approvedChangeSummary: WorkspaceChangeSummary;
   initialDirtyDigests?: Record<string, string>;
 }
@@ -602,9 +603,7 @@ export class WorkPublicationStore {
       ? "(state='blocked' AND last_error_code IN ('PUBLICATION_PUSH_OUTCOME_UNKNOWN','WORK_CANCELLED_OUTCOME_UNKNOWN'))"
       : "(state='blocked' AND last_error_code IN ('PUBLICATION_PUSH_OUTCOME_UNKNOWN','WORK_CANCELLED_OUTCOME_UNKNOWN') AND json_extract(execution_snapshot_json,'$.executionEnvironment.kind')='ssh-target')";
     const hasLeaseTable = Boolean(
-      this.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'")
-        .get(),
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'").get(),
     );
     const leaseFilterSql = hasLeaseTable
       ? "AND NOT EXISTS (" +
@@ -647,11 +646,7 @@ export class WorkPublicationStore {
       const publication = this.fromRow(row);
       if (!publication.executionSnapshot) throw new Error("PUBLICATION_EXECUTION_SNAPSHOT_MISSING");
       const operation: "prepare" | "push" | "reconcile" =
-        publication.state === "preparing"
-          ? "prepare"
-          : publication.state === "approved"
-            ? "push"
-            : "reconcile";
+        publication.state === "preparing" ? "prepare" : publication.state === "approved" ? "push" : "reconcile";
       const fencing = Number(row.operation_fencing ?? 0) + 1;
       const nextState: WorkPublicationState =
         operation === "push" ? "pushing" : operation === "prepare" ? "preparing" : "blocked";
@@ -860,9 +855,8 @@ export class WorkPublicationStore {
     }
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const row = this.db
-        .prepare("SELECT * FROM work_publications WHERE publication_id=?")
-        .get(publicationId) as Row | undefined;
+      const row = this.db.prepare("SELECT * FROM work_publications WHERE publication_id=?").get(publicationId) as
+        Row | undefined;
       if (!row) throw new Error("PUBLICATION_NOT_FOUND");
       const leaseUntil = Number(row.operation_lease_until ?? 0);
       if (

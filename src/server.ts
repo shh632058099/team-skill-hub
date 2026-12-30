@@ -1,4 +1,5 @@
 import { createMcpFastifyApp } from "@modelcontextprotocol/fastify";
+import type { FastifyReply } from "fastify";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import { createHash } from "node:crypto";
 import { diffLines } from "diff";
@@ -38,17 +39,10 @@ import {
   type WorkEventActor,
   type WorkStatus,
 } from "./expert-platform/work-orchestration-store.js";
-import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrator } from "./expert-platform/work-orchestrator.js";
-import { WorkspaceCheckpointStore } from "./expert-platform/workspace-checkpoint-store.js";
 import { WorkspaceDeliveryBatchStore } from "./expert-platform/workspace-delivery-batch-store.js";
-import { WorkspacePhysicalLeaseStore } from "./expert-platform/workspace-physical-lease.js";
 import { WorkspaceRecoveryArtifactStore } from "./expert-platform/workspace-recovery-artifact-store.js";
-import {
-  handleWorkspaceRestoreApply,
-  handleWorkspaceRestorePreview,
-  loadRestoreItemsFromStores,
-} from "./expert-platform/workspace-restore-http.js";
+import { encodeWorkspaceRecoveryArtifactUpload } from "./expert-platform/workspace-recovery-upload-codec.js";
 import { WorkspaceRestoreRecordStore } from "./expert-platform/workspace-restore-record-store.js";
 import { McpWorkAdapter } from "./expert-platform/mcp-work-adapter.js";
 import { GitLabIssueInbox } from "./expert-platform/gitlab-issue-inbox.js";
@@ -1331,10 +1325,11 @@ export async function startServer(
       approvalDecisions: approvals.map((item) => ({ decision: item.decision })),
       interventionSummary: runtime.work.getWorkInterventionSummary(workItemId),
     });
-    const restoreRecord = [...detail.attempts]
-      .reverse()
-      .map((attempt) => restoreRecordStore.get(attempt.workAttemptId))
-      .find((item) => item !== null) ?? null;
+    const restoreRecord =
+      [...detail.attempts]
+        .reverse()
+        .map((attempt) => restoreRecordStore.get(attempt.workAttemptId))
+        .find((item) => item !== null) ?? null;
     const restoreStatus = restoreRecord
       ? {
           workAttemptId: restoreRecord.workAttemptId,
@@ -2285,97 +2280,111 @@ export async function startServer(
   const restoreRecordStore = new WorkspaceRestoreRecordStore(
     path.join(restoreDataRoot, "workspace-restore-records.sqlite"),
   );
-  const restoreCheckpointStore = new WorkspaceCheckpointStore(
-    path.join(restoreDataRoot, "workspace-checkpoints.sqlite"),
-  );
-  const restoreRecoveryArtifactStore = new WorkspaceRecoveryArtifactStore(
+  const restoreRecoveryArtifactDir =
     process.env.EXPERT_RECOVERY_ARTIFACT_ROOT?.trim() ||
-      (workRuntimeDb
-        ? path.join(path.dirname(workRuntimeDb), "workspace-recovery-artifacts")
-        : path.join(config.dataDir, "workspace-recovery-artifacts")),
+    (workRuntimeDb
+      ? path.join(path.dirname(workRuntimeDb), "workspace-recovery-artifacts")
+      : path.join(config.dataDir, "workspace-recovery-artifacts"));
+  const restoreRecoveryArtifactStore = new WorkspaceRecoveryArtifactStore(restoreRecoveryArtifactDir);
+  const restoreWorkerRegistry = new PersistentWorkerRegistry(
+    process.env.EXPERT_WORKER_REGISTRY_DB?.trim() || path.join(restoreDataRoot, "expert-workers.sqlite"),
   );
-  const restoreLeaseDb = new DatabaseSync(path.join(config.dataDir, "db", "workspace-physical-leases.sqlite"));
-  const restorePhysicalLeases = new WorkspacePhysicalLeaseStore(restoreLeaseDb);
   app.addHook("onClose", async () => {
     restoreRecordStore.close();
-    restoreCheckpointStore.close();
-    restoreLeaseDb.close();
+    restoreWorkerRegistry.close();
   });
+
+  const restoreSuperseded = (workItemId: string, attemptId: string, physicalPath: string, ownerId: string) => {
+    const { work } = requireWorkRuntime();
+    const attempts = work.listAttempts(workItemId);
+    const sequence = attempts.find((attempt) => attempt.workAttemptId === attemptId)?.sequence;
+    if (sequence === undefined) return true;
+    const newer = new Set(
+      attempts.filter((attempt) => attempt.sequence > sequence).map((attempt) => attempt.workAttemptId),
+    );
+    return work
+      .listWorkspaces(workItemId)
+      .some(
+        (workspace) =>
+          newer.has(workspace.workAttemptId) &&
+          workspace.path === physicalPath &&
+          workspace.ownerWorkerId === ownerId &&
+          work.getWorkspaceExecutionBinding(workspace.workspaceKey)?.ownerWorkerId === ownerId,
+      );
+  };
+
+  const enqueueWorkspaceRestore = (
+    workItemId: string,
+    requestedAttemptId: string | undefined,
+    operation: "preview" | "apply",
+    confirmed: boolean,
+    reply: FastifyReply,
+  ) => {
+    const { work } = requireWorkRuntime();
+    const item = work.getWorkInternal(workItemId);
+    const attempts = work.listAttempts(item.workItemId);
+    const attemptId =
+      requestedAttemptId?.trim() ||
+      [...attempts].reverse().find((attempt) => restoreRecordStore.get(attempt.workAttemptId))?.workAttemptId;
+    const record =
+      attemptId && attempts.some((attempt) => attempt.workAttemptId === attemptId)
+        ? restoreRecordStore.get(attemptId)
+        : null;
+    if (!record || record.workItemId !== item.workItemId) {
+      return reply.code(404).send({ error: "WORKSPACE_RECOVERY_MISSING" });
+    }
+    if (operation === "apply" && !confirmed) {
+      return reply.code(400).send({ error: "WORKSPACE_RESTORE_CONFIRMATION_REQUIRED" });
+    }
+    try {
+      restoreRecordStore.assertRestorable(record.workAttemptId, Date.now());
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "WORKSPACE_RESTORE_FAILED";
+      return reply
+        .code(code === "WORKSPACE_RECOVERY_EXPIRED" ? 410 : code === "WORKSPACE_RECOVERY_MISSING" ? 404 : 409)
+        .send({ error: code });
+    }
+    const workspace = work.listWorkspaces(item.workItemId).find((entry) => entry.workspaceKey === record.workspaceKey);
+    const binding = workspace && work.getWorkspaceExecutionBinding(workspace.workspaceKey);
+    if (
+      !workspace ||
+      workspace.workAttemptId !== record.workAttemptId ||
+      workspace.path !== record.physicalWorkspaceId ||
+      !workspace.ownerWorkerId ||
+      !binding ||
+      binding.ownerWorkerId !== workspace.ownerWorkerId ||
+      (binding.kind !== "ephemeral-docker" && (binding.kind !== "ssh-target" || !binding.targetRef))
+    ) {
+      return reply.code(409).send({ error: "WORKSPACE_RESTORE_OWNER_BINDING_REQUIRED" });
+    }
+    if (restoreSuperseded(item.workItemId, record.workAttemptId, record.physicalWorkspaceId, binding.ownerWorkerId)) {
+      return reply.code(409).send({ error: "WORKSPACE_RESTORE_SUPERSEDED" });
+    }
+    const delegated = restoreRecordStore.enqueueRemoteRequest({
+      workAttemptId: record.workAttemptId,
+      workItemId: item.workItemId,
+      ownerWorkerId: binding.ownerWorkerId,
+      physicalWorkspaceId: record.physicalWorkspaceId,
+      targetRef: binding.kind === "ssh-target" ? binding.targetRef : null,
+      operation,
+      operator: adminPrincipal.id,
+    });
+    return reply.code(202).send({
+      status: "delegated_to_worker",
+      requestId: delegated.requestId,
+      ownerWorkerId: delegated.ownerWorkerId,
+      workAttemptId: record.workAttemptId,
+      physicalWorkspaceId: record.physicalWorkspaceId,
+      operation,
+    });
+  };
 
   app.get<{ Params: { id: string }; Querystring: { workAttemptId?: string } }>(
     "/admin/api/work-items/:id/restore-preview",
     async (request, reply) => {
       if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
       if (!/^[a-f0-9-]{36}$/i.test(request.params.id)) return reply.code(400).send({ error: "invalid WorkItem ID" });
-      const runtime = requireWorkRuntime();
-      const work = runtime.work.getWorkInternal(request.params.id);
-      const attemptId =
-        request.query.workAttemptId?.trim() ||
-        [...runtime.work.listAttempts(work.workItemId)]
-          .reverse()
-          .find((attempt) => restoreRecordStore.get(attempt.workAttemptId) !== null)?.workAttemptId ||
-        runtime.work.listAttempts(work.workItemId).at(-1)?.workAttemptId ||
-        "";
-      if (!attemptId) return reply.code(404).send({ error: "WORKSPACE_RECOVERY_MISSING" });
-      const existingRecord = restoreRecordStore.get(attemptId);
-      if (existingRecord && !existsSync(existingRecord.physicalWorkspaceId)) {
-        return reply.code(409).send({
-          error: "WORKSPACE_RESTORE_REMOTE_TARGET_REQUIRED",
-          workAttemptId: attemptId,
-          physicalWorkspaceId: existingRecord.physicalWorkspaceId,
-          hint: "Physical workspace resides on a remote SSH host not mounted in this Hub container; execute Scheme C restore on the owning Worker host.",
-        });
-      }
-      const heldLease: { current: { physicalWorkspaceId: string; fencing: number } | null } = { current: null };
-      try {
-        const result = handleWorkspaceRestorePreview(
-          {
-            restoreRecordStore,
-            hasWritePermission: () => true,
-            loadRestoreItems: (record) => loadRestoreItemsFromStores(restoreRecoveryArtifactStore, restoreCheckpointStore, record),
-            withExclusiveLock: (_id, action) => action(),
-            acquirePreviewIsolation: (physicalWorkspaceId, now) => {
-              const lease = restorePhysicalLeases.acquire({
-                physicalWorkspaceId,
-                workItemId: work.workItemId,
-                workerId: `admin-restore:${adminPrincipal.id}`,
-                now,
-                durationMs: 30_000,
-              });
-              heldLease.current = { physicalWorkspaceId, fencing: lease.fencing };
-              return {
-                kind: "fenced-physical-lease",
-                physicalWorkspaceId,
-                fencing: lease.fencing,
-                assertHeld: () => {
-                  restorePhysicalLeases.assertHeld({
-                    physicalWorkspaceId,
-                    workItemId: work.workItemId,
-                    workerId: `admin-restore:${adminPrincipal.id}`,
-                    fencing: lease.fencing,
-                    now: Date.now(),
-                  });
-                },
-              };
-            },
-          },
-          { principalId: adminPrincipal.id, workAttemptId: attemptId },
-        );
-        return reply.code(result.statusCode).send(result.body);
-      } finally {
-        if (heldLease.current) {
-          try {
-            restorePhysicalLeases.release({
-              physicalWorkspaceId: heldLease.current.physicalWorkspaceId,
-              workItemId: work.workItemId,
-              workerId: `admin-restore:${adminPrincipal.id}`,
-              fencing: heldLease.current.fencing,
-            });
-          } catch {
-            /* best-effort release */
-          }
-        }
-      }
+      return enqueueWorkspaceRestore(request.params.id, request.query.workAttemptId, "preview", false, reply);
     },
   );
 
@@ -2384,73 +2393,184 @@ export async function startServer(
     async (request, reply) => {
       if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
       if (!/^[a-f0-9-]{36}$/i.test(request.params.id)) return reply.code(400).send({ error: "invalid WorkItem ID" });
-      const runtime = requireWorkRuntime();
-      const work = runtime.work.getWorkInternal(request.params.id);
-      const attemptId =
-        request.body?.workAttemptId?.trim() ||
-        [...runtime.work.listAttempts(work.workItemId)]
-          .reverse()
-          .find((attempt) => restoreRecordStore.get(attempt.workAttemptId) !== null)?.workAttemptId ||
-        runtime.work.listAttempts(work.workItemId).at(-1)?.workAttemptId ||
-        "";
-      if (!attemptId) return reply.code(404).send({ error: "WORKSPACE_RECOVERY_MISSING" });
-      const existingRecord = restoreRecordStore.get(attemptId);
-      if (existingRecord && !existsSync(existingRecord.physicalWorkspaceId)) {
-        return reply.code(409).send({
-          error: "WORKSPACE_RESTORE_REMOTE_TARGET_REQUIRED",
-          workAttemptId: attemptId,
-          physicalWorkspaceId: existingRecord.physicalWorkspaceId,
-          hint: "Physical workspace resides on a remote SSH host not mounted in this Hub container; execute Scheme C restore on the owning Worker host.",
-        });
-      }
-      const result = handleWorkspaceRestoreApply(
-        {
-          restoreRecordStore,
-          hasWritePermission: () => true,
-          loadRestoreItems: (record) => loadRestoreItemsFromStores(restoreRecoveryArtifactStore, restoreCheckpointStore, record),
-          withExclusiveLock: (physicalWorkspaceId, action) => {
-            const now = Date.now();
-            const lease = restorePhysicalLeases.acquire({
-              physicalWorkspaceId,
-              workItemId: work.workItemId,
-              workerId: `admin-restore:${adminPrincipal.id}`,
-              now,
-              durationMs: 60_000,
-            });
-            try {
-              return action({
-                kind: "fenced-physical-lease",
-                physicalWorkspaceId,
-                fencing: lease.fencing,
-                assertHeld: () => {
-                  restorePhysicalLeases.assertHeld({
-                    physicalWorkspaceId,
-                    workItemId: work.workItemId,
-                    workerId: `admin-restore:${adminPrincipal.id}`,
-                    fencing: lease.fencing,
-                    now: Date.now(),
-                  });
-                },
-              });
-            } finally {
-              try {
-                restorePhysicalLeases.release({
-                  physicalWorkspaceId,
-                  workItemId: work.workItemId,
-                  workerId: `admin-restore:${adminPrincipal.id}`,
-                  fencing: lease.fencing,
-                });
-              } catch {
-                /* best-effort release */
-              }
-            }
-          },
-        },
-        { principalId: adminPrincipal.id, workAttemptId: attemptId, confirmed: request.body?.confirmed === true },
+      return enqueueWorkspaceRestore(
+        request.params.id,
+        request.body?.workAttemptId,
+        "apply",
+        request.body?.confirmed === true,
+        reply,
       );
-      return reply.code(result.statusCode).send(result.body);
     },
   );
+
+  app.get<{ Params: { id: string; requestId: string } }>(
+    "/admin/api/work-items/:id/restore/requests/:requestId",
+    async (request, reply) => {
+      if (!hasAdminAccess(request)) return reply.code(403).send({ error: "admin API access denied" });
+      if (!/^[a-f0-9-]{36}$/i.test(request.params.id) || !/^[a-f0-9-]{36}$/i.test(request.params.requestId)) {
+        return reply.code(400).send({ error: "invalid ID" });
+      }
+      const req = restoreRecordStore.getRemoteRequest(request.params.requestId);
+      if (!req || req.workItemId !== request.params.id) {
+        return reply.code(404).send({ error: "WORKSPACE_REMOTE_RESTORE_NOT_FOUND" });
+      }
+      return reply.code(200).send({
+        requestId: req.requestId,
+        workItemId: req.workItemId,
+        workAttemptId: req.workAttemptId,
+        ownerWorkerId: req.ownerWorkerId,
+        operation: req.operation,
+        status: req.status,
+        fencing: req.fencing,
+        result: req.resultJson ? JSON.parse(req.resultJson) : null,
+        errorCode: req.errorCode,
+        updatedAt: req.updatedAt,
+      });
+    },
+  );
+
+  app.post("/api/workers/remote-restore/claim", async (request, reply) => {
+    const workerId = String(request.headers["x-expert-worker-id"] ?? "").trim();
+    const auth = String(request.headers.authorization ?? "");
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!workerId || !token || !restoreWorkerRegistry.authenticate(workerId, token)) {
+      return reply.code(401).send({ error: "WORKER_UNAUTHENTICATED" });
+    }
+    const claimed = restoreRecordStore.claimRemoteRequest(workerId, Date.now(), 60_000);
+    if (!claimed) return reply.code(200).send({ hasRequest: false });
+    let record;
+    try {
+      record = restoreRecordStore.assertRestorable(claimed.workAttemptId, Date.now());
+      if (restoreSuperseded(claimed.workItemId, claimed.workAttemptId, claimed.physicalWorkspaceId, workerId)) {
+        throw new Error("WORKSPACE_RESTORE_SUPERSEDED");
+      }
+    } catch (error) {
+      const errorCode = error instanceof Error ? error.message : "WORKSPACE_RECOVERY_MISSING";
+      restoreRecordStore.completeRemoteRequest({
+        requestId: claimed.requestId,
+        workerId,
+        fencing: claimed.fencing,
+        success: false,
+        errorCode,
+      });
+      return reply.code(200).send({ hasRequest: false });
+    }
+    let recoveryArtifactBase64: string | undefined;
+    try {
+      const inspected = restoreRecoveryArtifactStore.inspect(record.artifactId, record.manifestDigest);
+      recoveryArtifactBase64 = encodeWorkspaceRecoveryArtifactUpload(inspected).toString("base64");
+    } catch {
+      recoveryArtifactBase64 = undefined;
+    }
+    return reply.code(200).send({
+      hasRequest: true,
+      request: {
+        requestId: claimed.requestId,
+        workAttemptId: claimed.workAttemptId,
+        workItemId: claimed.workItemId,
+        physicalWorkspaceId: claimed.physicalWorkspaceId,
+        ...(claimed.targetRef ? { targetRef: claimed.targetRef } : {}),
+        operation: claimed.operation,
+        operator: claimed.operator,
+        fencing: claimed.fencing,
+        artifactId: record.artifactId,
+        manifestDigest: record.manifestDigest,
+        ...(recoveryArtifactBase64 ? { recoveryArtifactBase64 } : {}),
+      },
+    });
+  });
+
+  app.post<{
+    Body: {
+      requestId?: string;
+      fencing?: number;
+      entry?: import("./expert-platform/workspace-restore-engine.js").WorkspaceRestoreLogEntry;
+    };
+  }>("/api/workers/remote-restore/progress", async (request, reply) => {
+    const workerId = String(request.headers["x-expert-worker-id"] ?? "").trim();
+    const auth = String(request.headers.authorization ?? "");
+    if (
+      !workerId ||
+      !auth.startsWith("Bearer ") ||
+      !restoreWorkerRegistry.authenticate(workerId, auth.slice(7).trim())
+    ) {
+      return reply.code(401).send({ error: "WORKER_UNAUTHENTICATED" });
+    }
+    const { requestId, fencing, entry } = request.body ?? {};
+    if (
+      typeof requestId !== "string" ||
+      typeof fencing !== "number" ||
+      !Number.isSafeInteger(fencing) ||
+      fencing < 1 ||
+      !entry ||
+      typeof entry.repositoryId !== "string" ||
+      typeof entry.relativePath !== "string" ||
+      !["already_restored", "restore_modify", "restore_delete", "restore_recreate"].includes(entry.action) ||
+      !["restored", "skipped_already_restored"].includes(entry.status) ||
+      !Number.isFinite(entry.restoredAt)
+    ) {
+      return reply.code(400).send({ error: "INVALID_RESTORE_PROGRESS" });
+    }
+    try {
+      restoreRecordStore.recordRemoteProgress({ requestId, workerId, fencing, entry });
+      return reply.code(200).send({ status: "recorded" });
+    } catch (error) {
+      return reply
+        .code(409)
+        .send({ error: error instanceof Error ? error.message : "WORKSPACE_RESTORE_PROGRESS_FAILED" });
+    }
+  });
+
+  app.post<{
+    Body: {
+      requestId?: string;
+      fencing?: number;
+      success?: boolean;
+      result?: unknown;
+      errorCode?: string;
+      restoredLogs?: Array<{
+        repositoryId: string;
+        relativePath: string;
+        action: "already_restored" | "restore_modify" | "restore_recreate" | "restore_delete" | "conflict";
+        operator: string;
+        restoredAt: number;
+        status: "restored" | "skipped_already_restored";
+      }>;
+    };
+  }>("/api/workers/remote-restore/complete", async (request, reply) => {
+    const workerId = String(request.headers["x-expert-worker-id"] ?? "").trim();
+    const auth = String(request.headers.authorization ?? "");
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : "";
+    if (!workerId || !token || !restoreWorkerRegistry.authenticate(workerId, token)) {
+      return reply.code(401).send({ error: "WORKER_UNAUTHENTICATED" });
+    }
+    const body = request.body ?? {};
+    if (!body.requestId) return reply.code(400).send({ error: "INVALID_REQUEST_ID" });
+    if (typeof body.fencing !== "number" || !Number.isSafeInteger(body.fencing) || body.fencing < 1) {
+      return reply.code(400).send({ error: "WORKSPACE_REMOTE_RESTORE_FENCING_REQUIRED" });
+    }
+    try {
+      const done = restoreRecordStore.completeRemoteRequest({
+        requestId: body.requestId,
+        workerId,
+        fencing: body.fencing,
+        success: body.success === true,
+        ...(body.result !== undefined ? { result: body.result } : {}),
+        ...(body.errorCode ? { errorCode: body.errorCode } : {}),
+        ...(body.restoredLogs ? { restoredLogs: body.restoredLogs } : {}),
+      });
+      return reply.code(200).send({ status: done.status, requestId: done.requestId });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "WORKSPACE_RESTORE_REMOTE_FAILED";
+      const code =
+        msg === "WORKSPACE_REMOTE_RESTORE_STALE_FENCING" || msg === "WORKSPACE_REMOTE_RESTORE_LEASE_EXPIRED"
+          ? 409
+          : msg === "WORKSPACE_REMOTE_RESTORE_FENCING_REQUIRED"
+            ? 400
+            : 404;
+      return reply.code(code).send({ error: msg });
+    }
+  });
 
   app.post<{
     Params: { id: string };
@@ -2854,11 +2974,19 @@ export async function startServer(
         .max(100)
         .optional()
         .default([]),
-      workspaceRepositories: z.array(z.object({
-        repositoryId: z.string().trim().min(1).max(200),
-        repositoryPath: z.string().min(1).max(4096),
-        editablePaths: z.array(z.string().min(1).max(4096)).min(1).max(100),
-      }).strict()).min(1).max(100).optional(),
+      workspaceRepositories: z
+        .array(
+          z
+            .object({
+              repositoryId: z.string().trim().min(1).max(200),
+              repositoryPath: z.string().min(1).max(4096),
+              editablePaths: z.array(z.string().min(1).max(4096)).min(1).max(100),
+            })
+            .strict(),
+        )
+        .min(1)
+        .max(100)
+        .optional(),
       principals: z.array(z.string().trim().min(1).max(200)).max(100),
       runtimeProfile: z.enum(RUNTIME_PROFILE_IDS),
       executor: z

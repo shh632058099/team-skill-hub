@@ -1,4 +1,15 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
@@ -17,9 +28,12 @@ export interface PublicationCommitMetadata {
 
 export interface PrepareGitPublicationInput {
   workspacePath: string;
+  repositoryPath?: string;
   sourceSubjectRevision: string;
   expectedContentRevision: string;
+  expectedSubjectRevision?: string;
   approvedChangeSummary: WorkspaceChangeSummary;
+  initialDirtyDigests?: Record<string, string>;
   baseCommit: string;
   repositoryUrl: string;
   remoteName?: string;
@@ -248,7 +262,11 @@ export async function pushGitPublication(input: PushGitPublicationInput): Promis
         .split(/\r?\n/)
         .map((item) => item.trim())
         .filter(Boolean);
-      if (remoteName === "origin" ? (remoteNames.length !== 1 || remoteNames[0] !== "origin") : !remoteNames.includes(remoteName)) {
+      if (
+        remoteName === "origin"
+          ? remoteNames.length !== 1 || remoteNames[0] !== "origin"
+          : !remoteNames.includes(remoteName)
+      ) {
         throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
       }
       await verifyPublicationRemote({
@@ -312,52 +330,141 @@ export async function prepareGitPublication(input: PrepareGitPublicationInput): 
     defaultBranch: input.defaultBranch,
     protectedBranches: input.protectedBranches,
   });
-  if (input.sourceSubjectRevision !== "workspace:" + input.expectedContentRevision)
-    throw new Error("PUBLICATION_SOURCE_STALE");
+  const repoPath =
+    input.repositoryPath && input.repositoryPath !== "."
+      ? path.resolve(input.workspacePath, input.repositoryPath)
+      : input.workspacePath;
+  const subjectMatches = input.expectedSubjectRevision
+    ? input.sourceSubjectRevision === input.expectedSubjectRevision
+    : input.sourceSubjectRevision === "workspace:" + input.expectedContentRevision ||
+      (input.approvedChangeSummary.compositeSubjectRevision !== undefined &&
+        input.sourceSubjectRevision === input.approvedChangeSummary.compositeSubjectRevision);
+  if (!subjectMatches) throw new Error("PUBLICATION_SOURCE_STALE");
   if (input.approvedChangeSummary.baseCommit.toLowerCase() !== input.baseCommit.toLowerCase())
     throw new Error("PUBLICATION_BASE_MISMATCH");
 
-  const baseExists = await runGit(input.workspacePath, ["cat-file", "-e", input.baseCommit + "^{commit}"], {
+  const baseExists = await runGit(repoPath, ["cat-file", "-e", input.baseCommit + "^{commit}"], {
     allowFailure: true,
   });
   if (baseExists.code !== 0) throw new Error("PUBLICATION_BASE_MISMATCH");
 
-  const current = await computeWorkspaceChangeSummary(input.workspacePath, input.baseCommit);
-  if (
-    current.contentRevision !== input.expectedContentRevision ||
-    !summariesMatch(current, input.approvedChangeSummary)
-  )
-    throw new Error("PUBLICATION_SOURCE_STALE");
-  if (current.diffStat.filesChanged === 0) throw new Error("PUBLICATION_CONTENT_MISMATCH");
+  const current = await computeWorkspaceChangeSummary(repoPath, input.baseCommit);
+  let effectivePaths: string[];
+  if (input.initialDirtyDigests && Object.keys(input.initialDirtyDigests).length > 0) {
+    const approvedPaths = [
+      ...input.approvedChangeSummary.changedFiles,
+      ...input.approvedChangeSummary.addedFiles,
+      ...input.approvedChangeSummary.deletedFiles,
+    ].sort();
+    const currentAll = [...current.changedFiles, ...current.addedFiles, ...current.deletedFiles];
+    const netCurrent: string[] = [];
+    for (const rel of currentAll) {
+      const baselineDigest = input.initialDirtyDigests[rel];
+      if (baselineDigest === undefined) {
+        netCurrent.push(rel);
+        continue;
+      }
+      const full = path.resolve(repoPath, rel);
+      let currentDigest: string;
+      if (!existsSync(full)) {
+        currentDigest = "DELETED";
+      } else {
+        const st = lstatSync(full);
+        if (st.isSymbolicLink()) {
+          currentDigest = `120000:${createHash("sha256")
+            .update(Buffer.from(readlinkSync(full), "utf8"))
+            .digest("hex")}`;
+        } else {
+          const modeStr = st.mode & 0o111 ? "100755" : "100644";
+          currentDigest = `${modeStr}:${createHash("sha256").update(readFileSync(full)).digest("hex")}`;
+        }
+      }
+      if (currentDigest !== baselineDigest) {
+        throw new Error("PUBLICATION_PREEXISTING_DIRTY_CONFLICT");
+      }
+    }
+    netCurrent.sort();
+    if (
+      current.contentRevision !== input.expectedContentRevision ||
+      netCurrent.join("\0") !== approvedPaths.join("\0")
+    ) {
+      throw new Error("PUBLICATION_SOURCE_STALE");
+    }
+    effectivePaths = netCurrent;
+  } else {
+    if (
+      current.contentRevision !== input.expectedContentRevision ||
+      !summariesMatch(current, input.approvedChangeSummary)
+    )
+      throw new Error("PUBLICATION_SOURCE_STALE");
+    effectivePaths = [...current.changedFiles, ...current.addedFiles, ...current.deletedFiles].sort();
+  }
+  if (effectivePaths.length === 0) throw new Error("PUBLICATION_CONTENT_MISMATCH");
 
   const remoteName = input.remoteName ?? "origin";
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(remoteName)) throw new Error("PUBLICATION_NOT_ALLOWED");
-  const remotes = (await runGit(input.workspacePath, ["remote"])).stdout
+  const remotes = (await runGit(repoPath, ["remote"])).stdout
     .split(/\r?\n/)
     .map((item) => item.trim())
     .filter(Boolean);
-  if (remoteName === "origin" ? (remotes.length !== 1 || remotes[0] !== "origin") : !remotes.includes(remoteName)) {
+  if (remoteName === "origin" ? remotes.length !== 1 || remotes[0] !== "origin" : !remotes.includes(remoteName)) {
     throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
   }
   await verifyPublicationRemote({
     remoteName,
     authorizedUrl: input.repositoryUrl,
-    run: (args) => runGit(input.workspacePath, args),
+    run: (args) => runGit(repoPath, args),
   });
 
-  const changedPaths = [...current.changedFiles, ...current.addedFiles, ...current.deletedFiles].sort();
-  await assertNoContentTransformAttributes(input.workspacePath, changedPaths);
+  const changedPaths = effectivePaths;
+  await assertNoContentTransformAttributes(repoPath, changedPaths);
 
   const hooksDir = path.join(os.tmpdir(), "team-skill-hub-publication-empty-hooks");
   mkdirSync(hooksDir, { recursive: true });
   const mutatingConfig = ["-c", "core.hooksPath=" + hooksDir] as const;
-  await runGit(input.workspacePath, [...mutatingConfig, "add", "-A", "--", "."]);
-  const treeSha = (await runGit(input.workspacePath, [...mutatingConfig, "write-tree"])).stdout.trim();
+  // Existing workspaces are preserved even when the frozen baseline was clean.
+  if (
+    input.repositoryPath !== undefined ||
+    input.expectedSubjectRevision !== undefined ||
+    Boolean(input.initialDirtyDigests && Object.keys(input.initialDirtyDigests).length > 0)
+  ) {
+    const tempIndexDir = mkdtempSync(path.join(os.tmpdir(), "team-skill-hub-pub-idx-"));
+    const tempIndexFile = path.join(tempIndexDir, "index");
+    try {
+      const idxEnv = { ...process.env, GIT_INDEX_FILE: tempIndexFile };
+      await runGit(repoPath, [...mutatingConfig, "read-tree", input.baseCommit], { env: idxEnv });
+      for (const rel of changedPaths) {
+        await runGit(repoPath, [...mutatingConfig, "add", "-A", "--", rel], { env: idxEnv });
+      }
+      const treeSha = (await runGit(repoPath, [...mutatingConfig, "write-tree"], { env: idxEnv })).stdout.trim();
+      if (!/^[a-f0-9]{40,64}$/i.test(treeSha)) throw new Error("PUBLICATION_CONTENT_MISMATCH");
+      const env = { ...commitEnvironment(input.commitMetadata), GIT_INDEX_FILE: tempIndexFile };
+      const commitSha = (
+        await runGit(repoPath, [...mutatingConfig, "commit-tree", treeSha, "-p", input.baseCommit], {
+          env,
+          input: input.commitMetadata.message,
+        })
+      ).stdout.trim();
+      if (!/^[a-f0-9]{40,64}$/i.test(commitSha)) throw new Error("PUBLICATION_GIT_FAILED");
+      const ref = "refs/heads/" + branchName;
+      const existingRef = await runGit(repoPath, ["show-ref", "--verify", "--hash", ref], { allowFailure: true });
+      if (existingRef.code === 0 && existingRef.stdout.trim() !== commitSha)
+        throw new Error("PUBLICATION_REF_CONFLICT");
+      await runGit(repoPath, [...mutatingConfig, "update-ref", ref, commitSha]);
+      const committedTree = (await runGit(repoPath, ["rev-parse", commitSha + "^{tree}"])).stdout.trim();
+      if (committedTree !== treeSha) throw new Error("PUBLICATION_CONTENT_MISMATCH");
+      return { branchName, commitSha, treeSha };
+    } finally {
+      rmSync(tempIndexDir, { recursive: true, force: true });
+    }
+  }
+  await runGit(repoPath, [...mutatingConfig, "add", "-A", "--", "."]);
+  const treeSha = (await runGit(repoPath, [...mutatingConfig, "write-tree"])).stdout.trim();
   if (!/^[a-f0-9]{40,64}$/i.test(treeSha)) throw new Error("PUBLICATION_CONTENT_MISMATCH");
 
   const env = commitEnvironment(input.commitMetadata);
   const commitSha = (
-    await runGit(input.workspacePath, [...mutatingConfig, "commit-tree", treeSha, "-p", input.baseCommit], {
+    await runGit(repoPath, [...mutatingConfig, "commit-tree", treeSha, "-p", input.baseCommit], {
       env,
       input: input.commitMetadata.message,
     })
@@ -365,21 +472,19 @@ export async function prepareGitPublication(input: PrepareGitPublicationInput): 
   if (!/^[a-f0-9]{40,64}$/i.test(commitSha)) throw new Error("PUBLICATION_GIT_FAILED");
 
   const ref = "refs/heads/" + branchName;
-  const existingRef = await runGit(input.workspacePath, ["show-ref", "--verify", "--hash", ref], {
+  const existingRef = await runGit(repoPath, ["show-ref", "--verify", "--hash", ref], {
     allowFailure: true,
   });
   if (existingRef.code === 0 && existingRef.stdout.trim() !== commitSha) throw new Error("PUBLICATION_REF_CONFLICT");
 
-  await runGit(input.workspacePath, [...mutatingConfig, "update-ref", ref, commitSha]);
-  await runGit(input.workspacePath, [...mutatingConfig, "symbolic-ref", "HEAD", ref]);
+  await runGit(repoPath, [...mutatingConfig, "update-ref", ref, commitSha]);
+  await runGit(repoPath, [...mutatingConfig, "symbolic-ref", "HEAD", ref]);
 
-  const status = (
-    await runGit(input.workspacePath, ["status", "--porcelain=v1", "--untracked-files=all"])
-  ).stdout.trim();
+  const status = (await runGit(repoPath, ["status", "--porcelain=v1", "--untracked-files=all"])).stdout.trim();
   if (status) throw new Error("PUBLICATION_CONTENT_MISMATCH");
-  const after = await computeWorkspaceChangeSummary(input.workspacePath, input.baseCommit);
+  const after = await computeWorkspaceChangeSummary(repoPath, input.baseCommit);
   if (!summariesMatch(after, input.approvedChangeSummary)) throw new Error("PUBLICATION_CONTENT_MISMATCH");
-  const committedTree = (await runGit(input.workspacePath, ["rev-parse", commitSha + "^{tree}"])).stdout.trim();
+  const committedTree = (await runGit(repoPath, ["rev-parse", commitSha + "^{tree}"])).stdout.trim();
   if (committedTree !== treeSha) throw new Error("PUBLICATION_CONTENT_MISMATCH");
 
   return { branchName, commitSha, treeSha };

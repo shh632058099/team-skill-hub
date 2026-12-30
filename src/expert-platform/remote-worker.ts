@@ -40,6 +40,34 @@ export type WorkspaceCleanupLease = {
   leaseUntil?: number | null;
 };
 
+export interface RemoteRestoreLease {
+  requestId: string;
+  workAttemptId: string;
+  workItemId: string;
+  physicalWorkspaceId: string;
+  targetRef?: string;
+  operation: "preview" | "apply";
+  operator: string;
+  fencing: number;
+  artifactId: string;
+  manifestDigest: string;
+  recoveryArtifactBase64?: string;
+}
+
+export interface RemoteRestoreCompletionResult {
+  success: boolean;
+  result?: unknown;
+  errorCode?: string;
+  restoredLogs?: Array<{
+    repositoryId: string;
+    relativePath: string;
+    action: "already_restored" | "restore_modify" | "restore_recreate" | "restore_delete" | "conflict";
+    operator: string;
+    restoredAt: number;
+    status: "restored" | "skipped_already_restored";
+  }>;
+}
+
 export interface RemoteWorkerClient {
   syncTargetCapabilities?(workerId: string, targets: SshTargetCapabilitySummary[]): Promise<unknown>;
   uploadWorkspaceRecoveryArtifact?(request: {
@@ -86,6 +114,12 @@ export interface RemoteWorkerClient {
   ): Promise<unknown>;
   claimWorkspaceCleanup?(workerId: string): Promise<WorkspaceCleanupLease | null>;
   completeWorkspaceCleanup?(claim: WorkspaceCleanupLease, success: boolean, errorCode?: string): Promise<unknown>;
+  claimRemoteRestore?(workerId: string): Promise<RemoteRestoreLease | null>;
+  reportRemoteRestoreProgress?(
+    claim: RemoteRestoreLease,
+    entry: import("./workspace-restore-engine.js").WorkspaceRestoreLogEntry,
+  ): Promise<unknown>;
+  completeRemoteRestore?(claim: RemoteRestoreLease, result: RemoteRestoreCompletionResult): Promise<unknown>;
   claimTask(workerId: string, expertId: string, capability: string): Promise<Claim | null>;
   renewLease(claim: Claim): Promise<unknown>;
   completeTask(

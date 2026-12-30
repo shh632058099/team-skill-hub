@@ -72,6 +72,11 @@ export class WorkspaceDeliveryBatchStore {
       status TEXT NOT NULL CHECK(status IN ('pending','synced','exempt','blocked','failed')),
       last_error TEXT,
       updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS workspace_delivery_issue_sync_claims (
+      batch_id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      lease_until INTEGER NOT NULL
     );`);
   }
   close(): void {
@@ -147,9 +152,8 @@ export class WorkspaceDeliveryBatchStore {
   }
 
   getIssueSync(batchId: string): DeliveryIssueSyncRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM workspace_delivery_issue_sync WHERE batch_id=?")
-      .get(batchId) as Record<string, unknown> | undefined;
+    const row = this.db.prepare("SELECT * FROM workspace_delivery_issue_sync WHERE batch_id=?").get(batchId) as
+      Record<string, unknown> | undefined;
     if (!row) return null;
     return {
       batchId: String(row.batch_id),
@@ -160,6 +164,143 @@ export class WorkspaceDeliveryBatchStore {
       lastError: row.last_error == null ? null : String(row.last_error),
       updatedAt: Number(row.updated_at),
     };
+  }
+
+  claimIssueSync(input: { batchId: string; ownerId: string; now?: number; leaseMs?: number }): boolean {
+    const now = input.now ?? Date.now();
+    const leaseMs = Math.max(1_000, input.leaseMs ?? 30_000);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existing = this.db
+        .prepare("SELECT status FROM workspace_delivery_issue_sync WHERE batch_id=?")
+        .get(input.batchId) as { status: string } | undefined;
+      if (existing && (existing.status === "synced" || existing.status === "exempt")) {
+        this.db.exec("COMMIT");
+        return false;
+      }
+      const claim = this.db
+        .prepare("SELECT owner_id, lease_until FROM workspace_delivery_issue_sync_claims WHERE batch_id=?")
+        .get(input.batchId) as { owner_id: string; lease_until: number } | undefined;
+      if (claim && claim.lease_until > now && claim.owner_id !== input.ownerId) {
+        this.db.exec("COMMIT");
+        return false;
+      }
+      this.db
+        .prepare(
+          `INSERT INTO workspace_delivery_issue_sync_claims(batch_id, owner_id, lease_until)
+           VALUES(?, ?, ?)
+           ON CONFLICT(batch_id) DO UPDATE SET owner_id=excluded.owner_id, lease_until=excluded.lease_until`,
+        )
+        .run(input.batchId, input.ownerId, now + leaseMs);
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  releaseIssueSyncClaim(batchId: string, ownerId: string): void {
+    this.db
+      .prepare("DELETE FROM workspace_delivery_issue_sync_claims WHERE batch_id=? AND owner_id=?")
+      .run(batchId, ownerId);
+  }
+
+  ownsIssueSyncClaim(batchId: string, ownerId: string, now = Date.now()): boolean {
+    const claim = this.db
+      .prepare(
+        "SELECT 1 AS owned FROM workspace_delivery_issue_sync_claims WHERE batch_id=? AND owner_id=? AND lease_until>?",
+      )
+      .get(batchId, ownerId, now) as { owned: number } | undefined;
+    return Boolean(claim);
+  }
+
+  upsertIssueSyncIfClaimed(record: DeliveryIssueSyncRecord, ownerId: string, now = Date.now()): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const claim = this.db
+        .prepare(
+          "SELECT 1 AS owned FROM workspace_delivery_issue_sync_claims WHERE batch_id=? AND owner_id=? AND lease_until>?",
+        )
+        .get(record.batchId, ownerId, now) as { owned: number } | undefined;
+      if (!claim) {
+        this.db.exec("COMMIT");
+        return false;
+      }
+      this.upsertIssueSync(record);
+      this.db.exec("COMMIT");
+      return true;
+    } catch (error) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  getLatestForWork(workItemId: string): FrozenDeliveryBatch | null {
+    const row = this.db
+      .prepare("SELECT * FROM workspace_delivery_batches WHERE work_item_id=? ORDER BY rowid DESC LIMIT 1")
+      .get(workItemId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      batchId: String(row.batch_id),
+      workItemId: String(row.work_item_id),
+      workAttemptId: String(row.work_attempt_id),
+      subjectRevision: String(row.subject_revision),
+      members: JSON.parse(String(row.members_json)) as FrozenDeliveryMember[],
+    };
+  }
+
+  listBatchesNeedingDescriptionSync(
+    limit = 20,
+    options?: { excludeBatchIds?: readonly string[]; requireCreatedChangeRequests?: boolean },
+  ): FrozenDeliveryBatch[] {
+    const exclude = (options?.excludeBatchIds ?? []).filter((id) => typeof id === "string" && id.length > 0);
+    const hasCrTables = Boolean(
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_change_requests'").get() &&
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_publications'").get(),
+    );
+    const requireCrs = (options?.requireCreatedChangeRequests ?? true) && hasCrTables;
+    const whereClauses = [
+      "b.rowid IN (SELECT MAX(rowid) FROM workspace_delivery_batches GROUP BY work_item_id)",
+      `(SELECT COUNT(*) FROM workspace_delivery_description_sync s WHERE s.batch_id = b.batch_id AND s.status = 'synced') < json_array_length(b.members_json)`,
+    ];
+    const params: Array<string | number> = [];
+    if (requireCrs) {
+      whereClauses.push(
+        `(SELECT COUNT(DISTINCT p.repository_id)
+          FROM work_publications p
+          JOIN work_change_requests cr ON cr.publication_id = p.publication_id
+          WHERE p.work_item_id = b.work_item_id
+            AND p.work_attempt_id = b.work_attempt_id
+            AND p.source_subject_revision = b.subject_revision
+            AND cr.state = 'created'
+            AND cr.url IS NOT NULL
+            AND cr.url != '') >= json_array_length(b.members_json)`,
+      );
+    }
+    if (exclude.length > 0) {
+      whereClauses.push(`b.batch_id NOT IN (${exclude.map(() => "?").join(",")})`);
+      params.push(...exclude);
+    }
+    params.push(Math.max(1, limit));
+    const rows = this.db
+      .prepare(
+        `SELECT b.* FROM workspace_delivery_batches b
+         WHERE ${whereClauses.join(" AND ")}
+         ORDER BY COALESCE(
+           (SELECT MIN(s.updated_at) FROM workspace_delivery_description_sync s WHERE s.batch_id = b.batch_id),
+           0
+         ) ASC, b.rowid ASC
+         LIMIT ?`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      batchId: String(row.batch_id),
+      workItemId: String(row.work_item_id),
+      workAttemptId: String(row.work_attempt_id),
+      subjectRevision: String(row.subject_revision),
+      members: JSON.parse(String(row.members_json)) as FrozenDeliveryMember[],
+    }));
   }
 
   get(workAttemptId: string): FrozenDeliveryBatch | null {
@@ -182,7 +323,7 @@ export class WorkspaceDeliveryBatchStore {
       value.length > 0 &&
       value.length <= 1000 &&
       value.trim() === value &&
-      !/[\x00-\x1f\x7f]/.test(value);
+      ![...value].some((char) => char.charCodeAt(0) < 32 || char.charCodeAt(0) === 127);
     if (
       !validText(input.workItemId) ||
       !validText(input.workAttemptId) ||
@@ -211,8 +352,10 @@ export class WorkspaceDeliveryBatchStore {
         } catch {
           throw new Error("INVALID_DELIVERY_BATCH");
         }
-        if (changeSummary.diffStat.filesChanged === 0 ||
-            !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(changeSummary.baseCommit))
+        if (
+          changeSummary.diffStat.filesChanged === 0 ||
+          !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(changeSummary.baseCommit)
+        )
           throw new Error("INVALID_DELIVERY_BATCH");
         seen.add(member.repositoryId);
         return {

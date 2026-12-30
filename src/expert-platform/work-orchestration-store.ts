@@ -33,10 +33,16 @@ import path from "node:path";
 import { ExecutionTargetLeaseStore } from "./execution-target-lease.js";
 import type { WorkspaceRepositoryBaseInfo } from "./execution-backend.js";
 import type { WorkspaceAuthorizationSnapshot } from "./workspace-authorization-snapshot.js";
-import { buildWorkspaceBaselineFreezeRecord, type WorkspaceBaselineFreezeRecord } from "./workspace-baseline-freeze-store.js";
+import {
+  buildWorkspaceBaselineFreezeRecord,
+  type WorkspaceBaselineFreezeRecord,
+} from "./workspace-baseline-freeze-store.js";
 import { resolveWorkspaceFreezeClaim } from "./workspace-freeze-claim.js";
 import type { WorkspaceFreezeFence } from "./workspace-freeze-fence.js";
-import type { WorkspaceRecoveryArtifactRef, WorkspaceRecoveryArtifactStore } from "./workspace-recovery-artifact-store.js";
+import type {
+  WorkspaceRecoveryArtifactRef,
+  WorkspaceRecoveryArtifactStore,
+} from "./workspace-recovery-artifact-store.js";
 import type { WorkspaceExecutionBinding } from "./ssh-target-config.js";
 import {
   normalizeExecutionEnvironmentBinding,
@@ -1721,10 +1727,11 @@ export class WorkOrchestrationStore {
 
   getWorkspaceExecutionBinding(workspaceKey: string): WorkspaceExecutionBinding | null {
     const row = this.db
-      .prepare("SELECT workspace_key, owner_worker_id, execution_environment_json FROM work_workspaces WHERE workspace_key = ?")
+      .prepare(
+        "SELECT workspace_key, owner_worker_id, execution_environment_json FROM work_workspaces WHERE workspace_key = ?",
+      )
       .get(workspaceKey) as
-      | { workspace_key: string; owner_worker_id: string | null; execution_environment_json: string | null }
-      | undefined;
+      { workspace_key: string; owner_worker_id: string | null; execution_environment_json: string | null } | undefined;
     if (!row || !row.execution_environment_json) return null;
     try {
       const parsed = JSON.parse(row.execution_environment_json) as WorkspaceExecutionBinding;
@@ -1748,7 +1755,9 @@ export class WorkOrchestrationStore {
       return;
     }
     this.db
-      .prepare("UPDATE work_workspaces SET execution_environment_json = ?, owner_worker_id = COALESCE(owner_worker_id, ?) WHERE workspace_key = ?")
+      .prepare(
+        "UPDATE work_workspaces SET execution_environment_json = ?, owner_worker_id = COALESCE(owner_worker_id, ?) WHERE workspace_key = ?",
+      )
       .run(JSON.stringify(binding), binding.ownerWorkerId, binding.workspaceKey);
   }
 
@@ -1763,7 +1772,14 @@ export class WorkOrchestrationStore {
     initialSummaryJson: string;
     repositoriesJson?: string;
     now?: number;
-  }): { alreadyFrozen: boolean; baseCommit: string; branch: string; detached: boolean; initialSummaryJson: string; repositoriesJson?: string } {
+  }): {
+    alreadyFrozen: boolean;
+    baseCommit: string;
+    branch: string;
+    detached: boolean;
+    initialSummaryJson: string;
+    repositoriesJson?: string;
+  } {
     // This legacy store method cannot atomically validate task and target leases.
     // Reject repository sets here as well as at the RPC boundary until a fenced
     // multi-repository freeze is implemented.
@@ -1775,7 +1791,14 @@ export class WorkOrchestrationStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const taskTable = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='expert_tasks'").get();
-      if (taskTable && this.db.prepare("SELECT 1 FROM expert_tasks WHERE workspace_key=? AND schema_version=3 AND status IN ('queued','running') LIMIT 1").get(input.workspaceKey))
+      if (
+        taskTable &&
+        this.db
+          .prepare(
+            "SELECT 1 FROM expert_tasks WHERE workspace_key=? AND schema_version=3 AND status IN ('queued','running') LIMIT 1",
+          )
+          .get(input.workspaceKey)
+      )
         throw new Error("MULTI_REPO_EXECUTION_NOT_SUPPORTED");
       const result = this.freezeWorkspaceBaseInTransaction(input, now);
       this.db.exec("COMMIT");
@@ -1786,12 +1809,31 @@ export class WorkOrchestrationStore {
     }
   }
 
-  private freezeWorkspaceBaseInTransaction(input: {
-    workspaceKey: string; ownerWorkerId: string; runId: string; repositoryIdentity: string;
-    baseCommit: string; branch: string; detached: boolean; initialSummaryJson: string; repositoriesJson?: string;
-  }, now: number): { alreadyFrozen: boolean; baseCommit: string; branch: string; detached: boolean; initialSummaryJson: string; repositoriesJson?: string } {
+  private freezeWorkspaceBaseInTransaction(
+    input: {
+      workspaceKey: string;
+      ownerWorkerId: string;
+      runId: string;
+      repositoryIdentity: string;
+      baseCommit: string;
+      branch: string;
+      detached: boolean;
+      initialSummaryJson: string;
+      repositoriesJson?: string;
+    },
+    now: number,
+  ): {
+    alreadyFrozen: boolean;
+    baseCommit: string;
+    branch: string;
+    detached: boolean;
+    initialSummaryJson: string;
+    repositoriesJson?: string;
+  } {
     const row = this.db
-      .prepare("SELECT owner_worker_id, base_commit, base_commit_frozen_json FROM work_workspaces WHERE workspace_key = ?")
+      .prepare(
+        "SELECT owner_worker_id, base_commit, base_commit_frozen_json FROM work_workspaces WHERE workspace_key = ?",
+      )
       .get(input.workspaceKey) as
       | { owner_worker_id: string | null; base_commit: string | null; base_commit_frozen_json: string | null }
       | undefined;
@@ -1869,6 +1911,7 @@ export class WorkOrchestrationStore {
     baselines: readonly WorkspaceRepositoryBaseInfo[];
     recoveryArtifactStore: WorkspaceRecoveryArtifactStore;
     recoveryArtifact: WorkspaceRecoveryArtifactRef;
+    restoreRecordStore?: Pick<import("./workspace-restore-record-store.js").WorkspaceRestoreRecordStore, "get">;
     now?: number;
   }): { alreadyFrozen: boolean; record: WorkspaceBaselineFreezeRecord } {
     if (this.db.isTransaction) throw new Error("WORKSPACE_FREEZE_TRANSACTION_ACTIVE");
@@ -1883,21 +1926,31 @@ export class WorkOrchestrationStore {
         now,
       });
       let pinnedSnapshot: unknown;
-      try { pinnedSnapshot = JSON.parse(claim.snapshotJson); }
-      catch { throw new Error("WORKSPACE_BASELINE_AUTHORIZATION_MISMATCH"); }
+      try {
+        pinnedSnapshot = JSON.parse(claim.snapshotJson);
+      } catch {
+        throw new Error("WORKSPACE_BASELINE_AUTHORIZATION_MISMATCH");
+      }
       const pinned = pinnedSnapshot as {
         deploymentId?: unknown;
         configVersion?: unknown;
         workspaceAuthorization?: unknown;
         executor?: { environment?: { kind?: unknown; targetRef?: unknown } };
       } | null;
+      const pinnedEnvKind = pinned?.executor?.environment?.kind;
+      const envKind: "ssh-target" | "docker" | null =
+        pinnedEnvKind === "ssh-target"
+          ? "ssh-target"
+          : pinnedEnvKind === undefined || pinnedEnvKind === "ephemeral-docker" || pinnedEnvKind === "docker"
+            ? "docker"
+            : null;
       if (
         !pinned ||
         typeof pinned !== "object" ||
         pinned.deploymentId !== claim.deploymentId ||
         Number(pinned.configVersion) !== claim.deploymentConfigVersion ||
-        pinned.executor?.environment?.kind !== "ssh-target" ||
-        pinned.executor.environment.targetRef !== input.targetRef ||
+        !envKind ||
+        (envKind === "ssh-target" && pinned.executor?.environment?.targetRef !== input.targetRef) ||
         !pinned.workspaceAuthorization ||
         typeof pinned.workspaceAuthorization !== "object"
       ) {
@@ -1907,7 +1960,11 @@ export class WorkOrchestrationStore {
         .prepare("SELECT path FROM work_workspaces WHERE workspace_key=? AND work_item_id=?")
         .get(input.workspaceKey, claim.workItemId) as { path: string | null } | undefined;
       const workspaceRoot = workspaceRow?.path ?? "";
-      if (!workspaceRoot || !path.posix.isAbsolute(workspaceRoot) || path.posix.normalize(workspaceRoot) !== workspaceRoot) {
+      if (
+        !workspaceRoot ||
+        !path.posix.isAbsolute(workspaceRoot) ||
+        path.posix.normalize(workspaceRoot) !== workspaceRoot
+      ) {
         throw new Error("WORKSPACE_FREEZE_FENCE_REJECTED");
       }
       const fence: WorkspaceFreezeFence = {
@@ -1918,13 +1975,53 @@ export class WorkOrchestrationStore {
         workItemId: claim.workItemId,
         workAttemptId: claim.workAttemptId,
         workspaceKey: input.workspaceKey,
-        targetRef: input.targetRef,
-        targetConfigRevision: input.targetConfigRevision,
+        environmentKind: envKind,
+        targetRef: envKind === "ssh-target" ? input.targetRef : input.targetRef || "docker-local",
+        targetConfigRevision: envKind === "ssh-target" ? input.targetConfigRevision : "",
         deploymentId: claim.deploymentId,
         deploymentConfigVersion: claim.deploymentConfigVersion,
-        targetFencing: input.targetFencing,
+        targetFencing: envKind === "ssh-target" ? input.targetFencing : 0,
         now,
       };
+      if (envKind === "docker") {
+        const previous = this.findPreviousFrozenWorkspace(claim.workItemId, claim.workAttemptId);
+        if (previous) {
+          const baseline = this.getAuthorizedWorkspaceBaseline(previous.workspace_key);
+          const restored = input.restoreRecordStore?.get(previous.work_attempt_id);
+          if (
+            !baseline ||
+            baseline.workAttemptId !== previous.work_attempt_id ||
+            !restored ||
+            restored.status !== "restored" ||
+            restored.workItemId !== claim.workItemId ||
+            restored.workspaceKey !== previous.workspace_key ||
+            restored.physicalWorkspaceId !== workspaceRoot ||
+            previous.path !== workspaceRoot ||
+            previous.owner_worker_id !== input.workerId ||
+            restored.artifactId !== baseline.recoveryArtifact.artifactId ||
+            restored.manifestDigest !== baseline.recoveryArtifact.manifestDigest
+          ) {
+            throw new Error("WORKSPACE_PRIOR_RESTORE_REQUIRED");
+          }
+          const before = input.recoveryArtifactStore.inspect(restored.artifactId, restored.manifestDigest);
+          const observed = input.recoveryArtifactStore.inspect(
+            input.recoveryArtifact.artifactId,
+            input.recoveryArtifact.manifestDigest,
+          );
+          const workspaceFingerprint = (repositories: typeof before.repositories) =>
+            stableDigest(
+              repositories
+                .map((repo) => ({
+                  ...repo,
+                  entries: [...repo.entries].sort((a, b) => Buffer.compare(a.pathBytes, b.pathBytes)),
+                }))
+                .sort((a, b) => a.repositoryId.localeCompare(b.repositoryId)),
+            );
+          if (workspaceFingerprint(before.repositories) !== workspaceFingerprint(observed.repositories)) {
+            throw new Error("WORKSPACE_RESTORED_BASELINE_DRIFT");
+          }
+        }
+      }
       const result = buildWorkspaceBaselineFreezeRecord(this.db, {
         fence,
         snapshot: pinned.workspaceAuthorization as WorkspaceAuthorizationSnapshot,
@@ -1935,8 +2032,17 @@ export class WorkOrchestrationStore {
           reference: input.recoveryArtifact,
         },
       });
+      if (envKind === "docker") {
+        this.setWorkspaceExecutionBinding({
+          workspaceKey: input.workspaceKey,
+          ownerWorkerId: input.workerId,
+          kind: "ephemeral-docker",
+        });
+      }
       this.db
-        .prepare("UPDATE work_workspaces SET ownership='external',cleanup_policy='retain' WHERE workspace_key=? AND work_item_id=?")
+        .prepare(
+          "UPDATE work_workspaces SET ownership='external',cleanup_policy='retain' WHERE workspace_key=? AND work_item_id=?",
+        )
         .run(input.workspaceKey, claim.workItemId);
       this.db.exec("COMMIT");
       return result;
@@ -1944,6 +2050,23 @@ export class WorkOrchestrationStore {
       if (this.db.isTransaction) this.db.exec("ROLLBACK");
       throw error;
     }
+  }
+
+  getAuthorizedWorkspaceBaseline(workspaceKey: string): WorkspaceBaselineFreezeRecord | null {
+    const row = this.db
+      .prepare("SELECT base_commit_frozen_json FROM work_workspaces WHERE workspace_key=?")
+      .get(workspaceKey) as { base_commit_frozen_json: string | null } | undefined;
+    if (!row?.base_commit_frozen_json) return null;
+    const record = JSON.parse(row.base_commit_frozen_json) as Partial<WorkspaceBaselineFreezeRecord>;
+    if (
+      record.version !== 1 ||
+      !record.freezeId ||
+      record.workspaceKey !== workspaceKey ||
+      !record.repositories?.length
+    ) {
+      throw new Error("WORKSPACE_BASELINE_RECORD_INVALID");
+    }
+    return record as WorkspaceBaselineFreezeRecord;
   }
 
   getWorkspaceBaseFreeze(workspaceKey: string): {
@@ -1958,6 +2081,7 @@ export class WorkOrchestrationStore {
       baseline?: {
         repositoryPath?: string;
         baseCommit?: string;
+        initialDirtyDigests?: Record<string, string>;
       };
     }>;
     runId: string;
@@ -1980,6 +2104,7 @@ export class WorkOrchestrationStore {
           baseline?: {
             repositoryPath?: string;
             baseCommit?: string;
+            initialDirtyDigests?: Record<string, string>;
           };
         }>;
         runId: string;
@@ -2040,7 +2165,10 @@ export class WorkOrchestrationStore {
       .run(input.status, input.errorCode ?? null, now, input.workspaceId, input.runId);
   }
 
-  listPendingRunCleanups(ownerWorkerId: string, now = Date.now()): Array<{
+  listPendingRunCleanups(
+    ownerWorkerId: string,
+    now = Date.now(),
+  ): Array<{
     workspaceId: string;
     runId: string;
     workspaceKey: string;
@@ -2407,9 +2535,7 @@ export class WorkOrchestrationStore {
 
   listRecentWorks(principalId: string, scope: string, limit = 20): WorkItemRecord[] {
     const rows = this.db
-      .prepare(
-        "SELECT * FROM work_items WHERE principal_id=? AND scope=? ORDER BY created_at DESC LIMIT ?",
-      )
+      .prepare("SELECT * FROM work_items WHERE principal_id=? AND scope=? ORDER BY created_at DESC LIMIT ?")
       .all(principalId, scope, Math.max(1, Math.min(100, limit))) as Row[];
     return rows.map((row) => this.fromWorkRow(row));
   }
@@ -2740,7 +2866,15 @@ export class WorkOrchestrationStore {
         const parent = this.getWorkAttempt(input.parentWorkAttemptId.trim());
         if (parent.workItemId !== workItemId) throw new Error("INVALID_REWORK_REQUEST");
         const parentWorkspace = this.getWorkspaceForResource(parent.workAttemptId, "workspace");
-        inheritedWorkspaceId = parentWorkspace?.workspaceId ?? null;
+        const dispatch = input.dispatchBinding as
+          | {
+              workspaceAuthorization?: unknown;
+              deploymentSnapshot?: { executor?: { environment?: { kind?: string } } };
+            }
+          | undefined;
+        const dockerMultiRepo =
+          dispatch?.workspaceAuthorization && dispatch.deploymentSnapshot?.executor?.environment?.kind !== "ssh-target";
+        inheritedWorkspaceId = dockerMultiRepo ? null : (parentWorkspace?.workspaceId ?? null);
       }
 
       const workAttemptId = randomUUID();
@@ -2896,6 +3030,29 @@ export class WorkOrchestrationStore {
     return this.getWorkAttempt(workAttemptId);
   }
 
+  private findPreviousFrozenWorkspace(workItemId: string, workAttemptId: string) {
+    return this.db
+      .prepare(
+        `SELECT w.workspace_key, w.work_attempt_id, w.path, w.owner_worker_id,
+      w.permission_model, w.owner_uid, w.owner_gid
+      FROM work_workspaces w JOIN work_attempts a ON a.work_attempt_id=w.work_attempt_id
+      WHERE w.work_item_id=? AND w.base_commit_frozen_json IS NOT NULL
+      AND a.sequence < (SELECT sequence FROM work_attempts WHERE work_attempt_id=?)
+      ORDER BY a.sequence DESC LIMIT 1`,
+      )
+      .get(workItemId, workAttemptId) as
+      | {
+          workspace_key: string;
+          work_attempt_id: string;
+          path: string | null;
+          owner_worker_id: string | null;
+          permission_model: WorkspacePermissionModel;
+          owner_uid: number | null;
+          owner_gid: number | null;
+        }
+      | undefined;
+  }
+
   ensureWorkspace(
     workItemId: string,
     workAttemptId: string,
@@ -2912,7 +3069,11 @@ export class WorkOrchestrationStore {
   ): WorkspaceRecord {
     const attempt = this.getWorkAttempt(workAttemptId);
     const binding = attempt.dispatchBinding as
-      | { workspaceExecution?: { kind?: string }; workspaceAuthorization?: unknown }
+      | {
+          workspaceExecution?: { kind?: string };
+          workspaceAuthorization?: unknown;
+          deploymentSnapshot?: { executor?: { environment?: { kind?: string } } };
+        }
       | null
       | undefined;
     const ownership: "platform-managed" | "external" =
@@ -2983,12 +3144,29 @@ export class WorkOrchestrationStore {
           now,
           now,
         );
+      const isDockerAttempt =
+        binding?.workspaceAuthorization &&
+        (binding.workspaceExecution?.kind ?? binding.deploymentSnapshot?.executor?.environment?.kind) !== "ssh-target";
+      const previous = isDockerAttempt ? this.findPreviousFrozenWorkspace(workItemId, workAttemptId) : undefined;
+      if (previous?.owner_worker_id) {
+        this.db
+          .prepare(
+            "UPDATE work_workspaces SET owner_worker_id=?,permission_model=?,owner_uid=?,owner_gid=? WHERE workspace_id=?",
+          )
+          .run(
+            previous.owner_worker_id,
+            previous.permission_model,
+            previous.owner_uid,
+            previous.owner_gid,
+            workspaceId,
+          );
+      }
       if (resourceKey === "workspace") {
         this.db
           .prepare(
-            "UPDATE work_attempts SET workspace_id=COALESCE(workspace_id,?) WHERE work_attempt_id=? AND work_item_id=?",
+            "UPDATE work_attempts SET workspace_id=CASE WHEN ? THEN ? ELSE COALESCE(workspace_id,?) END WHERE work_attempt_id=? AND work_item_id=?",
           )
-          .run(workspaceId, workAttemptId, workItemId);
+          .run(isDockerAttempt ? 1 : 0, workspaceId, workspaceId, workAttemptId, workItemId);
       }
       const row = this.db.prepare("SELECT * FROM work_workspaces WHERE workspace_id=?").get(workspaceId) as Row;
       this.db.exec("COMMIT");
@@ -3025,7 +3203,11 @@ export class WorkOrchestrationStore {
     return null;
   }
 
-  getWorkspaceForResource(workAttemptId: string, resourceKey = "workspace", snapshotHint?: { workItemId: string; revision: number; snapshot: RequirementSnapshot }): WorkspaceRecord | null {
+  getWorkspaceForResource(
+    workAttemptId: string,
+    resourceKey = "workspace",
+    snapshotHint?: { workItemId: string; revision: number; snapshot: RequirementSnapshot },
+  ): WorkspaceRecord | null {
     const resource = requiredText(resourceKey, 200);
     if (!resource) throw new Error("INVALID_WORKSPACE_RESOURCE");
     let currentAttemptId = requiredText(workAttemptId, 200);
@@ -3644,14 +3826,10 @@ export class WorkOrchestrationStore {
     const normalizedWorker = requiredText(workerId, 200);
     if (!normalizedWorker || !Number.isFinite(leaseMs) || leaseMs <= 0) throw new Error("INVALID_WORKSPACE_CLEANUP");
     const hasLeaseTable = Boolean(
-      this.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'")
-        .get(),
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'").get(),
     );
     const hasPublicationsTable = Boolean(
-      this.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_publications'")
-        .get(),
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_publications'").get(),
     );
     const runLeaseFilterSql = hasLeaseTable
       ? " AND NOT EXISTS (" +
@@ -3702,7 +3880,15 @@ export class WorkOrchestrationStore {
           .prepare(
             "UPDATE work_run_cleanup_requests SET status='running',lease_until=?,fencing=?,updated_at=? WHERE workspace_id=? AND run_id=? AND owner_worker_id=? AND fencing=?",
           )
-          .run(leaseUntil, fencing, now, String(runRow.workspace_id), String(runRow.run_id), normalizedWorker, Number(runRow.fencing));
+          .run(
+            leaseUntil,
+            fencing,
+            now,
+            String(runRow.workspace_id),
+            String(runRow.run_id),
+            normalizedWorker,
+            Number(runRow.fencing),
+          );
         if (changed.changes !== 1) throw new Error("STALE_WORKSPACE_CLEANUP");
         const rawEnv = runRow.execution_environment_json ?? runRow.ws_env_json;
         const executionEnvironment = rawEnv ? (JSON.parse(String(rawEnv)) as WorkspaceExecutionBinding) : null;
@@ -3786,7 +3972,13 @@ export class WorkOrchestrationStore {
     leaseMs = 30_000,
   ): number {
     const normalizedWorker = requiredText(workerId, 200);
-    if (!normalizedWorker || !Number.isSafeInteger(fencing) || fencing < 1 || !Number.isFinite(leaseMs) || leaseMs <= 0) {
+    if (
+      !normalizedWorker ||
+      !Number.isSafeInteger(fencing) ||
+      fencing < 1 ||
+      !Number.isFinite(leaseMs) ||
+      leaseMs <= 0
+    ) {
       throw new Error("INVALID_WORKSPACE_CLEANUP");
     }
     this.db.exec("BEGIN IMMEDIATE");
@@ -4380,9 +4572,7 @@ export class WorkOrchestrationStore {
       let status = String(workRow.status) as WorkStatus;
       let revision = Number(workRow.state_revision);
       const activeAttemptRow = this.db
-        .prepare(
-          "SELECT * FROM work_attempts WHERE work_item_id=? AND status='active' ORDER BY sequence DESC LIMIT 1",
-        )
+        .prepare("SELECT * FROM work_attempts WHERE work_item_id=? AND status='active' ORDER BY sequence DESC LIMIT 1")
         .get(workItemId) as Row | undefined;
 
       if (activeAttemptRow) {
@@ -4445,7 +4635,9 @@ export class WorkOrchestrationStore {
       if (input.decision === "accepted") {
         if (status === "waiting_review") {
           this.db
-            .prepare("UPDATE work_items SET status='running',state_revision=state_revision+1,updated_at=? WHERE work_item_id=?")
+            .prepare(
+              "UPDATE work_items SET status='running',state_revision=state_revision+1,updated_at=? WHERE work_item_id=?",
+            )
             .run(now, workItemId);
         }
       } else if (input.decision === "rework") {
@@ -4495,7 +4687,9 @@ export class WorkOrchestrationStore {
         }
       } else if (input.decision === "rejected") {
         this.db
-          .prepare("UPDATE work_items SET status='failed',state_revision=state_revision+1,updated_at=? WHERE work_item_id=?")
+          .prepare(
+            "UPDATE work_items SET status='failed',state_revision=state_revision+1,updated_at=? WHERE work_item_id=?",
+          )
           .run(now, workItemId);
       }
 
@@ -4781,7 +4975,11 @@ export class WorkOrchestrationStore {
           )
           .get(workItemId, publicationSubject, String(publication?.artifact_ref ?? "")) as Row | undefined)
       : undefined;
-    const frozenBatchState = this.evaluateFrozenDeliveryBatchStages(workItemId, work, latestAttempt ? String(latestAttempt.work_attempt_id) : null);
+    const frozenBatchState = this.evaluateFrozenDeliveryBatchStages(
+      workItemId,
+      work,
+      latestAttempt ? String(latestAttempt.work_attempt_id) : null,
+    );
     if (frozenBatchState) {
       facts["publication.succeeded"] = frozenBatchState.publicationSucceeded;
       facts["change_request.created"] = frozenBatchState.changeRequestCreated;
@@ -7024,6 +7222,31 @@ export class WorkOrchestrationStore {
     }));
   }
 
+  getDeliveryExecutionAttempt(workItemId: string, executionId: string): string | null {
+    const execution = this.db
+      .prepare(
+        "SELECT external_ref, created_dag_revision FROM work_dag_executions WHERE work_item_id=? AND node_execution_id=?",
+      )
+      .get(workItemId, executionId) as { external_ref: string | null; created_dag_revision: number } | undefined;
+    if (!execution) return null;
+    const ref = execution.external_ref?.split("#authority=", 1)[0];
+    const taskIdPrefix = "expert-task:";
+    const taskKeyPrefix = "expert-task-key:";
+    const taskClause = ref?.startsWith(taskIdPrefix)
+      ? "task_id=?"
+      : ref?.startsWith(taskKeyPrefix)
+        ? "idempotency_key=?"
+        : null;
+    if (ref && taskClause) {
+      const key = ref.slice((taskClause === "task_id=?" ? taskIdPrefix : taskKeyPrefix).length);
+      const rows = this.db
+        .prepare(`SELECT work_attempt_id FROM expert_tasks WHERE work_item_id=? AND ${taskClause}`)
+        .all(workItemId, key) as Array<{ work_attempt_id: string | null }>;
+      return rows.length === 1 ? rows[0]!.work_attempt_id : null;
+    }
+    return this.getDagRevision(workItemId, execution.created_dag_revision).attemptId;
+  }
+
   listDagEvidence(workItemId: string): WorkDagEvidenceRecord[] {
     return (
       this.db
@@ -7191,7 +7414,8 @@ export class WorkOrchestrationStore {
     if (!sourceOutputMatches) return false;
     let sourceRevision: WorkDagRevisionRecord;
     try {
-      sourceRevision = revisionCache.get(sourceExecution.createdDagRevision) ??
+      sourceRevision =
+        revisionCache.get(sourceExecution.createdDagRevision) ??
         this.getDagRevision(work.workItemId, sourceExecution.createdDagRevision);
       revisionCache.set(sourceExecution.createdDagRevision, sourceRevision);
     } catch {
@@ -7279,7 +7503,8 @@ export class WorkOrchestrationStore {
       sourceExecution.boundRequirementRevision ?? sourceRevision.requirementSnapshotRevision;
     let sourceRequirementSnapshot: RequirementSnapshot;
     try {
-      sourceRequirementSnapshot = requirementCache.get(sourceRequirementRevision) ??
+      sourceRequirementSnapshot =
+        requirementCache.get(sourceRequirementRevision) ??
         this.getRequirementSnapshot(work.workItemId, sourceRequirementRevision);
       requirementCache.set(sourceRequirementRevision, sourceRequirementSnapshot);
     } catch {
@@ -7355,8 +7580,7 @@ export class WorkOrchestrationStore {
         if (resourceLookupKey.startsWith("repo:")) {
           const repoId = resourceLookupKey.slice("repo:".length);
           const binding = latestAttempt.dispatchBinding as
-            | { workspaceAuthorization?: { repositories?: Array<{ repository?: { id?: string } }> } }
-            | undefined;
+            { workspaceAuthorization?: { repositories?: Array<{ repository?: { id?: string } }> } } | undefined;
           const authorized = Boolean(
             binding?.workspaceAuthorization?.repositories?.some((entry) => entry.repository?.id === repoId),
           );
@@ -7450,9 +7674,13 @@ export class WorkOrchestrationStore {
       }
     > = {};
     for (const resource of authorizedResources) {
-      const workspace = latestAttempt ? this.getWorkspaceForResource(latestAttempt.workAttemptId, resource, {
-        workItemId, revision: work.currentRequirementRevision, snapshot: requirementSnapshot,
-      }) : null;
+      const workspace = latestAttempt
+        ? this.getWorkspaceForResource(latestAttempt.workAttemptId, resource, {
+            workItemId,
+            revision: work.currentRequirementRevision,
+            snapshot: requirementSnapshot,
+          })
+        : null;
       if (!workspace) continue;
       const imageRef =
         workspace.environmentRevision === 0 ? workspace.environmentBaseImageRef : workspace.environmentImage;
@@ -7483,10 +7711,14 @@ export class WorkOrchestrationStore {
       work.currentDagRevision > 0 ? this.getDagRevision(workItemId, work.currentDagRevision) : null;
     const revisionCache = new Map<number, WorkDagRevisionRecord>();
     if (currentDagRevision) revisionCache.set(work.currentDagRevision, currentDagRevision);
-    const requirementCache = new Map<number, RequirementSnapshot>([[work.currentRequirementRevision, requirementSnapshot]]);
+    const requirementCache = new Map<number, RequirementSnapshot>([
+      [work.currentRequirementRevision, requirementSnapshot],
+    ]);
     const currentOutputSnapshot = currentDagRevision?.outputContractSnapshot ?? null;
     const currentObligations = effectiveObligations(
-      requirementSnapshot.requirements, requirementSnapshot.unresolved, requirementSnapshot.policyObligations,
+      requirementSnapshot.requirements,
+      requirementSnapshot.unresolved,
+      requirementSnapshot.policyObligations,
     );
     const executionRecords = this.listDagExecutions(workItemId);
     const executionsById = new Map(executionRecords.map((execution) => [execution.nodeExecutionId, execution]));
@@ -7683,6 +7915,7 @@ export class WorkOrchestrationStore {
       createdAt: evidence.createdAt,
     }));
     const dagEvidence = this.listDagEvidence(workItemId).map((evidence) => ({
+      evidenceId: evidence.evidenceId,
       type: evidence.type,
       subject: evidence.subjectRevision,
       resource: evidence.resourceIdentity,
@@ -9722,7 +9955,10 @@ export class WorkOrchestrationStore {
     return Number(result.changes);
   }
 
-  evaluateDagCompletion(workItemId: string, dagContext?: DagContext): {
+  evaluateDagCompletion(
+    workItemId: string,
+    dagContext?: DagContext,
+  ): {
     ready: boolean;
     deadlocked: boolean;
     missing: string[];
@@ -9786,10 +10022,14 @@ export class WorkOrchestrationStore {
     );
     const deliveryStagePending: string[] = [];
     if (frozenBatchState && work.status !== "cancelled") {
-      if (!frozenBatchState.publicationSucceeded) deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:publication.succeeded");
-      else if (!frozenBatchState.changeRequestCreated) deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:change_request.created");
-      else if (!frozenBatchState.descriptionSynced) deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:delivery.description_synced");
-      else if (!frozenBatchState.issueSynced) deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:delivery.issue_synced");
+      if (!frozenBatchState.publicationSucceeded)
+        deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:publication.succeeded");
+      else if (!frozenBatchState.changeRequestCreated)
+        deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:change_request.created");
+      else if (!frozenBatchState.descriptionSynced)
+        deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:delivery.description_synced");
+      else if (!frozenBatchState.issueSynced)
+        deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:delivery.issue_synced");
       for (const item of deliveryStagePending) {
         if (!missing.includes(item)) missing.push(item);
       }
@@ -9873,8 +10113,7 @@ export class WorkOrchestrationStore {
         "SELECT batch_id, work_attempt_id, subject_revision, members_json FROM workspace_delivery_batches WHERE work_item_id=? AND work_attempt_id=? LIMIT 1",
       )
       .get(workItemId, workAttemptId) as
-      | { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string }
-      | undefined;
+      { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string } | undefined;
     if (!batchRow) {
       const attemptRow = this.db
         .prepare("SELECT parent_work_attempt_id, reason FROM work_attempts WHERE work_attempt_id=? AND work_item_id=?")
@@ -9889,8 +10128,7 @@ export class WorkOrchestrationStore {
             "SELECT batch_id, work_attempt_id, subject_revision, members_json FROM workspace_delivery_batches WHERE work_item_id=? AND work_attempt_id=? LIMIT 1",
           )
           .get(workItemId, attemptRow.parent_work_attempt_id) as
-          | { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string }
-          | undefined;
+          { batch_id: string; work_attempt_id: string; subject_revision: string; members_json: string } | undefined;
       }
     }
     if (!batchRow) return null;
@@ -9963,9 +10201,7 @@ export class WorkOrchestrationStore {
     const descriptionSynced =
       changeRequestCreated && memberRepositories.every((repoId) => descByRepo.get(repoId) === "synced");
     const hasIssueSyncTable = Boolean(
-      this.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_issue_sync'")
-        .get(),
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_issue_sync'").get(),
     );
     const issueRow = hasIssueSyncTable
       ? (this.db
@@ -9974,8 +10210,7 @@ export class WorkOrchestrationStore {
       : undefined;
     const issueRequired = work.sourceType === "gitlab_issue";
     const issueSynced =
-      descriptionSynced &&
-      (!issueRequired || issueRow?.status === "synced" || issueRow?.status === "exempt");
+      descriptionSynced && (!issueRequired || issueRow?.status === "synced" || issueRow?.status === "exempt");
     return {
       batchId: batchRow.batch_id,
       memberRepositories,

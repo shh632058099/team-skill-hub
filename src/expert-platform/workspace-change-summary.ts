@@ -15,6 +15,8 @@ export interface WorkspaceChangeSummary {
     deletions: number;
   };
   contentRevision: string;
+  compositeSubjectRevision?: string;
+  repositorySummaries?: Record<string, WorkspaceChangeSummary>;
 }
 
 type ChangeEntry = {
@@ -84,6 +86,24 @@ export function normalizeWorkspaceChangeSummary(input: unknown): WorkspaceChange
   ) {
     throw new Error("INVALID_WORKSPACE_CHANGE_SUMMARY");
   }
+  const compositeSubjectRevision =
+    typeof value.compositeSubjectRevision === "string" &&
+    /^workspace:[a-f0-9]{64}$/i.test(value.compositeSubjectRevision)
+      ? value.compositeSubjectRevision.toLowerCase()
+      : undefined;
+  let repositorySummaries: Record<string, WorkspaceChangeSummary> | undefined;
+  if (
+    value.repositorySummaries &&
+    typeof value.repositorySummaries === "object" &&
+    !Array.isArray(value.repositorySummaries)
+  ) {
+    repositorySummaries = {};
+    for (const [repoId, repoSummary] of Object.entries(value.repositorySummaries)) {
+      if (repoId.trim()) {
+        repositorySummaries[repoId] = normalizeWorkspaceChangeSummary(repoSummary);
+      }
+    }
+  }
   return {
     baseCommit: value.baseCommit.toLowerCase(),
     changedFiles,
@@ -91,6 +111,8 @@ export function normalizeWorkspaceChangeSummary(input: unknown): WorkspaceChange
     deletedFiles,
     diffStat: { filesChanged: filesChanged!, insertions: insertions!, deletions: deletions! },
     contentRevision: value.contentRevision.toLowerCase(),
+    ...(compositeSubjectRevision ? { compositeSubjectRevision } : {}),
+    ...(repositorySummaries && Object.keys(repositorySummaries).length > 0 ? { repositorySummaries } : {}),
   };
 }
 
@@ -99,6 +121,7 @@ function runGit(workspacePath: string, args: readonly string[]): Promise<Buffer>
     const child = spawn("git", ["-C", workspacePath, ...args], {
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
     });
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
@@ -189,13 +212,14 @@ async function inspectPath(
   };
 }
 
-function parseNumStat(raw: Buffer): { insertions: number; deletions: number } {
+function parseNumStat(raw: Buffer, excluded: ReadonlySet<string>): { insertions: number; deletions: number } {
   let insertions = 0;
   let deletions = 0;
   for (const record of raw.toString("utf8").split("\0").filter(Boolean)) {
     const first = record.indexOf("\t");
     const second = first < 0 ? -1 : record.indexOf("\t", first + 1);
     if (first < 0 || second < 0) throw new Error("WORKSPACE_GIT_OUTPUT_INVALID");
+    if (excluded.has(validateRelativePath(record.slice(second + 1)))) continue;
     const added = record.slice(0, first);
     const removed = record.slice(first + 1, second);
     if (added !== "-") insertions += Number(added) || 0;
@@ -207,6 +231,7 @@ function parseNumStat(raw: Buffer): { insertions: number; deletions: number } {
 export async function computeWorkspaceChangeSummary(
   workspacePath: string,
   baseCommit: string,
+  excludedPaths: ReadonlySet<string> = new Set(),
 ): Promise<WorkspaceChangeSummary> {
   if (!path.isAbsolute(workspacePath) || !/^[a-f0-9]{40,64}$/i.test(baseCommit)) {
     throw new Error("INVALID_WORKSPACE_CHANGE_REQUEST");
@@ -230,7 +255,7 @@ export async function computeWorkspaceChangeSummary(
       const directory = path.resolve(root, relative);
       try {
         const gitRoot = await runGit(directory, ["rev-parse", "--show-toplevel"]);
-        if (await realpath(gitRoot.toString("utf8").trim()) === await realpath(directory)) continue;
+        if ((await realpath(gitRoot.toString("utf8").trim())) === (await realpath(directory))) continue;
       } catch {
         // Non-Git untracked empty directory; inspectPath will report unsupported if non-file.
       }
@@ -258,13 +283,17 @@ export async function computeWorkspaceChangeSummary(
     }
     const inspected = await inspectPath(root, filePath);
     entries.push({ path: filePath, status, mode: inspected.mode, digest: inspected.digest });
-    if (untrackedSet.has(filePath)) untrackedInsertions += inspected.lines;
+    if (!excludedPaths.has(filePath) && untrackedSet.has(filePath)) untrackedInsertions += inspected.lines;
   }
 
-  const trackedStat = parseNumStat(await runGit(root, ["diff", "--numstat", "-z", "--no-renames", baseCommit, "--"]));
-  const changedFiles = entries.filter((entry) => entry.status === "M").map((entry) => entry.path);
-  const addedFiles = entries.filter((entry) => entry.status === "A").map((entry) => entry.path);
-  const deletedFiles = entries.filter((entry) => entry.status === "D").map((entry) => entry.path);
+  const trackedStat = parseNumStat(
+    await runGit(root, ["diff", "--numstat", "-z", "--no-renames", baseCommit, "--"]),
+    excludedPaths,
+  );
+  const included = entries.filter((entry) => !excludedPaths.has(entry.path));
+  const changedFiles = included.filter((entry) => entry.status === "M").map((entry) => entry.path);
+  const addedFiles = included.filter((entry) => entry.status === "A").map((entry) => entry.path);
+  const deletedFiles = included.filter((entry) => entry.status === "D").map((entry) => entry.path);
   const contentRevision = createHash("sha256")
     .update(JSON.stringify({ version: 1, baseCommit: baseCommit.toLowerCase(), entries }))
     .digest("hex");
@@ -275,7 +304,7 @@ export async function computeWorkspaceChangeSummary(
     addedFiles,
     deletedFiles,
     diffStat: {
-      filesChanged: entries.length,
+      filesChanged: included.length,
       insertions: trackedStat.insertions + untrackedInsertions,
       deletions: trackedStat.deletions,
     },

@@ -2,7 +2,12 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ExpertModelConfig, ExpertSourceRepository, RepositoryPublicationPolicy, RepositoryVerificationPolicy } from "./expert-store.js";
+import type {
+  ExpertModelConfig,
+  ExpertSourceRepository,
+  RepositoryPublicationPolicy,
+  RepositoryVerificationPolicy,
+} from "./expert-store.js";
 import {
   normalizeExecutionEnvironmentBinding,
   normalizeVerificationEvidenceResults,
@@ -74,29 +79,66 @@ export type DeploymentTaskSnapshot = {
   };
 };
 
-function isWorkspaceAuthorizationSnapshot(value: unknown, deploymentId: string, configVersion: number): value is NonNullable<DeploymentTaskSnapshot["workspaceAuthorization"]> {
+function isWorkspaceAuthorizationSnapshot(
+  value: unknown,
+  deploymentId: string,
+  configVersion: number,
+): value is NonNullable<DeploymentTaskSnapshot["workspaceAuthorization"]> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const authorization = value as Record<string, unknown>;
-  if (authorization.version !== 1 || authorization.deploymentId !== deploymentId || authorization.configVersion !== configVersion) return false;
-  if (!Array.isArray(authorization.repositories) || authorization.repositories.length === 0 || !Array.isArray(authorization.verificationSteps)) return false;
+  if (
+    authorization.version !== 1 ||
+    authorization.deploymentId !== deploymentId ||
+    authorization.configVersion !== configVersion
+  )
+    return false;
+  if (
+    !Array.isArray(authorization.repositories) ||
+    authorization.repositories.length === 0 ||
+    !Array.isArray(authorization.verificationSteps)
+  )
+    return false;
   const ids = new Set<string>();
   const roots = new Set<string>();
   for (const entry of authorization.repositories) {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) return false;
     const item = entry as Record<string, unknown>;
     const repository = item.repository;
-    if (!repository || typeof repository !== "object" || Array.isArray(repository) || !Array.isArray(item.editablePaths)) return false;
+    if (
+      !repository ||
+      typeof repository !== "object" ||
+      Array.isArray(repository) ||
+      !Array.isArray(item.editablePaths)
+    )
+      return false;
     const id = (repository as Record<string, unknown>).id;
     const root = item.repositoryPath;
-    if (typeof id !== "string" || !id.trim() || typeof root !== "string" || ids.has(id) || roots.has(root) || item.editablePaths.length === 0) return false;
+    if (
+      typeof id !== "string" ||
+      !id.trim() ||
+      typeof root !== "string" ||
+      ids.has(id) ||
+      roots.has(root) ||
+      item.editablePaths.length === 0
+    )
+      return false;
     try {
       const scopes = item.editablePaths as string[];
       const normalizedRoots = normalizeEditablePaths([root]);
       const normalizedScopes = normalizeEditablePaths(scopes);
-      const hasControl = (value: string) => [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
-      if (normalizedRoots[0] !== root || normalizedScopes.length !== scopes.length ||
-          normalizedScopes.some((scope, index) => scope !== scopes[index]) || hasControl(root) || scopes.some(hasControl)) return false;
-    } catch { return false; }
+      const hasControl = (value: string) =>
+        [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+      if (
+        normalizedRoots[0] !== root ||
+        normalizedScopes.length !== scopes.length ||
+        normalizedScopes.some((scope, index) => scope !== scopes[index]) ||
+        hasControl(root) ||
+        scopes.some(hasControl)
+      )
+        return false;
+    } catch {
+      return false;
+    }
     ids.add(id);
     roots.add(root);
   }
@@ -301,6 +343,7 @@ export type Claim = {
   sessionGeneration?: number | null;
   sessionRole?: "developer" | "reviewer" | null;
   baseCommit?: string | null;
+  workspaceBaseline?: import("./workspace-baseline-freeze-store.js").WorkspaceBaselineFreezeRecord;
 };
 type Row = Record<string, unknown>;
 export class ExpertTaskStore {
@@ -631,7 +674,16 @@ export class ExpertTaskStore {
     )
       throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
     if (!snapshot && schemaVersion !== 1) throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
-    if (schemaVersion === 3 && (!snapshot || !isWorkspaceAuthorizationSnapshot(snapshot.workspaceAuthorization, snapshot.deploymentId, snapshot.configVersion))) throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
+    if (
+      schemaVersion === 3 &&
+      (!snapshot ||
+        !isWorkspaceAuthorizationSnapshot(
+          snapshot.workspaceAuthorization,
+          snapshot.deploymentId,
+          snapshot.configVersion,
+        ))
+    )
+      throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
     if (schemaVersion === 2 && snapshot?.workspaceAuthorization) throw new Error("INVALID_DEPLOYMENT_SNAPSHOT");
     if (
       (selectionMode !== "explicit" && selectionMode !== "auto") ||
@@ -937,10 +989,12 @@ export class ExpertTaskStore {
     try {
       const profiles = compatibility?.runtimeProfiles ?? [];
       const advertisedSchemaVersions = compatibility?.supportedTaskSchemaVersions ?? [1, 2];
-      const validSchemaAdvertisement = advertisedSchemaVersions.length > 0 &&
+      const validSchemaAdvertisement =
+        advertisedSchemaVersions.length > 0 &&
         advertisedSchemaVersions.every((version) => Number.isSafeInteger(version) && version >= 1 && version <= 3);
       const supportsV2 =
-        validSchemaAdvertisement && compatibility?.backend !== undefined &&
+        validSchemaAdvertisement &&
+        compatibility?.backend !== undefined &&
         ["claude", "codex"].includes(compatibility.backend) &&
         profiles.length > 0 &&
         profiles.every((profile) => /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/.test(profile));
@@ -970,9 +1024,7 @@ export class ExpertTaskStore {
         /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(ref),
       );
       const hasLeaseTable = Boolean(
-        this.db
-          .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'")
-          .get(),
+        this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_target_leases'").get(),
       );
       const leaseCheckSql = hasLeaseTable
         ? ` AND NOT EXISTS (
@@ -992,7 +1044,8 @@ export class ExpertTaskStore {
         validTargetRefs.length > 0
           ? `AND (COALESCE(json_extract(t.deployment_snapshot_json,'$.executor.environment.kind'),'ephemeral-docker') <> 'ssh-target' OR (json_extract(t.deployment_snapshot_json,'$.executor.environment.targetRef') IN (${validTargetRefs.map(() => "?").join(",")})${leaseCheckSql}))`
           : `AND COALESCE(json_extract(t.deployment_snapshot_json,'$.executor.environment.kind'),'ephemeral-docker') <> 'ssh-target'`;
-      const compatibilitySql = schemaCompatibilitySql + "\n" + workspaceCompatibilitySql + "\n" + sshTargetCompatibilitySql;
+      const compatibilitySql =
+        schemaCompatibilitySql + "\n" + workspaceCompatibilitySql + "\n" + sshTargetCompatibilitySql;
       const compatibilityArgs = [
         ...(supportsV2 ? [compatibility!.backend!, ...profiles] : []),
         ...(supportsV3 ? [compatibility!.backend!, ...profiles] : []),
@@ -1702,9 +1755,8 @@ export class ExpertTaskStore {
   }
 
   getWorkspaceKey(taskId: string): string | null {
-    const row = this.db
-      .prepare("SELECT workspace_key FROM expert_tasks WHERE task_id = ?")
-      .get(taskId) as { workspace_key: string | null } | undefined;
+    const row = this.db.prepare("SELECT workspace_key FROM expert_tasks WHERE task_id = ?").get(taskId) as
+      { workspace_key: string | null } | undefined;
     return row?.workspace_key ?? null;
   }
 
@@ -1937,15 +1989,7 @@ export class ExpertTaskStore {
       .prepare(
         "UPDATE expert_tasks SET structured_submission_json=?,structured_submission_run_id=?,structured_submission_at=? WHERE task_id=? AND run_id=? AND worker_id=? AND fencing=? AND status='running'",
       )
-      .run(
-        serialized,
-        context.runId,
-        now,
-        context.task.taskId,
-        context.runId,
-        context.workerId,
-        context.fencing,
-      );
+      .run(serialized, context.runId, now, context.task.taskId, context.runId, context.workerId, context.fencing);
     if (Number(updated.changes) !== 1) throw new Error("STALE_ATTEMPT");
     return record;
   }
@@ -2693,9 +2737,9 @@ export class ExpertTaskStore {
           )
             .reverse()
             .map((event) => ({
-            type: String(event.event_type),
-            timestampMs: Number(event.created_at),
-          }));
+              type: String(event.event_type),
+              timestampMs: Number(event.created_at),
+            }));
     return {
       status: row.status as TaskStatus,
       runId,
@@ -2708,7 +2752,13 @@ export class ExpertTaskStore {
   }
 
   hasMultiRepositoryTaskForWorkspace(workspaceKey: string): boolean {
-    return Boolean(this.db.prepare(`SELECT 1 FROM expert_tasks WHERE workspace_key=? AND schema_version=3 AND status IN ('queued','running') LIMIT 1`).get(workspaceKey));
+    return Boolean(
+      this.db
+        .prepare(
+          `SELECT 1 FROM expert_tasks WHERE workspace_key=? AND schema_version=3 AND status IN ('queued','running') LIMIT 1`,
+        )
+        .get(workspaceKey),
+    );
   }
 
   getActiveClaimTask(claim: Claim, now = Date.now()): TaskRecord {

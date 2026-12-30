@@ -27,10 +27,42 @@ export interface GitLabChangeRequestExecutorOptions {
   publications?: Pick<WorkPublicationStore, "listPublications">;
   changeRequests?: Pick<WorkChangeRequestStore, "listForWork">;
   workStore?: {
-    listDagEvidence?: (workItemId: string) => Array<{ type: string; passed: boolean; summary?: string | null; resourceIdentity?: string | null }>;
-    listEvidence?: (workItemId: string) => Array<{ type: string; status: string; summary?: string | null }>;
-    listReviewDecisions?: (workItemId: string) => Array<{ decision: string; reason?: string | null; subjectRevision: string }>;
-    listWorkspaces?: (workItemId: string) => Array<{ workspaceKey: string }>;
+    listDagEvidence?: (workItemId: string) => Array<{
+      evidenceId?: string;
+      type: string;
+      passed: boolean;
+      summary?: string | null;
+      resourceIdentity?: string | null;
+      subjectRevision?: string | null;
+      sourceExecutionId?: string;
+    }>;
+    getDagContext?: (workItemId: string) => {
+      evidence: ReadonlyArray<{
+        evidenceId?: string;
+        stale: boolean;
+        sourceExecutionId?: string;
+        type: string;
+        subject: string | null;
+        resource?: string | null;
+        passed: boolean;
+      }>;
+    };
+    listDagExecutions?: (workItemId: string) => Array<{ nodeExecutionId: string; createdDagRevision: number }>;
+    getDagRevision?: (workItemId: string, revision?: number) => { attemptId: string | null };
+    getDeliveryExecutionAttempt?: (workItemId: string, executionId: string) => string | null;
+    listEvidence?: (workItemId: string) => Array<{
+      type: string;
+      status: string;
+      source?: string;
+      summary?: string | null;
+      workAttemptId?: string;
+      subjectRevision?: string;
+      stale?: boolean;
+    }>;
+    listReviewDecisions?: (
+      workItemId: string,
+    ) => Array<{ decision: string; reason?: string | null; subjectRevision: string; nodeExecutionId?: string | null }>;
+    listWorkspaces?: (workItemId: string) => Array<{ workspaceKey: string; workAttemptId?: string }>;
     getWorkspaceBaseFreeze?: (workspaceKey: string) => {
       initialSummaryJson?: string;
       repositories?: Array<{
@@ -65,15 +97,15 @@ export class GitLabChangeRequestExecutor {
   private readonly changeRequests?: Pick<WorkChangeRequestStore, "listForWork">;
   private readonly workStore?: GitLabChangeRequestExecutorOptions["workStore"];
   private readonly onDeliveryBatchDescriptionsSynced?: (workItemId: string, batchId: string) => void | Promise<void>;
+  private readonly descriptionRetryAfter = new Map<string, number>();
+  private requestsSinceDescriptionRetry = 0;
 
   constructor(
     private readonly store: ChangeRequestStore,
     options: GitLabChangeRequestExecutorOptions,
   ) {
     this.instanceOrigin = new URL(required(options.instanceOrigin, "GITLAB_INSTANCE_ORIGIN_INVALID")).origin;
-    this.originOverride = options.originOverride?.trim()
-      ? new URL(options.originOverride.trim()).origin
-      : undefined;
+    this.originOverride = options.originOverride?.trim() ? new URL(options.originOverride.trim()).origin : undefined;
     this.apiToken = required(options.apiToken, "CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
     this.explicitGitLabRepositoryUrls = new Set(
       (options.explicitGitLabRepositoryUrls ?? []).map((url) => url.trim()).filter(Boolean),
@@ -171,7 +203,15 @@ export class GitLabChangeRequestExecutor {
   }
 
   async runOnce(): Promise<boolean> {
+    // Both creation and reconciliation consume the quota before the next description retry.
+    if (this.requestsSinceDescriptionRetry >= 3) {
+      this.requestsSinceDescriptionRetry = 0;
+      if (await this.retryPendingDeliveryBatchDescriptionsOnce(Date.now(), 2).catch(() => false)) {
+        return true;
+      }
+    }
     if (await this.reconcileUnknownOnce().catch(() => false)) {
+      this.requestsSinceDescriptionRetry += 1;
       return true;
     }
     const claim = this.store.claimForHubGitLab(
@@ -182,7 +222,11 @@ export class GitLabChangeRequestExecutor {
       this.explicitGitLabRepositoryUrls,
       this.originOverride,
     );
-    if (!claim) return false;
+    if (!claim) {
+      this.requestsSinceDescriptionRetry = 0;
+      return this.retryPendingDeliveryBatchDescriptionsOnce();
+    }
+    this.requestsSinceDescriptionRetry += 1;
     const explicitProvider = this.explicitProviderFor(claim.repositoryUrl, claim.targetProvider);
 
     let result: ChangeRequestResult;
@@ -213,7 +257,13 @@ export class GitLabChangeRequestExecutor {
       return true;
     }
 
-    const completed = this.store.complete(claim, { success: true, ...result }, undefined, explicitProvider, this.originOverride);
+    const completed = this.store.complete(
+      claim,
+      { success: true, ...result },
+      undefined,
+      explicitProvider,
+      this.originOverride,
+    );
     await this.syncDeliveryBatchDescriptionsIfReady(completed.workItemId).catch(() => {});
     return true;
   }
@@ -225,11 +275,43 @@ export class GitLabChangeRequestExecutor {
     return { apiBase, projectPath: encodeURIComponent(match[1]!), iid: match[2]! };
   }
 
-  async syncDeliveryBatchDescriptionsIfReady(workItemId: string): Promise<boolean> {
+  private async retryPendingDeliveryBatchDescriptionsOnce(now = Date.now(), batchLimit = 10): Promise<boolean> {
+    if (!this.deliveryBatches || !this.publications || !this.changeRequests) return false;
+    const activeBackoffIds: string[] = [];
+    for (const [batchId, retryAfter] of this.descriptionRetryAfter.entries()) {
+      if (now < retryAfter) activeBackoffIds.push(batchId);
+      else this.descriptionRetryAfter.delete(batchId);
+    }
+    const batches = this.deliveryBatches.listBatchesNeedingDescriptionSync(batchLimit, {
+      excludeBatchIds: activeBackoffIds,
+      requireCreatedChangeRequests: true,
+    });
+    let progressed = false;
+    for (const batch of batches) {
+      try {
+        const synced = await this.syncDeliveryBatchDescriptionsIfReady(batch.workItemId, batch.workAttemptId);
+        if (synced) {
+          this.descriptionRetryAfter.delete(batch.batchId);
+          progressed = true;
+        } else {
+          this.descriptionRetryAfter.set(batch.batchId, now + 5_000);
+        }
+      } catch {
+        this.descriptionRetryAfter.set(batch.batchId, now + 5_000);
+      }
+    }
+    return progressed;
+  }
+
+  async syncDeliveryBatchDescriptionsIfReady(workItemId: string, preferredWorkAttemptId?: string): Promise<boolean> {
     if (!this.deliveryBatches || !this.publications || !this.changeRequests) return false;
     const pubs = this.publications.listPublications(workItemId);
-    const attemptIds = [...new Set(pubs.map((p) => p.workAttemptId))];
-    const batch = attemptIds.map((id) => this.deliveryBatches!.get(id)).find((b) => b !== null) ?? null;
+    const attemptIds = [...new Set(pubs.map((p) => p.workAttemptId))].reverse();
+    const batch =
+      (preferredWorkAttemptId ? this.deliveryBatches.get(preferredWorkAttemptId) : null) ??
+      this.deliveryBatches.getLatestForWork(workItemId) ??
+      attemptIds.map((id) => this.deliveryBatches!.get(id)).find((b) => b !== null) ??
+      null;
     if (!batch || batch.members.length === 0) return false;
     const crs = this.changeRequests.listForWork(workItemId).filter((cr) => cr.state === "created" && cr.url);
     const crByRepo = new Map<string, WorkChangeRequestRecord>();
@@ -245,19 +327,76 @@ export class GitLabChangeRequestExecutor {
       if (!cr?.url) return false;
       crByRepo.set(member.repositoryId, cr);
     }
-    const evidenceFromDag = this.workStore?.listDagEvidence?.(workItemId) ?? [];
-    const evidenceFromWork = this.workStore?.listEvidence?.(workItemId) ?? [];
+    const dagExecutions = this.workStore?.listDagExecutions?.(workItemId) ?? [];
+    const executionAttempts = new Map<string, string | null>();
+    if (this.workStore?.getDeliveryExecutionAttempt || this.workStore?.getDagRevision) {
+      for (const execution of dagExecutions) {
+        try {
+          executionAttempts.set(
+            execution.nodeExecutionId,
+            this.workStore.getDeliveryExecutionAttempt
+              ? this.workStore.getDeliveryExecutionAttempt(workItemId, execution.nodeExecutionId)
+              : (this.workStore.getDagRevision?.(workItemId, execution.createdDagRevision).attemptId ?? null),
+          );
+        } catch {
+          executionAttempts.set(execution.nodeExecutionId, null);
+        }
+      }
+    }
+    const currentDagEvidence = this.workStore?.getDagContext?.(workItemId).evidence ?? [];
+    const evidenceKey = (
+      execution: string | undefined,
+      type: string,
+      subject: string | null | undefined,
+      resource: string | null | undefined,
+      passed: boolean,
+    ) => JSON.stringify([execution, type, subject, resource ?? null, passed]);
+    const currentEvidenceKeys = new Set(
+      currentDagEvidence
+        .filter((e) => !e.stale && e.sourceExecutionId)
+        .map((e) => e.evidenceId ?? evidenceKey(e.sourceExecutionId, e.type, e.subject, e.resource, e.passed)),
+    );
+    const evidenceFromDag = (this.workStore?.listDagEvidence?.(workItemId) ?? []).filter(
+      (e) =>
+        e.subjectRevision === batch.subjectRevision &&
+        e.sourceExecutionId &&
+        executionAttempts.get(e.sourceExecutionId) === batch.workAttemptId &&
+        currentEvidenceKeys.has(
+          e.evidenceId ?? evidenceKey(e.sourceExecutionId, e.type, e.subjectRevision, e.resourceIdentity, e.passed),
+        ),
+    );
+    const evidenceFromWork = (this.workStore?.listEvidence?.(workItemId) ?? []).filter(
+      (e) =>
+        e.workAttemptId === batch.workAttemptId &&
+        e.subjectRevision === batch.subjectRevision &&
+        e.stale === false &&
+        e.source !== "agent_reported" &&
+        Boolean(e.source),
+    );
     const buildItems = [
-      ...evidenceFromDag.filter((e) => e.type === "build").map((e) => `${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
-      ...evidenceFromWork.filter((e) => e.type === "build").map((e) => `${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
+      ...evidenceFromDag
+        .filter((e) => e.type === "build")
+        .map((e) => `${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
+      ...evidenceFromWork
+        .filter((e) => e.type === "build")
+        .map((e) => `${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
     ];
     const testItems = [
-      ...evidenceFromDag.filter((e) => e.type === "unit_test" || e.type === "integration_test").map((e) => `${e.type}@${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
-      ...evidenceFromWork.filter((e) => e.type === "unit_test" || e.type === "integration_test").map((e) => `${e.type}:${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
+      ...evidenceFromDag
+        .filter((e) => e.type === "unit_test" || e.type === "integration_test")
+        .map((e) => `${e.type}@${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
+      ...evidenceFromWork
+        .filter((e) => e.type === "unit_test" || e.type === "integration_test")
+        .map((e) => `${e.type}:${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
     ];
-    const reviews = this.workStore?.listReviewDecisions?.(workItemId) ?? [];
+    const reviews = (this.workStore?.listReviewDecisions?.(workItemId) ?? []).filter((review) => {
+      if (review.subjectRevision !== batch.subjectRevision || !review.nodeExecutionId) return false;
+      return executionAttempts.get(review.nodeExecutionId) === batch.workAttemptId;
+    });
     const acceptedReview = reviews.filter((r) => r.decision === "accepted").at(-1);
-    const workspaces = this.workStore?.listWorkspaces?.(workItemId) ?? [];
+    const workspaces = (this.workStore?.listWorkspaces?.(workItemId) ?? []).filter(
+      (workspace) => workspace.workAttemptId === batch.workAttemptId,
+    );
     const freeze = workspaces[0] ? this.workStore?.getWorkspaceBaseFreeze?.(workspaces[0].workspaceKey) : null;
     const dirtyBaselineRepos = (freeze?.repositories ?? [])
       .filter((r) => Number(r.baseline?.initialSummary?.diffStat?.filesChanged ?? 0) > 0)
@@ -265,18 +404,18 @@ export class GitLabChangeRequestExecutor {
     const jointBuildSummary =
       buildItems.length > 0
         ? `Joint workspace build evidence: ${[...new Set(buildItems)].join(", ")}`
-        : "Joint workspace build verified (no separate per-MR build claimed)";
+        : "Build evidence not provided for this attempt and joint version";
     const jointTestSummary =
       testItems.length > 0
         ? `Joint workspace test evidence: ${[...new Set(testItems)].join(", ")}`
-        : "Joint workspace verification passed";
+        : "Test evidence not provided for this attempt and joint version";
     const reviewSummary = acceptedReview
       ? `Shared cross-repository review accepted (${acceptedReview.subjectRevision})${acceptedReview.reason ? `: ${acceptedReview.reason.slice(0, 120)}` : ""}`
-      : "Shared cross-repository review accepted";
+      : "Review evidence not provided for this attempt and joint version";
     const preexistingImpactSummary =
       dirtyBaselineRepos.length > 0
         ? `Pre-existing dirty baseline preserved and excluded from MR commits: ${dirtyBaselineRepos.join(", ")}`
-        : "Clean baseline at freeze time; verified in joint workspace (not isolated per-MR build)";
+        : "Baseline evidence not provided for this attempt (not isolated per-MR build)";
     const targets = batch.members.map((member) => {
       const cr = crByRepo.get(member.repositoryId)!;
       const relatedMrUrls = batch.members

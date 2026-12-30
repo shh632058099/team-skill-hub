@@ -1,6 +1,11 @@
 import { createHash } from "node:crypto";
 import type { ExpertDispatchService, ResolvedDispatch } from "./expert-dispatch-service.js";
-import type { ExpertTaskStore, TaskExecutionEnvironmentOverride, TaskRecord } from "./task-store.js";
+import type {
+  DeploymentTaskSnapshot,
+  ExpertTaskStore,
+  TaskExecutionEnvironmentOverride,
+  TaskRecord,
+} from "./task-store.js";
 import type {
   WorkAttemptRecord,
   WorkItemRecord,
@@ -101,8 +106,15 @@ function taskSubject(task: TaskRecord): string {
       summary.changedFiles.length > 0 ||
       summary.addedFiles.length > 0 ||
       summary.deletedFiles.length > 0;
-    if (!hasChanges) return summary.baseCommit || task.commitSha || "workspace:" + summary.contentRevision;
-    return "workspace:" + summary.contentRevision;
+    if (!hasChanges) {
+      return (
+        summary.compositeSubjectRevision ||
+        summary.baseCommit ||
+        task.commitSha ||
+        "workspace:" + summary.contentRevision
+      );
+    }
+    return summary.compositeSubjectRevision ?? "workspace:" + summary.contentRevision;
   }
   if (task.commitSha) return task.commitSha;
   return (
@@ -151,9 +163,9 @@ function verificationSteps(
     [
       policyContext.verificationSteps ?? [],
       includeRepositoryPolicy
-        ? (policyContext.repository?.verificationSteps?.length
-            ? policyContext.repository.verificationSteps
-            : (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? []))
+        ? policyContext.repository?.verificationSteps?.length
+          ? policyContext.repository.verificationSteps
+          : (resolved.deploymentSnapshot?.repository?.verificationPolicy?.required ?? [])
         : [],
     ],
     { allowInternalTargetCommand: true },
@@ -542,6 +554,14 @@ function recordSystemNodeCommentOnce(
   }
 }
 
+function usesAttemptOwnedDockerWorkspace(
+  dispatch: ResolvedDispatch | DeploymentTaskSnapshot | null | undefined,
+): boolean {
+  if (!dispatch?.workspaceAuthorization) return false;
+  const snapshot = "executor" in dispatch ? dispatch : dispatch.deploymentSnapshot;
+  return snapshot?.executor.environment?.kind !== "ssh-target";
+}
+
 class ExpertTaskDagAdapterBase {
   constructor(
     protected readonly workStore: WorkOrchestrationStore,
@@ -583,7 +603,8 @@ class ExpertTaskDagAdapterBase {
     if (
       workspace &&
       workspace.workAttemptId !== attempt.workAttemptId &&
-      this.hasPublicationOnWorkspace(attempt.workItemId, workspace)
+      (usesAttemptOwnedDockerWorkspace(attempt.dispatchBinding as ResolvedDispatch | null) ||
+        this.hasPublicationOnWorkspace(attempt.workItemId, workspace))
     ) {
       return null;
     }
@@ -599,11 +620,20 @@ class ExpertTaskDagAdapterBase {
     if (task.repositoryId !== (resource.repositoryId ?? null)) return false;
     const sharedMultiRepoWorkspace = (() => {
       const auth = task.deploymentSnapshot?.workspaceAuthorization;
-      if (!auth?.repositories.some((entry) => entry.repository.id === task.repositoryId)) return null;
+      const attemptOwned = usesAttemptOwnedDockerWorkspace(task.deploymentSnapshot);
+      if (!auth || (!attemptOwned && !auth.repositories.some((entry) => entry.repository.id === task.repositoryId)))
+        return null;
       if (attempt.workspaceId) {
         const direct = this.workStore.getWorkspace(attempt.workspaceId);
-        if (direct && direct.state !== "removed" && direct.state !== "failed") return direct;
+        if (
+          direct &&
+          (!attemptOwned || direct.workAttemptId === attempt.workAttemptId) &&
+          direct.state !== "removed" &&
+          direct.state !== "failed"
+        )
+          return direct;
       }
+      if (attemptOwned) return null;
       for (const candidate of [...this.workStore.listAttempts(context.work.workItemId)].reverse()) {
         if (candidate.workAttemptId === attempt.workAttemptId || !candidate.workspaceId) continue;
         const ws = this.workStore.getWorkspace(candidate.workspaceId);
@@ -708,17 +738,25 @@ class ExpertTaskDagAdapterBase {
         attemptsDesc
           .map((c) => (c.dispatchBinding as ResolvedDispatch | null)?.workspaceAuthorization)
           .find((auth) => Boolean(auth?.repositories?.length));
-      if (
-        !effectiveAuth?.repositories.some(
-          (entry) => entry.repository.id === currentResolved.repositoryId,
-        )
-      ) {
+      if (!(
+        effectiveAuth &&
+        (usesAttemptOwnedDockerWorkspace(currentResolved) ||
+          effectiveAuth.repositories.some((entry) => entry.repository.id === currentResolved.repositoryId))
+      )) {
         return null;
       }
+      const attemptOwned = usesAttemptOwnedDockerWorkspace(currentResolved);
       if (currentAttempt.workspaceId) {
         const direct = this.workStore.getWorkspace(currentAttempt.workspaceId);
-        if (direct && direct.state !== "removed" && direct.state !== "failed") return direct;
+        if (
+          direct &&
+          (!attemptOwned || direct.workAttemptId === currentAttempt.workAttemptId) &&
+          direct.state !== "removed" &&
+          direct.state !== "failed"
+        )
+          return direct;
       }
+      if (attemptOwned) return null;
       for (const candidate of attemptsDesc) {
         if (candidate.workAttemptId === currentAttempt.workAttemptId || !candidate.workspaceId) continue;
         const ws = this.workStore.getWorkspace(candidate.workspaceId);
@@ -741,7 +779,7 @@ class ExpertTaskDagAdapterBase {
       const sharedWorkspace = existingSharedMultiRepoWorkspace(attempt, resolved);
       if (!sharedWorkspace && !this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
         this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
-          resourceKey: resource.resourceKey,
+          resourceKey: usesAttemptOwnedDockerWorkspace(resolved) ? "workspace" : resource.resourceKey,
           repositoryId: resolved.repositoryId,
           ...(resolved.deploymentSnapshot?.repository?.url
             ? { repositoryUrl: resolved.deploymentSnapshot.repository.url }
@@ -798,7 +836,7 @@ class ExpertTaskDagAdapterBase {
     const sharedWorkspace = existingSharedMultiRepoWorkspace(attempt, resolved);
     if (!sharedWorkspace && !this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)) {
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
-        resourceKey: resource.resourceKey,
+        resourceKey: usesAttemptOwnedDockerWorkspace(resolved) ? "workspace" : resource.resourceKey,
         repositoryId: resolved.repositoryId,
         ...(resolved.deploymentSnapshot?.repository?.url
           ? { repositoryUrl: resolved.deploymentSnapshot.repository.url }
@@ -828,17 +866,25 @@ class ExpertTaskDagAdapterBase {
         attemptsDesc
           .map((c) => (c.dispatchBinding as ResolvedDispatch | null)?.workspaceAuthorization)
           .find((auth) => Boolean(auth?.repositories?.length));
-      if (
-        !effectiveAuth?.repositories.some(
-          (entry) => entry.repository.id === resolved.repositoryId,
-        )
-      ) {
+      if (!(
+        effectiveAuth &&
+        (usesAttemptOwnedDockerWorkspace(resolved) ||
+          effectiveAuth.repositories.some((entry) => entry.repository.id === resolved.repositoryId))
+      )) {
         return null;
       }
+      const attemptOwned = usesAttemptOwnedDockerWorkspace(resolved);
       if (attempt.workspaceId) {
         const direct = this.workStore.getWorkspace(attempt.workspaceId);
-        if (direct && direct.state !== "removed" && direct.state !== "failed") return direct;
+        if (
+          direct &&
+          (!attemptOwned || direct.workAttemptId === attempt.workAttemptId) &&
+          direct.state !== "removed" &&
+          direct.state !== "failed"
+        )
+          return direct;
       }
+      if (attemptOwned) return null;
       for (const candidate of attemptsDesc) {
         if (candidate.workAttemptId === attempt.workAttemptId || !candidate.workspaceId) continue;
         const ws = this.workStore.getWorkspace(candidate.workspaceId);
@@ -851,9 +897,11 @@ class ExpertTaskDagAdapterBase {
     })();
     const workspace =
       sharedMultiRepoWorkspace ??
-      this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId) ??
+      (!usesAttemptOwnedDockerWorkspace(resolved)
+        ? this.workspaceForAttempt(attempt, resource.resourceKey, resolved.repositoryId)
+        : null) ??
       this.workStore.ensureWorkspace(context.work.workItemId, attempt.workAttemptId, {
-        resourceKey: resource.resourceKey,
+        resourceKey: usesAttemptOwnedDockerWorkspace(resolved) ? "workspace" : resource.resourceKey,
         repositoryId: resolved.repositoryId,
         ...(resolved.deploymentSnapshot?.repository?.url
           ? { repositoryUrl: resolved.deploymentSnapshot.repository.url }
@@ -1155,12 +1203,10 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
           ? task.structuredSubmission.payload
           : null;
       const requiredOutcomeToolMissing =
-        !structuredOutcome &&
-        Boolean(task.deploymentSnapshot?.mcp?.allowedTools?.includes("submit_agent_outcome"));
+        !structuredOutcome && Boolean(task.deploymentSnapshot?.mcp?.allowedTools?.includes("submit_agent_outcome"));
       if (
         requiredOutcomeToolMissing ||
-        (!structuredOutcome &&
-          this.tasks.hasProtocolWarning(task.taskId, task.runId, "AGENT_OUTCOME_PROTOCOL_MISSING"))
+        (!structuredOutcome && this.tasks.hasProtocolWarning(task.taskId, task.runId, "AGENT_OUTCOME_PROTOCOL_MISSING"))
       ) {
         return {
           status: "failed",
@@ -1171,9 +1217,12 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
       }
       const parsedHandoff = structuredOutcome
         ? {
-            summary: typeof structuredOutcome.summary === "string" ? structuredOutcome.summary.trim() : "Agent completed",
+            summary:
+              typeof structuredOutcome.summary === "string" ? structuredOutcome.summary.trim() : "Agent completed",
             handoff:
-              structuredOutcome.handoff && typeof structuredOutcome.handoff === "object" && !Array.isArray(structuredOutcome.handoff)
+              structuredOutcome.handoff &&
+              typeof structuredOutcome.handoff === "object" &&
+              !Array.isArray(structuredOutcome.handoff)
                 ? (structuredOutcome.handoff as ReturnType<typeof parseAgentSemanticHandoff>["handoff"])
                 : undefined,
           }
@@ -1212,15 +1261,16 @@ class AgentDagAdapter extends ExpertTaskDagAdapterBase implements WorkDagExecuto
         const normalizedRepos = authRepos
           .map((entry) => ({
             id: entry.repository.id,
-            prefix: entry.repositoryPath.replace(/\\/g, "/").replace(/^\.\/+/, "").replace(/\/+$/, ""),
+            prefix: entry.repositoryPath
+              .replace(/\\/g, "/")
+              .replace(/^\.\/+/, "")
+              .replace(/\/+$/, ""),
           }))
           .sort((a, b) => (b.prefix === "." ? -1 : b.prefix.length) - (a.prefix === "." ? -1 : a.prefix.length));
         const matched = new Set<string>();
         for (const filePath of allChangedPaths) {
           const owner = normalizedRepos.find((r) =>
-            r.prefix === "." || r.prefix === ""
-              ? true
-              : filePath === r.prefix || filePath.startsWith(`${r.prefix}/`),
+            r.prefix === "." || r.prefix === "" ? true : filePath === r.prefix || filePath.startsWith(`${r.prefix}/`),
           );
           if (owner) matched.add(owner.id);
         }
@@ -1367,20 +1417,22 @@ class VerificationDagAdapter extends ExpertTaskDagAdapterBase implements WorkDag
       )?.subjectRevision;
       const cleanWorkspace =
         task.workspaceChangeSummary?.diffStat.filesChanged === 0 ? task.workspaceChangeSummary : null;
-      const cleanWorkspaceSubject = cleanWorkspace ? "workspace:" + cleanWorkspace.contentRevision : null;
+      const cleanWorkspaceSubject =
+        cleanWorkspace?.compositeSubjectRevision ??
+        (cleanWorkspace ? "workspace:" + cleanWorkspace.contentRevision : null);
       const subject =
         cleanWorkspace && context.execution.subjectRevision !== cleanWorkspaceSubject
-          ? cleanWorkspace.baseCommit
+          ? (cleanWorkspace.compositeSubjectRevision ?? cleanWorkspace.baseCommit)
           : reportedSubject;
       if (subject && context.execution.subjectRevision !== null && subject !== context.execution.subjectRevision) {
         const authReposForSubject = task.deploymentSnapshot?.workspaceAuthorization?.repositories ?? [];
-      if (authReposForSubject.length > 1 && !context.node.resource?.startsWith("repo:")) {
-        for (const entry of authReposForSubject) {
-          this.workStore.setDagResourceSubject(context.work.workItemId, `repo:${entry.repository.id}`, subject);
+        if (authReposForSubject.length > 1 && !context.node.resource?.startsWith("repo:")) {
+          for (const entry of authReposForSubject) {
+            this.workStore.setDagResourceSubject(context.work.workItemId, `repo:${entry.repository.id}`, subject);
+          }
+        } else {
+          updateDagSubject(this.workStore, context, subject);
         }
-      } else {
-        updateDagSubject(this.workStore, context, subject);
-      }
         return {
           status: "failed",
           summary: "STALE_VERIFICATION_SUBJECT",

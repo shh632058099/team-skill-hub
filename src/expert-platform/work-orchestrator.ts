@@ -462,9 +462,7 @@ export class WorkOrchestrator {
         const previousModifications: PreviousTaskModification[] = [];
         for (const prev of recentWorks) {
           const prevAttempts = this.workStore.listAttempts(prev.workItemId);
-          const prevBatch = prevAttempts
-            .map((a) => this.deliveryBatches!.get(a.workAttemptId))
-            .find((b) => b !== null);
+          const prevBatch = prevAttempts.map((a) => this.deliveryBatches!.get(a.workAttemptId)).find((b) => b !== null);
           if (!prevBatch) continue;
           const prevCrs = this.changeRequests.listForWork(prev.workItemId);
           for (const member of prevBatch.members) {
@@ -1300,19 +1298,15 @@ export class WorkOrchestrator {
       }
       const attempts = this.workStore.listAttempts(workItemId);
       const attempt =
-        [...attempts]
-          .reverse()
-          .find((candidate) => {
-            const binding = candidate.dispatchBinding ? asResolvedDispatch(candidate.dispatchBinding) : null;
-            return Boolean(
-              candidate.workspaceId &&
-                binding?.workspaceAuthorization &&
-                (!target.repositoryId ||
-                  binding.workspaceAuthorization.repositories.some(
-                    (entry) => entry.repository.id === target.repositoryId,
-                  )),
-            );
-          }) ??
+        [...attempts].reverse().find((candidate) => {
+          const binding = candidate.dispatchBinding ? asResolvedDispatch(candidate.dispatchBinding) : null;
+          return Boolean(
+            candidate.workspaceId &&
+            binding?.workspaceAuthorization &&
+            (!target.repositoryId ||
+              binding.workspaceAuthorization.repositories.some((entry) => entry.repository.id === target.repositoryId)),
+          );
+        }) ??
         [...attempts]
           .reverse()
           .find((candidate) =>
@@ -1323,7 +1317,7 @@ export class WorkOrchestrator {
       const multiRepoAuth = attemptResolved?.workspaceAuthorization;
       const multiRepoEntry =
         multiRepoAuth && target.repositoryId
-          ? multiRepoAuth.repositories.find((entry) => entry.repository.id === target.repositoryId) ?? null
+          ? (multiRepoAuth.repositories.find((entry) => entry.repository.id === target.repositoryId) ?? null)
           : null;
       // Multi-repository publication requires a frozen delivery batch bound to
       // this exact attempt, composite subject revision, and expected repository member.
@@ -1335,7 +1329,8 @@ export class WorkOrchestrator {
               candidate.executionKind === "agent" &&
               candidate.status === "succeeded" &&
               candidate.workspaceChangeSummary !== null &&
-              "workspace:" + candidate.workspaceChangeSummary.contentRevision === subjectRevision,
+              (candidate.workspaceChangeSummary.compositeSubjectRevision ??
+                "workspace:" + candidate.workspaceChangeSummary.contentRevision) === subjectRevision,
           )
           .at(-1);
         const nonRootRepoPrefixes = multiRepoAuth.repositories
@@ -1448,7 +1443,7 @@ export class WorkOrchestrator {
                   targetBranch: entry.repository.branch ?? "main",
                   policyRevision: entry.repository.publicationPolicy?.version ?? 1,
                   approvalRequired: false,
-                  changeSummary: {
+                  changeSummary: reviewedTask.workspaceChangeSummary!.repositorySummaries?.[entry.repository.id] ?? {
                     ...reviewedTask.workspaceChangeSummary!,
                     baseCommit: frozenRepo?.baseline?.baseCommit ?? reviewedTask.workspaceChangeSummary!.baseCommit,
                     changedFiles: repoChanged,
@@ -1473,7 +1468,7 @@ export class WorkOrchestrator {
         }
         const expectedMember =
           frozenBatch && frozenBatch.subjectRevision === subjectRevision && target.repositoryId
-            ? frozenBatch.members.find((member) => member.repositoryId === target.repositoryId) ?? null
+            ? (frozenBatch.members.find((member) => member.repositoryId === target.repositoryId) ?? null)
             : null;
         if (!frozenBatch || !expectedMember) {
           throw new Error("PUBLICATION_SOURCE_STALE");
@@ -1504,10 +1499,13 @@ export class WorkOrchestrator {
             candidate.status === "succeeded" &&
             candidate.workspaceKey === workspace.workspaceKey &&
             (multiRepoEntry
-              ? candidate.schemaVersion === 3 || candidate.repositoryId === (target.repositoryId ?? workspace.repositoryId)
+              ? candidate.schemaVersion === 3 ||
+                candidate.repositoryId === (target.repositoryId ?? workspace.repositoryId)
               : candidate.repositoryId === (target.repositoryId ?? workspace.repositoryId)) &&
             candidate.workspaceChangeSummary !== null &&
-            (multiRepoEntry || "workspace:" + candidate.workspaceChangeSummary.contentRevision === subjectRevision),
+            (candidate.workspaceChangeSummary.compositeSubjectRevision
+              ? candidate.workspaceChangeSummary.compositeSubjectRevision === subjectRevision
+              : multiRepoEntry || "workspace:" + candidate.workspaceChangeSummary.contentRevision === subjectRevision),
         )
         .at(-1);
       if (!task?.workspaceChangeSummary) throw new Error("PUBLICATION_SOURCE_STALE");
@@ -1545,6 +1543,17 @@ export class WorkOrchestrator {
         }
         return workspace.baseCommit;
       })();
+
+      const executionBinding = this.workStore.getWorkspaceExecutionBinding(workspace.workspaceKey);
+      const selectedSummary = summary.repositorySummaries?.[repository.id] ?? summary;
+      const dockerBaseline =
+        multiRepoEntry && executionBinding?.kind !== "ssh-target"
+          ? this.workStore
+              .getWorkspaceBaseFreeze(workspace.workspaceKey)
+              ?.repositories?.find(
+                (repo) => repo.repositoryId === repository.id && repo.baseline?.baseCommit === resolvedBaseCommit,
+              )?.baseline
+          : undefined;
 
       const existingPublication = this.publications
         .listPublications(workItemId)
@@ -1591,10 +1600,16 @@ export class WorkOrchestrator {
             workspaceOwnerUid: workspace.ownerUid,
             workspaceOwnerGid: workspace.ownerGid,
             ...(() => {
-              const binding = this.workStore.getWorkspaceExecutionBinding(workspace.workspaceKey);
-              if (!binding) return {};
-              const freeze =
-                binding.kind === "ssh-target" ? this.workStore.getWorkspaceBaseFreeze(workspace.workspaceKey) : null;
+              const binding = executionBinding;
+              if (binding?.kind !== "ssh-target") {
+                return {
+                  ...(binding ? { executionEnvironment: binding } : {}),
+                  ...(dockerBaseline?.initialDirtyDigests
+                    ? { initialDirtyDigests: dockerBaseline.initialDirtyDigests }
+                    : {}),
+                };
+              }
+              const freeze = this.workStore.getWorkspaceBaseFreeze(workspace.workspaceKey);
               let initialDirtyDigests: Record<string, string> | undefined;
               if (freeze?.initialSummaryJson) {
                 try {
@@ -1621,8 +1636,9 @@ export class WorkOrchestrator {
             ...((policy.credentialRef ?? repository.credentialRef)
               ? { credentialRef: policy.credentialRef ?? repository.credentialRef }
               : {}),
-            expectedContentRevision: summary.contentRevision,
-            approvedChangeSummary: summary,
+            expectedContentRevision: selectedSummary.contentRevision,
+            ...(summary.compositeSubjectRevision ? { expectedSubjectRevision: summary.compositeSubjectRevision } : {}),
+            approvedChangeSummary: selectedSummary,
           },
         },
         now,
@@ -1855,7 +1871,8 @@ export class WorkOrchestrator {
     const publication = this.publications.getPublication(publicationId);
     if (publication.workItemId !== workItemId) throw new Error("PUBLICATION_WORK_MISMATCH");
     const expectedSubject = target
-      ? (subjectForResource(this.workStore.getDagContext(workItemId), target.resourceKey) ?? work.currentSubjectRevision)
+      ? (subjectForResource(this.workStore.getDagContext(workItemId), target.resourceKey) ??
+        work.currentSubjectRevision)
       : work.currentSubjectRevision;
     if (
       (target?.repositoryId && publication.repositoryId !== target.repositoryId) ||

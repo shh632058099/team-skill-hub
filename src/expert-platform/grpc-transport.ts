@@ -29,7 +29,10 @@ import {
 } from "./verification-policy.js";
 import { normalizeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
 import type { WorkspaceRepositoryBaseInfo } from "./execution-backend.js";
-import type { WorkspaceRecoveryArtifactRef, WorkspaceRecoveryArtifactStore } from "./workspace-recovery-artifact-store.js";
+import type {
+  WorkspaceRecoveryArtifactRef,
+  WorkspaceRecoveryArtifactStore,
+} from "./workspace-recovery-artifact-store.js";
 import type { WorkspaceRestoreRecordStore } from "./workspace-restore-record-store.js";
 import { WorkspaceRecoveryUpload } from "./workspace-recovery-upload.js";
 import { decodeWorkspaceRecoveryArtifactUpload } from "./workspace-recovery-upload-codec.js";
@@ -154,6 +157,7 @@ interface ClaimTaskResponse {
   lease_until?: string;
   session_generation?: string;
   session_role?: string;
+  workspace_baseline_json?: string;
   base_commit?: string;
 }
 interface LeaseRequest {
@@ -605,7 +609,10 @@ export async function startExpertWorkerGrpcServer(
       if (supportedTaskSchemaVersions.some((version) => !Number.isSafeInteger(version) || version < 1 || version > 3))
         throw new Error("INVALID_TASK_SCHEMA_CAPABILITY");
       const compatibility =
-        supportedBackend !== undefined || advertisedWorkspacePermissionModels.length > 0 || supportedTargetRefs.length > 0 || supportedTaskSchemaVersions.length > 0
+        supportedBackend !== undefined ||
+        advertisedWorkspacePermissionModels.length > 0 ||
+        supportedTargetRefs.length > 0 ||
+        supportedTaskSchemaVersions.length > 0
           ? {
               ...(supportedBackend ? { backend: supportedBackend } : {}),
               runtimeProfiles: call.request.supported_runtime_profiles ?? [],
@@ -667,8 +674,15 @@ export async function startExpertWorkerGrpcServer(
                 workspaceOwnerGid = null;
                 tasks.selectWorkspacePermissionModel(claim.taskId, claim.workspaceKey, workspacePermissionModel);
               }
+              const workspaceBaseline =
+                claim.workspaceKey &&
+                claim.deploymentSnapshot?.workspaceAuthorization &&
+                claim.deploymentSnapshot.executor.environment?.kind !== "ssh-target"
+                  ? options.workStore?.getAuthorizedWorkspaceBaseline(claim.workspaceKey)
+                  : null;
               return {
                 has_task: true,
+                ...(workspaceBaseline ? { workspace_baseline_json: JSON.stringify(workspaceBaseline) } : {}),
                 task_id: claim.taskId,
                 run_id: claim.runId,
                 fencing: String(claim.fencing),
@@ -1909,6 +1923,7 @@ export async function startExpertWorkerGrpcServer(
           baselines,
           recoveryArtifactStore: options.recoveryArtifactStore,
           recoveryArtifact: completed.ref,
+          restoreRecordStore: options.restoreRecordStore,
         });
         if (options.restoreRecordStore && !result.alreadyFrozen) {
           const now = Date.now();
@@ -1984,6 +1999,8 @@ export async function startExpertWorkerGrpcServer(
       const message = error instanceof Error ? error.message : "FREEZE_WORKSPACE_BASE_FAILED";
       const code =
         message === "WORKSPACE_BASE_CONFLICT" ||
+        message === "WORKSPACE_PRIOR_RESTORE_REQUIRED" ||
+        message === "WORKSPACE_RESTORED_BASELINE_DRIFT" ||
         message === "MULTI_REPO_EXECUTION_NOT_SUPPORTED" ||
         message === "WORKSPACE_OWNER_MISMATCH" ||
         message.startsWith("WORKSPACE_FREEZE_") ||
@@ -2390,6 +2407,7 @@ export class ExpertWorkerClient {
         ? { sessionRole: response.session_role }
         : {}),
       ...(response.base_commit ? { baseCommit: response.base_commit } : {}),
+      ...(response.workspace_baseline_json ? { workspaceBaseline: JSON.parse(response.workspace_baseline_json) } : {}),
     };
   }
 

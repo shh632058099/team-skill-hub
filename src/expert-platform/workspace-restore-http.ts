@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type { WorkspaceCheckpointStore } from "./workspace-checkpoint-store.js";
 import type {
@@ -8,6 +9,7 @@ import type {
 import {
   applyWorkspaceRestore,
   previewWorkspaceRestore,
+  type WorkspaceRestoreExpectedRepoState,
   type WorkspaceRestoreIsolationContext,
   type WorkspaceRestoreItem,
   type WorkspaceRestorePreview,
@@ -23,8 +25,24 @@ export interface WorkspaceRestoreHttpContext {
   restoreRecordStore: WorkspaceRestoreRecordStore;
   hasWritePermission: (principalId: string, workItemId: string) => boolean;
   loadRestoreItems: (record: WorkspaceRestoreRecord) => WorkspaceRestoreItem[];
+  loadExpectedRepoStates?: (record: WorkspaceRestoreRecord) => WorkspaceRestoreExpectedRepoState[];
   withExclusiveLock: <T>(physicalWorkspaceId: string, action: (isolation?: WorkspaceRestoreIsolationContext) => T) => T;
   acquirePreviewIsolation?: (physicalWorkspaceId: string, now: number) => WorkspaceRestoreIsolationContext | null;
+}
+
+export function loadExpectedRepoStatesFromArtifact(
+  artifactStore: WorkspaceRecoveryArtifactStore,
+  record: WorkspaceRestoreRecord,
+): WorkspaceRestoreExpectedRepoState[] {
+  const artifact = artifactStore.inspect(record.artifactId, record.manifestDigest);
+  return artifact.repositories.map((repo) => ({
+    repositoryId: repo.repositoryId,
+    repositoryPath: repo.repositoryPath,
+    baseCommit: repo.baseCommit,
+    branch: repo.branch,
+    detached: repo.detached,
+    rawIndexDigest: createHash("sha256").update(repo.indexBytes).digest("hex"),
+  }));
 }
 
 const RESTORE_NOTICE = "恢复仅影响当前工作区现场，远端分支、提交和 MR 保持不变。";
@@ -37,22 +55,20 @@ function loadBaselineEntryFromGitCommit(
 ): WorkspaceRecoveryEntryInput {
   const repoRoot = repositoryPath === "." ? workspaceRoot : path.posix.join(workspaceRoot, repositoryPath);
   const pathBytes = Buffer.from(relativePath, "utf8");
-  const lsOut = execFileSync(
-    "git",
-    ["-c", "safe.directory=*", "ls-tree", "-z", baseCommit, "--", relativePath],
-    { cwd: repoRoot, encoding: "buffer" },
-  );
+  const lsOut = execFileSync("git", ["-c", "safe.directory=*", "ls-tree", "-z", baseCommit, "--", relativePath], {
+    cwd: repoRoot,
+    encoding: "buffer",
+  });
   if (lsOut.length === 0) {
     // Path did not exist at baseline commit -> newly added file by task; restore deletes it.
     return { pathBytes, baselineState: "absent" };
   }
   const firstEntry = lsOut.toString("utf8").split("\0")[0] ?? "";
   const modeStr = firstEntry.split(" ")[0] ?? "";
-  const blob = execFileSync(
-    "git",
-    ["-c", "safe.directory=*", "show", `${baseCommit}:${relativePath}`],
-    { cwd: repoRoot, encoding: "buffer" },
-  );
+  const blob = execFileSync("git", ["-c", "safe.directory=*", "show", `${baseCommit}:${relativePath}`], {
+    cwd: repoRoot,
+    encoding: "buffer",
+  });
   if (modeStr === "120000") {
     return { pathBytes, baselineState: "present", type: "symlink", mode: 0o120000, linkTargetBytes: blob };
   }
@@ -132,6 +148,7 @@ function mapErrorStatus(message: string): number {
     message === "WORKSPACE_RESTORE_CONFLICT" ||
     message === "WORKSPACE_RESTORE_MANUAL_REVIEW_REQUIRED" ||
     message === "WORKSPACE_LEASE_STALE" ||
+    message === "WORKSPACE_LEASE_EXPIRED" ||
     message === "WORKSPACE_LEASE_BUSY" ||
     message === "WORKSPACE_LEASE_RECOVERY_REQUIRED"
   ) {
@@ -199,25 +216,38 @@ export function handleWorkspaceRestoreApply(
     return ctx.withExclusiveLock(existing.physicalWorkspaceId, (isolation) => {
       const record = ctx.restoreRecordStore.assertRestorable(input.workAttemptId, now);
       const items = ctx.loadRestoreItems(record);
-      const applied = applyWorkspaceRestore({
-        workspaceRoot: record.physicalWorkspaceId,
-        items,
-        operator: input.principalId,
-        now,
-        isolation,
-      });
-      ctx.restoreRecordStore.appendLogs(record.workAttemptId, applied.restored);
-      ctx.restoreRecordStore.setStatus(record.workAttemptId, "restored", now);
-      return {
-        statusCode: 200,
-        body: {
-          status: "restored",
-          workItemId: record.workItemId,
-          workAttemptId: record.workAttemptId,
-          notice: RESTORE_NOTICE,
-          restored: applied.restored,
-        },
-      };
+      const expectedRepos = ctx.loadExpectedRepoStates?.(record);
+      let persistedCount = 0;
+      try {
+        const applied = applyWorkspaceRestore({
+          workspaceRoot: record.physicalWorkspaceId,
+          items,
+          operator: input.principalId,
+          now,
+          isolation,
+          ...(expectedRepos ? { expectedRepos } : {}),
+          onItemRestored: (entry) => {
+            ctx.restoreRecordStore.appendLogs(record.workAttemptId, [entry]);
+            persistedCount += 1;
+          },
+        });
+        ctx.restoreRecordStore.setStatus(record.workAttemptId, "restored", now);
+        return {
+          statusCode: 200,
+          body: {
+            status: "restored",
+            workItemId: record.workItemId,
+            workAttemptId: record.workAttemptId,
+            notice: RESTORE_NOTICE,
+            restored: applied.restored,
+          },
+        };
+      } catch (innerError) {
+        if (persistedCount > 0) {
+          ctx.restoreRecordStore.setStatus(record.workAttemptId, "partially_restored", now);
+        }
+        throw innerError;
+      }
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "WORKSPACE_RESTORE_APPLY_FAILED";
