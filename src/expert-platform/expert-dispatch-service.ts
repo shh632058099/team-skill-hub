@@ -348,14 +348,45 @@ export class ExpertDispatchService {
       throw new Error(input.deploymentId ? "DEPLOYMENT_FORBIDDEN" : "DEPLOYMENT_REQUIRED");
     }
 
+    let narrowed = runtimeEligible;
+    if (!input.deploymentId && preferredBackend && narrowed.length > 1) {
+      const preferred = narrowed.filter((deployment) => {
+        const policy = deploymentRuntimePolicy(deployment.runtimeProfile);
+        return deployment.executor?.backend === preferredBackend || policy?.backend === preferredBackend;
+      });
+      if (preferred.length > 0) narrowed = preferred;
+    }
+    if (!input.deploymentId && requiredWorkspaceAccess && narrowed.length > 1) {
+      const exact = narrowed.filter(
+        (deployment) => deploymentRuntimePolicy(deployment.runtimeProfile)?.workspaceAccess === requiredWorkspaceAccess,
+      );
+      if (exact.length > 0) narrowed = exact;
+    }
+
+    const singleMultiRepoDeployment =
+      !input.repositoryId &&
+      narrowed.length === 1 &&
+      Array.isArray(narrowed[0]!.workspaceRepositories) &&
+      narrowed[0]!.workspaceRepositories.length > 0
+        ? narrowed[0]!
+        : undefined;
     const availableRepositoryIds = [
       ...new Set(
         runtimeEligible.flatMap((deployment) => deployment.repositories ?? []).map((repository) => repository.id),
       ),
     ].sort();
-    if (!input.repositoryId && availableRepositoryIds.length > 1) throw new Error("REPOSITORY_REQUIRED");
-    const configuredRepositoryId = input.repositoryId ?? availableRepositoryIds[0];
-    let eligible = runtimeEligible.filter(
+    if (!input.repositoryId && !singleMultiRepoDeployment && availableRepositoryIds.length > 1) {
+      throw new Error("REPOSITORY_REQUIRED");
+    }
+    const configuredRepositoryId =
+      input.repositoryId ??
+      (singleMultiRepoDeployment
+        ? (singleMultiRepoDeployment.workspaceRepositories!.find((entry) => entry.repositoryPath === ".")
+            ?.repositoryId ??
+          singleMultiRepoDeployment.workspaceRepositories![0]?.repositoryId ??
+          singleMultiRepoDeployment.repositories?.[0]?.id)
+        : availableRepositoryIds[0]);
+    let eligible = (singleMultiRepoDeployment ? [singleMultiRepoDeployment] : runtimeEligible).filter(
       (deployment) => !configuredRepositoryId || deployment.repositoryIds.includes(configuredRepositoryId),
     );
     if (configuredRepositoryId && eligible.length === 0) throw new Error("REPOSITORY_FORBIDDEN");

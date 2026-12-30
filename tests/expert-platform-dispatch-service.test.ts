@@ -1288,3 +1288,128 @@ test("deployment-pinned dispatch rejects inactive, inaccessible, repository-mism
     fixture.close();
   }
 });
+
+test("dispatch auto-selects primary repository for a single multi-repo workspace deployment without requiring repositoryId", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-dispatch-multi-repo-auto-"));
+  const db = path.join(dir, "runtime.sqlite");
+  try {
+    const experts = new ExpertStore(db);
+    const tasks = new ExpertTaskStore(db);
+    const executor = {
+      backend: "claude" as const,
+      environment: { kind: "ssh-target" as const, targetRef: "yocto-demo-ssh" },
+      modelConfig: {
+        providerId: "bst",
+        model: "gpt-6-luna",
+        baseUrl: "https://route.example/v1",
+        wireApi: "anthropic-messages" as const,
+        credentialRef: "bst-router",
+        allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"],
+      },
+    };
+    experts.putDefinition({
+      id: "multi-repo-dev",
+      displayName: "Multi-Repo Yocto Dev",
+      capabilities: ["multi-repo-dev"],
+      keywords: ["yocto", "multi-repo"],
+      active: true,
+    });
+    experts.putDeployment({
+      id: "multi-repo-ssh-live",
+      expertId: "multi-repo-dev",
+      repositoryIds: ["demo-app", "demo-bsp", "demo-common"],
+      repositories: [
+        { id: "demo-app", url: "https://gitlab.example/group/demo-app.git", branch: "main", provider: "gitlab" },
+        { id: "demo-bsp", url: "https://gitlab.example/group/demo-bsp.git", branch: "main", provider: "gitlab" },
+        { id: "demo-common", url: "https://gitlab.example/group/demo-common.git", branch: "main", provider: "gitlab" },
+      ],
+      workspaceRepositories: [
+        { repositoryId: "demo-bsp", repositoryPath: "bsp", editablePaths: ["meta-board"] },
+        { repositoryId: "demo-app", repositoryPath: ".", editablePaths: ["meta-app"] },
+        { repositoryId: "demo-common", repositoryPath: "meta-common", editablePaths: ["."] },
+      ],
+      principals: ["biao.sun"],
+      runtimeProfile: "claude-workspace-write",
+      active: true,
+      executor,
+    });
+    experts.putDefinition({
+      id: "single-repo-multi-target",
+      displayName: "Single Repo Multi Target",
+      capabilities: ["single"],
+      keywords: ["single-multi"],
+      active: true,
+    });
+    experts.putDeployment({
+      id: "single-multi-dep",
+      expertId: "single-repo-multi-target",
+      repositoryIds: ["repo-1", "repo-2"],
+      repositories: [
+        { id: "repo-1", url: "https://gitlab.example/group/repo-1.git", branch: "main", provider: "gitlab" },
+        { id: "repo-2", url: "https://gitlab.example/group/repo-2.git", branch: "main", provider: "gitlab" },
+      ],
+      principals: ["biao.sun"],
+      runtimeProfile: "claude-workspace-write",
+      active: true,
+      executor,
+    });
+
+    const dispatch = new ExpertDispatchService(experts, tasks);
+
+    // 1) Explicit expertId without deploymentId or repositoryId auto-selects the multi-repo deployment & root repository
+    const byExpert = dispatch.resolve({
+      principalId: "biao.sun",
+      scope: "default",
+      problem: "Update version and board output",
+      expertId: "multi-repo-dev",
+      selectionMode: "explicit",
+      requiredWorkspaceAccess: "read-write",
+    });
+    assert.equal(byExpert.deploymentId, "multi-repo-ssh-live");
+    assert.equal(byExpert.repositoryId, "demo-app");
+    assert.equal(byExpert.workspaceAuthorization?.repositories.length, 3);
+
+    // 2) Explicit deploymentId without repositoryId also succeeds
+    const byDeployment = dispatch.resolve({
+      principalId: "biao.sun",
+      scope: "default",
+      problem: "Update version and board output",
+      expertId: "multi-repo-dev",
+      deploymentId: "multi-repo-ssh-live",
+      selectionMode: "explicit",
+      requiredWorkspaceAccess: "read-write",
+    });
+    assert.equal(byDeployment.deploymentId, "multi-repo-ssh-live");
+    assert.equal(byDeployment.repositoryId, "demo-app");
+
+    // 3) Auto keyword routing without expertId, deploymentId, or repositoryId also succeeds
+    const byAutoKeyword = dispatch.resolve({
+      principalId: "biao.sun",
+      scope: "default",
+      problem: "Update two yocto repositories",
+      selectionMode: "auto",
+      requiredWorkspaceAccess: "read-write",
+    });
+    assert.equal(byAutoKeyword.deploymentId, "multi-repo-ssh-live");
+    assert.equal(byAutoKeyword.repositoryId, "demo-app");
+
+    // 4) Non-multi-repo deployment with multiple repos still requires explicit repositoryId
+    assert.throws(
+      () =>
+        dispatch.resolve({
+          principalId: "biao.sun",
+          scope: "default",
+          problem: "Fix single-multi bug",
+          expertId: "single-repo-multi-target",
+          selectionMode: "explicit",
+          requiredWorkspaceAccess: "read-write",
+        }),
+      /REPOSITORY_REQUIRED/,
+    );
+
+    experts.close();
+    tasks.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

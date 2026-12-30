@@ -895,11 +895,67 @@ Worker 启动时会先扫描并补清本地恢复日志 `ssh-recovery-records.js
 
 ### 8.6.3 步骤 2：配置目标机 OS 权限隔离（SSH 入口）
 
-在启动任何写任务前，Worker 会执行 `verifySshRoleWriteBoundary` 探测未授权路径是否可写（fail-close）。因此在目标机上需按最小权限规划目录属主（假设 SSH 登录账号为 `builder`）：
+在启动任何写任务前，Worker 会执行 `verifySshRoleWriteBoundary` 对未授权路径做 `test -w` 探测（fail-close）：
+- `<workspacePath>`（工作区根目录，仅 `developer` 角色）
+- `<workspacePath>/.git` 与 `<workspacePath 上级>/.repo`
+- 每个授权仓库的 `<repoRoot>/.git`
+- 若配置了 `roleUsers.<role>` 或开启 `EXPERT_SSH_STRICT_READONLY_PROBES=true`，`build`/`reviewer` 还会额外校验 `editablePaths` 不可写。
 
-1. **只读保护**：`workspacePath` 根目录、未授权源码（如顶层 `Makefile`、`main.c`）、未授权嵌套仓（如 `vendor/`）、各仓库的 `.git` 目录本身及 `HEAD`/`index`/`config`、以及上层 `.repo` 目录均归 `root` 所有且对 `builder` 只读（`a+rX,go-w`）。
-2. **授权可写**：`editablePaths` 指定的业务目录（如 `meta-app/`、`bsp/meta-board/`、`meta-common/`，但保留其 `.git` 只读）以及构建输出目录（如 `build/`）归 `builder` 可写。
-3. **受控发布对象写入**：如需由同一账号执行受控临时索引 `commit-tree` 与推送工作分支，可仅放开目标发布仓库的 `.git/objects` 与 `.git/refs/heads/<branchPrefix>` 写权限，同时保持 `.git` 根、`HEAD`、`index` 与 `config` 只读（只读快照与临时索引均使用 `GIT_CONFIG_COUNT=1 safe.directory=*` 与 `GIT_OPTIONAL_LOCKS=0`）。
+> **重要**：切勿直接使用拥有整棵 Yocto 源码树写权限的日常开发账号作为 SSH target 的 `user`，否则上述探针会检测到 `.git`/根目录可写并直接以 `MULTI_REPO_ISOLATION_UNAVAILABLE` 拦截。
+
+#### 推荐做法：接入已有 Yocto 工程（专用 SSH 账号 + POSIX ACL，不改原工程属主）
+
+无需改动原工程 `owner`，也不影响你平时用原开发账号编译或 `repo sync`（假设原开发账号为 `devuser`，新专用账号为 `skillhub_dev`）：
+
+1. **在目标机创建专用 SSH 账号** `skillhub_dev`（非 root，配置公钥登录），将 `ssh-targets-multi-repo.json` 中的 `"user"` 设为 `"skillhub_dev"`，`"allowRoot": false`。
+2. **保证只读遍历，但不给根目录、`.git`、`.repo` 写权限**：确保从父目录到 `workspacePath`、`workspacePath/.git`、`../.repo` 与各子仓 `.git` 对 `skillhub_dev` 仅可读不可写（常规 `0755` 即可满足）。
+   - **说明**：发布阶段（Publisher）使用 `tmpDir` 隔离索引与临时仓完成提交和推送，**不需要**对原仓 `.git` 有写权限，因此 `.git` 全程只读不会影响建 MR。
+3. **仅对授权 `editablePaths` 与构建/状态目录授予 POSIX ACL 写权限**：
+
+```bash
+# 1. 允许 skillhub_dev 遍历并读取工作区（不给写权限）
+chmod o+rx /home/devuser /home/devuser/a2000-yocto /home/devuser/a2000-yocto/bstos
+
+# 2. 仅对授权 editablePaths 开放写 ACL，同时保留原开发账号的默认写权限
+setfacl -R -m u:skillhub_dev:rwX,d:u:skillhub_dev:rwX,d:u:devuser:rwX /home/devuser/a2000-yocto/bstos/meta-app
+setfacl -R -m u:skillhub_dev:rwX,d:u:skillhub_dev:rwX,d:u:devuser:rwX /home/devuser/a2000-yocto/bstos/bsp/meta-board
+setfacl -R -m u:skillhub_dev:rwX,d:u:skillhub_dev:rwX,d:u:devuser:rwX /home/devuser/a2000-yocto/bstos/meta-common
+
+# 3. 若某个 editablePath 本身是独立 Git 仓（内部含 .git），必须移除该 .git 的写 ACL
+setfacl -R -x u:skillhub_dev /home/devuser/a2000-yocto/bstos/meta-common/.git
+setfacl -R -k /home/devuser/a2000-yocto/bstos/meta-common/.git
+
+# 4. 为 Yocto 构建输出目录、stateDir、tmpDir 授予写权限（build/ 可直接位于 workspacePath 下，但需提前 mkdir -p 建好）
+mkdir -p /home/devuser/a2000-yocto/bstos/build /var/tmp/team-skill-hub-ssh-state
+setfacl -R -m u:skillhub_dev:rwX,d:u:skillhub_dev:rwX,d:u:devuser:rwX \
+  /home/devuser/a2000-yocto/bstos/build /var/tmp/team-skill-hub-ssh-state
+```
+
+> **`build/` 位于 `workspacePath` 下的注意事项**：Linux 允许只读父目录下存在可写子目录，但 `skillhub_dev` 无法在只读根目录新建 `build/`，因此需提前由原开发账号创建好 `build/`（以及同在工作区下的 `downloads/`、`sstate-cache/` 等目录）再赋 ACL；若 `workspacePath` 根目录本身也是 Git 仓（`repositoryPath: "."`），需确保 `build/` 已加入 `.gitignore` 或 `.git/info/exclude`，避免编译产物被识别为未授权路径改动而触发 `WORKSPACE_EDIT_SCOPE_VIOLATION`。
+
+4. **验证权限边界**（以 `skillhub_dev` 身份检查：以下未授权路径必须返回 `RO`，授权路径返回 `RW`）：
+
+```bash
+sudo -u skillhub_dev bash -c '
+  for p in /home/devuser/a2000-yocto/bstos /home/devuser/a2000-yocto/bstos/.git /home/devuser/a2000-yocto/bstos/meta-common/.git; do
+    test -w "$p" && echo "FAIL(writable): $p" || echo "OK(RO): $p"
+  done
+  for p in /home/devuser/a2000-yocto/bstos/meta-app /home/devuser/a2000-yocto/bstos/bsp/meta-board /home/devuser/a2000-yocto/bstos/meta-common; do
+    test -w "$p" && echo "OK(RW): $p" || echo "FAIL(readonly): $p"
+  done
+'
+```
+
+5. **可选进阶：按角色拆分只读 SSH 账号（`roleUsers`，无需改动代码）**：
+   若希望 Reviewer / Build 在 OS 层面也对 `editablePaths` 只读，只需额外创建一个无写 ACL 的纯只读账号（如 `skillhub_ro`），并在 `ssh-targets-multi-repo.json` 目标对象中增加：
+
+```json
+"roleUsers": {
+  "reviewer": "skillhub_ro"
+}
+```
+
+> 若目标机是全新专用构建机，也可以直接采用 `root:root 0755` 保护根目录及 `.git`/`.repo`，仅将 `editablePaths` 与 `build/` 设为 `skillhub_dev` 属主；如果希望完全不配置宿主机账号与 ACL，推荐使用 Docker 已有工程挂载模式（`ephemeral-docker`），由容器只读/可写 bind mount 自动落实同等级隔离。
 
 ### 8.6.4 步骤 3：配置多仓库 Worker 环境变量（SSH / Docker 双入口）
 
