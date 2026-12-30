@@ -26,6 +26,9 @@ import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestratio
 import { WorkOrchestrator } from "../src/expert-platform/work-orchestrator.js";
 import { WorkSourceIngestion } from "../src/expert-platform/work-source-adapter.js";
 
+import { WorkPublicationStore } from "../src/expert-platform/work-publication-store.js";
+import { WorkspaceDeliveryBatchStore } from "../src/expert-platform/workspace-delivery-batch-store.js";
+
 const mapping = (projectId: number) => ({
   projectId,
   triggerLabel: "skillhub-run",
@@ -146,7 +149,17 @@ function runtimeFixture() {
     runtimeProfile: "codex-readonly",
     active: true,
   });
-  const orchestrator = new WorkOrchestrator(work, tasks, new ExpertDispatchService(experts, tasks));
+  const batches = new WorkspaceDeliveryBatchStore(db);
+  const publications = new WorkPublicationStore(db);
+  const orchestrator = new WorkOrchestrator(
+    work,
+    tasks,
+    new ExpertDispatchService(experts, tasks),
+    undefined,
+    publications,
+    changeRequests,
+    batches,
+  );
   const ingestion = new GitLabIssueIngestion(work, new WorkSourceIngestion(work, orchestrator));
   const inbox = new GitLabIssueInbox(path.join(dir, "inbox.sqlite"));
   const payload = JSON.parse(
@@ -157,12 +170,16 @@ function runtimeFixture() {
     experts,
     work,
     changeRequests,
+    batches,
+    publications,
     orchestrator,
     inbox,
     ingestion,
     payload,
     close() {
       inbox.close();
+      batches.close();
+      publications.close();
       changeRequests.close();
       work.close();
       tasks.close();
@@ -351,3 +368,193 @@ test("lifecycle sync publishes only mapped GitLab WorkItems and is idempotent th
     f.close();
   }
 });
+
+for (const mode of ["rework", "lookup-race", "partial", "terminal", "terminal-no-projection", "current"] as const) {
+  test(`Issue delivery uses only the eligible attempt (${mode})`, async () => {
+    const f = runtimeFixture();
+    try {
+      const config = loadConfig(envFor());
+      const project = config.projects[0]!;
+      f.ingestion.handleEligibleIssue(f.payload, { instanceUrl: project.instanceUrl, mapping: project.mapping }, 1000);
+      const work = () => f.work.listWorkBySourceType("gitlab_issue", 1)[0]!;
+      const args = () => [work().workItemId, work().principalId, work().scope, work().stateRevision] as const;
+      const start = (reason: "initial" | "human_rework") =>
+        f.work.createWorkAttempt(...args(), {
+          reason,
+          expertId: "ota",
+          deploymentId: "ota-default",
+          deploymentConfigVersion: 1,
+        });
+      const old = start("initial");
+      const subject = `workspace:${"a".repeat(64)}`;
+      f.work.setCurrentSubjectRevision(...args(), subject);
+      const createBatch = (attemptId: string, iid: number, fullySynced: boolean) => {
+        const member = (repositoryId: string) => ({
+          repositoryId,
+          targetProject: `http://gitlab.example.test/group/${repositoryId}.git`,
+          targetBranch: "main",
+          approvalRequired: false,
+          policyRevision: 1,
+          changeSummary: {
+            baseCommit: "b".repeat(40),
+            contentRevision: "c".repeat(64),
+            changedFiles: ["file.c"],
+            addedFiles: [],
+            deletedFiles: [],
+            diffStat: { filesChanged: 1, insertions: 1, deletions: 0 },
+          },
+        });
+        const batch = f.batches.freeze({
+          workItemId: work().workItemId,
+          workAttemptId: attemptId,
+          subjectRevision: subject,
+          members: [member("app"), member("board")],
+        });
+        for (const repo of fullySynced ? ["app", "board"] : ["app"]) {
+          const sha = "c".repeat(40);
+          const publication = f.publications.createOrReusePublication({
+            workItemId: work().workItemId,
+            workAttemptId: attemptId,
+            repositoryId: repo,
+            repositoryIdentityRevision: 1,
+            workspaceId: attemptId,
+            sourceSubjectRevision: subject,
+            baseCommit: "b".repeat(40),
+            publicationPolicyRevision: 1,
+            branchName: "tsh/work",
+            pushRemoteName: "origin",
+            pushRefspec: `${sha}:refs/heads/tsh/work`,
+            ownerWorkerId: "worker",
+            commitTimestamp: 1000,
+            commitAuthorName: "Fixture",
+            commitAuthorEmail: "fixture@example.test",
+            commitMessage: "Fixture",
+          });
+          f.publications.transitionPublication(publication.publicationId, "prepared", {
+            commitSha: sha,
+            treeSha: "d".repeat(40),
+            artifactRef: "fixture",
+          });
+          f.publications.transitionPublication(publication.publicationId, "approved");
+          f.publications.transitionPublication(publication.publicationId, "pushing");
+          f.publications.transitionPublication(publication.publicationId, "pushed");
+          const request = f.changeRequests.createOrReuse({
+            workItemId: work().workItemId,
+            workAttemptId: attemptId,
+            publicationId: publication.publicationId,
+            ownerWorkerId: "worker",
+            repositoryIdentity: `${repo}@1`,
+            repositoryUrl: member(repo).targetProject,
+            headBranch: "tsh/work",
+            headCommit: "c".repeat(40),
+            baseBranch: "main",
+            title: "Delivery",
+            body: "Body",
+            idempotencyKey: `${attemptId}:${repo}`,
+            credentialGrantRef: "grant",
+          });
+          const claim = f.changeRequests.claimForHubGitLab(project.instanceUrl, "hub");
+          assert.equal(claim?.changeRequestId, request.changeRequestId);
+          const url = `http://gitlab.example.test/group/${repo}/merge_requests/${iid}`;
+          f.changeRequests.complete(claim!, {
+            success: true,
+            provider: "gitlab",
+            externalId: String(iid),
+            url,
+            headCommit: request.headCommit,
+            baseBranch: "main",
+          });
+          f.batches.upsertDescriptionSync({
+            batchId: batch.batchId,
+            repositoryId: repo,
+            changeRequestId: request.changeRequestId,
+            changeRequestUrl: url,
+            desiredDigest: "digest",
+            appliedDigest: "digest",
+            status: "synced",
+            lastError: null,
+            updatedAt: 1000,
+          });
+        }
+        return batch;
+      };
+      const replace = () => {
+        f.work.finishWorkAttempt(
+          work().workItemId,
+          old.workAttemptId,
+          work().principalId,
+          work().scope,
+          work().stateRevision,
+          "succeeded",
+          "waiting_review",
+        );
+        return start("human_rework");
+      };
+      createBatch(old.workAttemptId, 1, true);
+      if (mode !== "lookup-race") {
+        const current = replace();
+        if (mode === "current" || mode === "partial") createBatch(current.workAttemptId, 2, mode === "current");
+        if (mode === "terminal" || mode === "terminal-no-projection")
+          f.work.finishWorkAttempt(
+            work().workItemId,
+            current.workAttemptId,
+            work().principalId,
+            work().scope,
+            work().stateRevision,
+            "failed",
+            "failed",
+          );
+      }
+      const comments: string[] = [];
+      const terminalResults: string[][] = [];
+      const sync = new GitLabIssueLifecycleSync(
+        f.work,
+        f.changeRequests,
+        mode === "terminal-no-projection"
+          ? ({
+              getWork: (...args: Parameters<WorkOrchestrator["getWork"]>) => {
+                const detail = f.orchestrator.getWork(...args);
+                delete detail.deliveryBatch;
+                return detail;
+              },
+            } as WorkOrchestrator)
+          : f.orchestrator,
+        config,
+        new Map([
+          [
+            42,
+            {
+              publishStatus: async () => {},
+              publishStarted: async () => {},
+              publishResult: async (_work: unknown, result: { mergeRequests: string[] }) => {
+                terminalResults.push(result.mergeRequests);
+              },
+            } as unknown as GitLabIssuePublisher,
+          ],
+        ]),
+        f.batches,
+        () => ({
+          findCommentByMarker: async () => {
+            if (mode === "lookup-race") replace();
+            return [];
+          },
+          createComment: async (body) => {
+            comments.push(body);
+            return { id: "1" };
+          },
+          readComment: async () => ({ id: "1", body: comments[0]! }),
+        }),
+      );
+      await sync.syncRecent();
+      if (mode === "current") {
+        assert.equal(comments.length, 1);
+        assert.match(comments[0]!, /group\/app\/merge_requests\/2/);
+        assert.match(comments[0]!, /group\/board\/merge_requests\/2/);
+        assert.doesNotMatch(comments[0]!, /merge_requests\/1/);
+      } else assert.deepEqual(comments, []);
+      if (mode === "terminal" || mode === "terminal-no-projection") assert.deepEqual(terminalResults, [[]]);
+    } finally {
+      f.close();
+    }
+  });
+}

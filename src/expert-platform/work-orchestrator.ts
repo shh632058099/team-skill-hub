@@ -34,7 +34,17 @@ import {
   type BoundDeliveryBatchEvidence,
   type DeliveryBatchFacts,
 } from "./workspace-delivery-batch.js";
-import type { FrozenDeliveryBatch, WorkspaceDeliveryBatchStore } from "./workspace-delivery-batch-store.js";
+import type {
+  DeliveryIssueSyncRecord,
+  DeliveryMemberDescriptionSyncRecord,
+  FrozenDeliveryBatch,
+  WorkspaceDeliveryBatchStore,
+} from "./workspace-delivery-batch-store.js";
+import {
+  buildDeliveryBatchEvidenceSummary,
+  isEligibleParentDeliveryContinuation,
+} from "./workspace-delivery-coordinator.js";
+import { renderManagedDeliveryDescription } from "./workspace-delivery-description.js";
 import {
   detectPreviousTaskConflicts,
   type PreviousTaskModification,
@@ -52,9 +62,30 @@ export interface SubmitWorkInput extends WorkSubmission {
   sourceRequestId?: string;
 }
 
+export interface WorkDeliveryBatchView {
+  batchId: string;
+  workAttemptId: string;
+  subjectRevision: string;
+  members: Array<{
+    repositoryId: string;
+    publicationState: WorkPublicationRecord["state"] | null;
+    publicationError: string | null;
+    changeRequestId: string | null;
+    changeRequestState: WorkChangeRequestRecord["state"] | null;
+    changeRequestUrl: string | null;
+    changeRequestError: string | null;
+    descriptionStatus: DeliveryMemberDescriptionSyncRecord["status"] | null;
+    descriptionError: string | null;
+  }>;
+  issueStatus: DeliveryIssueSyncRecord["status"] | null;
+  issueError: string | null;
+  issueReadyUrls: string[] | null;
+}
+
 export interface WorkDetail {
   work: WorkItemRecord;
   attempts: WorkAttemptRecord[];
+  deliveryBatch?: WorkDeliveryBatchView | null;
   evidence: WorkEvidenceRecord[];
   sourceObservations: WorkSourceObservationRecord[];
   currentTask: TaskRecord | null;
@@ -1827,6 +1858,33 @@ export class WorkOrchestrator {
     const snapshot = publication.executionSnapshot;
     const credentialGrantRef = snapshot?.credentialRef;
     if (!snapshot || !credentialGrantRef) throw new Error("CHANGE_REQUEST_CREDENTIAL_UNAVAILABLE");
+    const baseBody =
+      "Created by Team Skill Hub Work Orchestration.\n\n" +
+      "Work Item: " +
+      workItemId +
+      "\nPublication: " +
+      publication.publicationId +
+      "\nCommit: " +
+      publication.commitSha;
+    let body = baseBody;
+    const batch = this.deliveryBatches?.get(publication.workAttemptId) ?? null;
+    const batchMember =
+      batch && batch.workItemId === workItemId && batch.subjectRevision === publication.sourceSubjectRevision
+        ? (batch.members.find((member) => member.repositoryId === publication.repositoryId) ?? null)
+        : null;
+    if (batch && batchMember) {
+      const evidenceSummary = buildDeliveryBatchEvidenceSummary(this.workStore, workItemId, batch);
+      const rendered = renderManagedDeliveryDescription({
+        deliveryBatchId: batch.batchId,
+        workItemId: batch.workItemId,
+        repositoryId: batchMember.repositoryId,
+        repositorySummary: `Target branch: ${batchMember.targetBranch} (${batchMember.changeSummary.diffStat.filesChanged} file(s) changed, +${batchMember.changeSummary.diffStat.insertions}/-${batchMember.changeSummary.diffStat.deletions})`,
+        subjectRevision: batch.subjectRevision,
+        ...evidenceSummary,
+        relatedMrUrls: [],
+      });
+      body = `${baseBody}\n\n${rendered.managedBlock}`;
+    }
     return this.changeRequests.createOrReuse(
       {
         workItemId,
@@ -1843,14 +1901,7 @@ export class WorkOrchestrator {
         headCommit: publication.commitSha,
         baseBranch: snapshot.defaultBranch,
         title: work.title,
-        body:
-          "Created by Team Skill Hub Work Orchestration.\n\n" +
-          "Work Item: " +
-          workItemId +
-          "\nPublication: " +
-          publication.publicationId +
-          "\nCommit: " +
-          publication.commitSha,
+        body,
         idempotencyKey: "publication:" + publication.publicationId,
         credentialGrantRef,
       },
@@ -3066,6 +3117,91 @@ export class WorkOrchestrator {
     return { ownerId: this.orchestrationOwnerId, epoch, now };
   }
 
+  private projectDeliveryBatch(
+    work: WorkItemRecord,
+    attempts: readonly WorkAttemptRecord[],
+    publications: readonly WorkPublicationRecord[],
+    requests: readonly WorkChangeRequestRecord[],
+    workspaceSubject: string | null,
+  ): WorkDeliveryBatchView | null | undefined {
+    if (!this.deliveryBatches) return undefined;
+    const current = attempts.find((attempt) => attempt.workAttemptId === work.activeWorkAttemptId) ?? attempts.at(-1);
+    if (!current) return undefined;
+    let batch = this.deliveryBatches.get(current.workAttemptId);
+    // Follow only an explicitly linked, unchanged continuation; never fall back for rework.
+    if (
+      !batch &&
+      isEligibleParentDeliveryContinuation({
+        workStatus: work.status,
+        attemptReason: current.reason,
+        parentWorkAttemptId: current.parentWorkAttemptId,
+      })
+    ) {
+      batch = this.deliveryBatches.get(current.parentWorkAttemptId!);
+    }
+    if (
+      work.status === "rework" ||
+      !batch ||
+      batch.workItemId !== work.workItemId ||
+      batch.subjectRevision !== workspaceSubject
+    ) {
+      return batch ||
+        attempts.some((attempt) => attempt.dispatchBinding?.workspaceAuthorization) ||
+        this.deliveryBatches.getLatestForWork(work.workItemId)
+        ? null
+        : undefined;
+    }
+    const descriptions = new Map(
+      this.deliveryBatches.listDescriptionSyncs(batch.batchId).map((entry) => [entry.repositoryId, entry]),
+    );
+    const issue = this.deliveryBatches.getIssueSync(batch.batchId);
+    const verifiedUrls: string[] = [];
+    const members = batch.members.map(({ repositoryId }) => {
+      const publication = publications.find(
+        (entry) =>
+          entry.workAttemptId === batch.workAttemptId &&
+          entry.repositoryId === repositoryId &&
+          entry.sourceSubjectRevision === batch.subjectRevision,
+      );
+      const request =
+        publication &&
+        requests.find(
+          (entry) => entry.publicationId === publication.publicationId && entry.workAttemptId === batch.workAttemptId,
+        );
+      const desc = descriptions.get(repositoryId);
+      const url = request?.state === "created" ? request.url : null;
+      const verified =
+        publication?.state === "pushed" &&
+        url &&
+        desc?.status === "synced" &&
+        desc.changeRequestId === request?.changeRequestId &&
+        desc.changeRequestUrl === url &&
+        Boolean(desc.appliedDigest) &&
+        desc.appliedDigest === desc.desiredDigest;
+      if (verified) verifiedUrls.push(url);
+      return {
+        repositoryId,
+        publicationState: publication?.state ?? null,
+        publicationError: publication?.lastErrorCode ?? null,
+        changeRequestId: request?.changeRequestId ?? null,
+        changeRequestState: request?.state ?? null,
+        changeRequestUrl: url,
+        changeRequestError: request?.lastErrorCode ?? null,
+        descriptionStatus: desc?.status === "synced" && !verified ? ("pending" as const) : (desc?.status ?? null),
+        descriptionError: desc?.lastError ?? null,
+      };
+    });
+    return {
+      batchId: batch.batchId,
+      workAttemptId: batch.workAttemptId,
+      subjectRevision: batch.subjectRevision,
+      members,
+      issueStatus: issue?.status ?? (work.sourceType === "gitlab_issue" ? null : "exempt"),
+      issueError: issue?.lastError ?? null,
+      issueReadyUrls: members.length > 0 && new Set(verifiedUrls).size === members.length ? verifiedUrls : null,
+    };
+  }
+
   private detail(workItemId: string, principalId: string, scope: string): WorkDetail {
     const work = this.workStore.getWork(workItemId, principalId, scope);
     const attempts = this.workStore.listAttempts(workItemId);
@@ -3139,6 +3275,13 @@ export class WorkOrchestrator {
     const changeRequest = latestChangeRequestRecord ? mapChangeRequest(latestChangeRequestRecord) : null;
     const dagEvidence = work.orchestrationEngine === "dynamic-dag" ? this.workStore.listDagEvidence(workItemId) : [];
     const dagContext = work.orchestrationEngine === "dynamic-dag" ? this.workStore.getDagContext(workItemId) : null;
+    const deliveryBatch = this.projectDeliveryBatch(
+      work,
+      attempts,
+      publicationRecords,
+      changeRequestRecords,
+      dagContext ? subjectForResource(dagContext, "workspace") : work.currentSubjectRevision,
+    );
     const dagEvidenceView = dagEvidence.map((evidence) => ({
       ...evidence,
       stale:
@@ -3235,6 +3378,7 @@ export class WorkOrchestrator {
       publications,
       changeRequest,
       changeRequests,
+      ...(deliveryBatch !== undefined ? { deliveryBatch } : {}),
     };
   }
 }

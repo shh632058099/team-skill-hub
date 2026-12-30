@@ -69,6 +69,12 @@ test("four-stage delivery batch gate enforces all members and sequential stage c
     assert.equal(ws.cleanupPolicy, "retain");
 
     const subject = "workspace:" + "a".repeat(64);
+    workStore.setDagResourceSubject(work.workItemId, "repo:demo-app", subject);
+    assert.equal(
+      workStore.evaluateFrozenDeliveryBatchStages(work.workItemId, workStore.getWorkInternal(work.workItemId), attempt.workAttemptId),
+      null,
+    );
+    // The batch must be frozen after the canonical primary resource subject is established.
     const batch = batchStore.freeze({
       workItemId: work.workItemId,
       workAttemptId: attempt.workAttemptId,

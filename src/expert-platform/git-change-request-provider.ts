@@ -5,6 +5,8 @@ import type {
 } from "./change-request-provider.js";
 import type { GitCredentialConfig } from "./repository-workspace.js";
 
+import { managedRegionMarkers } from "./workspace-delivery-description.js";
+
 type FetchLike = typeof fetch;
 type CredentialMap = Readonly<Record<string, GitCredentialConfig>>;
 
@@ -31,6 +33,7 @@ type GitLabMergeRequest = {
   sha?: string;
   source_branch?: string;
   target_branch?: string;
+  description?: string;
 };
 export interface GitLabMergeRequestStatus {
   state: string;
@@ -107,10 +110,7 @@ function parseRepositoryTarget(repositoryUrl: string, originOverride?: string): 
   return { origin: effectiveOrigin, host: normalizedHost, projectPath };
 }
 
-function providerForTarget(
-  target: RepositoryTarget,
-  explicitProvider?: "github" | "gitlab",
-): "github" | "gitlab" {
+function providerForTarget(target: RepositoryTarget, explicitProvider?: "github" | "gitlab"): "github" | "gitlab" {
   if (explicitProvider) return explicitProvider;
   if (target.host === "github.com" || target.host.includes("github")) return "github";
   if (target.host === "gitlab.com" || target.host.includes("gitlab")) return "gitlab";
@@ -195,7 +195,11 @@ export function assertChangeRequestResultMatchesRepository(
   explicitProvider?: "github" | "gitlab",
   originOverride?: string,
 ): void {
-  assertChangeRequestResultMatchesTarget(parseRepositoryTarget(repositoryUrl, originOverride), result, explicitProvider);
+  assertChangeRequestResultMatchesTarget(
+    parseRepositoryTarget(repositoryUrl, originOverride),
+    result,
+    explicitProvider,
+  );
 }
 
 async function requestWithUnknownOutcome(request: () => Promise<Response>): Promise<Response> {
@@ -218,7 +222,10 @@ function resolveToken(credentials: CredentialMap, credentialGrantRef: string): s
   return token;
 }
 
-function assertIdentity(input: CreateChangeRequestInput, result: ChangeRequestResult): void {
+function assertIdentity(
+  input: Pick<CreateChangeRequestInput, "headCommit" | "baseBranch">,
+  result: ChangeRequestResult,
+): void {
   if (result.headCommit.toLowerCase() !== input.headCommit.toLowerCase()) {
     throw new Error("CHANGE_REQUEST_HEAD_MISMATCH");
   }
@@ -393,7 +400,10 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
     return { state: mr.state, mergedAt };
   }
 
-  private result(input: CreateChangeRequestInput, mr: GitLabMergeRequest): ChangeRequestResult {
+  private result(
+    input: Pick<CreateChangeRequestInput, "headCommit" | "baseBranch" | "headBranch">,
+    mr: GitLabMergeRequest,
+  ): ChangeRequestResult {
     if (!mr.iid || !mr.web_url || !mr.sha || !mr.target_branch) throw new Error("CHANGE_REQUEST_RESPONSE_INVALID");
     const result = {
       provider: "gitlab",
@@ -408,10 +418,76 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
     return result;
   }
 
-  async create(input: CreateChangeRequestInput): Promise<ChangeRequestResult> {
+  private frozenResult(
+    input: Pick<CreateChangeRequestInput, "headBranch" | "headCommit" | "baseBranch">,
+    mr: GitLabMergeRequest,
+    batchId: string,
+  ): ChangeRequestResult {
+    const { start, end } = managedRegionMarkers(batchId);
+    const lines = mr.description?.split(/\r?\n/) ?? [];
+    if (
+      mr.state !== "opened" ||
+      mr.merged_at ||
+      !Number.isSafeInteger(mr.iid) ||
+      (mr.iid ?? 0) < 1 ||
+      mr.source_branch !== input.headBranch ||
+      mr.target_branch !== input.baseBranch ||
+      mr.sha?.toLowerCase() !== input.headCommit.toLowerCase() ||
+      lines.filter((line) => line === start).length !== 1 ||
+      lines.filter((line) => line === end).length !== 1 ||
+      lines.indexOf(start) >= lines.indexOf(end)
+    )
+      throw new Error("CHANGE_REQUEST_RECONCILIATION_REQUIRED");
+    return this.result(input, mr);
+  }
+
+  async reconcileFrozen(
+    input: Pick<CreateChangeRequestInput, "headBranch" | "headCommit" | "baseBranch">,
+    batchId: string,
+  ): Promise<ChangeRequestResult | null> {
+    const endpoint = `${this.target.origin}/api/v4/projects/${encodeURIComponent(this.target.projectPath)}/merge_requests`;
+    const query = new URLSearchParams({
+      state: "all",
+      source_branch: input.headBranch,
+      target_branch: input.baseBranch,
+    });
+    const response = await requestWithUnknownOutcome(() =>
+      this.request(`${endpoint}?${query}`, this.apiToken, {
+        method: "GET",
+        signal: AbortSignal.timeout(this.requestTimeoutMs),
+        redirect: "error",
+      }),
+    );
+    if (!response.ok) throw new Error("CHANGE_REQUEST_OUTCOME_UNKNOWN");
+    const rows = (await response.json().catch(() => null)) as GitLabMergeRequest[] | null;
+    if (
+      !Array.isArray(rows) ||
+      rows.length > 1 ||
+      response.headers.get("x-next-page") ||
+      /rel="next"/i.test(response.headers.get("link") ?? "")
+    ) {
+      throw new Error("CHANGE_REQUEST_RECONCILIATION_REQUIRED");
+    }
+    if (rows.length === 0) return null;
+    if (!rows[0] || typeof rows[0] !== "object") throw new Error("CHANGE_REQUEST_RECONCILIATION_REQUIRED");
+    return this.frozenResult(input, rows[0], batchId);
+  }
+
+  async create(input: CreateChangeRequestInput, batchId?: string): Promise<ChangeRequestResult> {
     const token = this.apiToken;
     const project = encodeURIComponent(this.target.projectPath);
     const mrUrl = `${this.target.origin}/api/v4/projects/${project}/merge_requests`;
+    const description = batchId
+      ? (() => {
+          const { start, end } = managedRegionMarkers(batchId);
+          const lines = input.body.split(/\r?\n/);
+          const hasManagedRegion =
+            lines.filter((line) => line === start).length === 1 &&
+            lines.filter((line) => line === end).length === 1 &&
+            lines.indexOf(start) < lines.indexOf(end);
+          return hasManagedRegion ? input.body : `${input.body}\n\n${start}\n${end}`;
+        })()
+      : input.body;
     let response = await requestWithUnknownOutcome(() =>
       this.request(mrUrl, token, {
         method: "POST",
@@ -419,13 +495,43 @@ export class GitLabChangeRequestProvider implements ChangeRequestProvider {
           source_branch: input.headBranch,
           target_branch: input.baseBranch,
           title: input.title,
-          description: input.body,
+          description,
         }),
       }),
     );
     const postAccepted = response.ok;
     let mr: GitLabMergeRequest | undefined;
     if (response.ok) mr = (await response.json().catch(() => undefined)) as GitLabMergeRequest | undefined;
+
+    if (batchId) {
+      if (!postAccepted && response.status !== 409) throw new Error("CHANGE_REQUEST_CREATE_FAILED");
+      if (!postAccepted || !mr?.iid) {
+        const reconciled = await this.reconcileFrozen(input, batchId);
+        if (reconciled) return reconciled;
+        throw new Error(postAccepted ? "CHANGE_REQUEST_OUTCOME_UNKNOWN" : "CHANGE_REQUEST_RECONCILIATION_REQUIRED");
+      }
+      if (
+        !mr.state ||
+        !mr.source_branch ||
+        !mr.target_branch ||
+        !mr.sha ||
+        !mr.web_url ||
+        mr.description === undefined
+      ) {
+        const detail = await requestWithUnknownOutcome(() =>
+          this.request(`${mrUrl}/${mr!.iid}`, token, {
+            method: "GET",
+            signal: AbortSignal.timeout(this.requestTimeoutMs),
+            redirect: "error",
+          }),
+        );
+        if (!detail.ok) throw new Error("CHANGE_REQUEST_OUTCOME_UNKNOWN");
+        const readback = (await detail.json().catch(() => null)) as GitLabMergeRequest | null;
+        if (!readback || readback.iid !== mr.iid) throw new Error("CHANGE_REQUEST_RECONCILIATION_REQUIRED");
+        mr = readback;
+      }
+      return this.frozenResult(input, mr, batchId);
+    }
 
     if (response.status === 409 || !mr?.iid || !mr.web_url) {
       const query = new URLSearchParams({

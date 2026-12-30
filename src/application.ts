@@ -122,6 +122,7 @@ export class SkillHubApplicationService {
   private ready = false;
   private readonly syncInFlight = new Map<string, Promise<RepositoryState>>();
   private readonly knowledgeReconcileInFlight = new Map<string, Promise<KnowledgeCandidate>>();
+  private readonly knowledgePollPermanentMismatch = new Set<string>();
   private readonly metrics = new MetricsRegistry();
   private readonly webhookSeen = new Map<string, number>();
   private readonly prompts = new Map<string, PromptArtifact>();
@@ -1144,10 +1145,13 @@ export class SkillHubApplicationService {
   }
 
   private async pollKnowledgeCandidatePublications(repositoryId: string): Promise<void> {
-    const hasPublishingRoute =
-      this.publishingRoutes("knowledge").some((route) => route.targetRepository.id === repositoryId) ||
-      this.publishingRoutes("skill").some((route) => route.targetRepository.id === repositoryId);
-    if (!hasPublishingRoute) return;
+    const hasKnowledgeRoute = this.publishingRoutes("knowledge").some(
+      (route) => route.targetRepository.id === repositoryId,
+    );
+    const hasSkillRoute = this.publishingRoutes("skill").some(
+      (route) => route.targetRepository.id === repositoryId,
+    );
+    if (!hasKnowledgeRoute && !hasSkillRoute) return;
 
     const candidates = (await this.observability.listCandidates(2000)).filter(
       (candidate) =>
@@ -1156,6 +1160,7 @@ export class SkillHubApplicationService {
           (candidate.status === "published" && candidate.publication?.mergeRequestState !== "merged") ||
           (candidate.status === "deleted" && candidate.deletionPublication?.mergeRequestState !== "merged")) &&
         candidate.repository === repositoryId &&
+        (candidate.suggestedType === "skill" ? hasSkillRoute : hasKnowledgeRoute) &&
         Boolean(
           candidate.status === "deleting" || candidate.status === "deleted"
             ? candidate.deletionPublication
@@ -1163,6 +1168,8 @@ export class SkillHubApplicationService {
         ),
     );
     for (const candidate of candidates) {
+      const mismatchKey = `${repositoryId}:${candidate.id}:${candidate.updatedAt ?? ""}`;
+      if (this.knowledgePollPermanentMismatch.has(mismatchKey)) continue;
       const existing = this.knowledgeReconcileInFlight.get(candidate.id);
       const work = existing ?? this.reconcileKnowledgeCandidatePublication(candidate.id);
       if (!existing) this.knowledgeReconcileInFlight.set(candidate.id, work);
@@ -1173,6 +1180,13 @@ export class SkillHubApplicationService {
           result: "success",
         });
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (
+          message.includes("does not match repository publishing configuration") ||
+          /is not a configured .* publishing target/.test(message)
+        ) {
+          this.knowledgePollPermanentMismatch.add(mismatchKey);
+        }
         this.metrics.increment("knowledge_publication_poll_total", {
           repository: repositoryId,
           result: "failed",
@@ -1180,7 +1194,7 @@ export class SkillHubApplicationService {
         this.events.emit("knowledge.publication.poll.failed", {
           repository: repositoryId,
           candidate: candidate.id,
-          error: error instanceof Error ? error.message : String(error),
+          error: message,
         });
       } finally {
         if (!existing && this.knowledgeReconcileInFlight.get(candidate.id) === work) {

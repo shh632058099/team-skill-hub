@@ -38,6 +38,7 @@ import {
   type WorkspaceBaselineFreezeRecord,
 } from "./workspace-baseline-freeze-store.js";
 import { resolveWorkspaceFreezeClaim } from "./workspace-freeze-claim.js";
+import { isEligibleParentDeliveryContinuation } from "./workspace-delivery-coordinator.js";
 import type { WorkspaceFreezeFence } from "./workspace-freeze-fence.js";
 import type {
   WorkspaceRecoveryArtifactRef,
@@ -4980,11 +4981,22 @@ export class WorkOrchestrationStore {
       work,
       latestAttempt ? String(latestAttempt.work_attempt_id) : null,
     );
+    const hasFrozenDeliveryBatch = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'")
+        .get() &&
+        this.db.prepare("SELECT 1 FROM workspace_delivery_batches WHERE work_item_id=? LIMIT 1").get(workItemId),
+    );
     if (frozenBatchState) {
       facts["publication.succeeded"] = frozenBatchState.publicationSucceeded;
       facts["change_request.created"] = frozenBatchState.changeRequestCreated;
       facts["delivery.description_synced"] = frozenBatchState.descriptionSynced;
       facts["delivery.issue_synced"] = frozenBatchState.issueSynced;
+    } else if (hasFrozenDeliveryBatch) {
+      facts["publication.succeeded"] = false;
+      facts["change_request.created"] = false;
+      facts["delivery.description_synced"] = false;
+      facts["delivery.issue_synced"] = false;
     } else if (hasPublicationTable) {
       facts["publication.succeeded"] = publication?.state === "pushed" && Boolean(publicationEvidence);
     }
@@ -10020,9 +10032,15 @@ export class WorkOrchestrationStore {
       work,
       latestAttemptRow?.work_attempt_id ?? null,
     );
+    const hasFrozenDeliveryBatch = Boolean(
+      this.db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'")
+        .get() &&
+        this.db.prepare("SELECT 1 FROM workspace_delivery_batches WHERE work_item_id=? LIMIT 1").get(workItemId),
+    );
     const deliveryStagePending: string[] = [];
-    if (frozenBatchState && work.status !== "cancelled") {
-      if (!frozenBatchState.publicationSucceeded)
+    if (work.status !== "cancelled" && hasFrozenDeliveryBatch) {
+      if (!frozenBatchState || !frozenBatchState.publicationSucceeded)
         deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:publication.succeeded");
       else if (!frozenBatchState.changeRequestCreated)
         deliveryStagePending.push("DELIVERY_BATCH_STAGE_PENDING:change_request.created");
@@ -10101,7 +10119,7 @@ export class WorkOrchestrationStore {
     descriptionSynced: boolean;
     issueSynced: boolean;
   } | null {
-    if (!workAttemptId) return null;
+    if (!workAttemptId || work.status === "rework") return null;
     const hasBatchTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'").get(),
     );
@@ -10120,8 +10138,12 @@ export class WorkOrchestrationStore {
         .get(workAttemptId, workItemId) as { parent_work_attempt_id: string | null; reason: string } | undefined;
       // Only follow explicit parent_work_attempt_id for non-rework followup attempts (never human_rework/review_rework).
       if (
-        attemptRow?.parent_work_attempt_id &&
-        (attemptRow.reason === "initial" || attemptRow.reason === "policy_replan")
+        attemptRow &&
+        isEligibleParentDeliveryContinuation({
+          workStatus: work.status,
+          attemptReason: attemptRow.reason,
+          parentWorkAttemptId: attemptRow.parent_work_attempt_id,
+        })
       ) {
         batchRow = this.db
           .prepare(
@@ -10132,6 +10154,31 @@ export class WorkOrchestrationStore {
       }
     }
     if (!batchRow) return null;
+    const workspaceSubject =
+      work.orchestrationEngine === "dynamic-dag"
+        ? (() => {
+            const requirementSnapshot =
+              work.currentRequirementRevision > 0
+                ? this.getRequirementSnapshot(workItemId, work.currentRequirementRevision)
+                : null;
+            const primaryResource = dagPrimaryResourceIdentity(work, requirementSnapshot);
+            const resourceSubjects = this.listDagResourceSubjects(workItemId);
+            return subjectForResource(
+              {
+                subject: work.currentSubjectRevision,
+                primaryResource,
+                resourceSubjects,
+                facts: {},
+                evidence: [],
+                artifacts: [],
+                blockers: [],
+                cancelled: false,
+              },
+              "workspace",
+            );
+          })()
+        : work.currentSubjectRevision;
+    if (!workspaceSubject || batchRow.subject_revision !== workspaceSubject) return null;
     let members: Array<{ repositoryId: string }> = [];
     try {
       const parsed = JSON.parse(batchRow.members_json);

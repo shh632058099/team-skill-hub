@@ -7,6 +7,8 @@ import { GitLabChangeRequestExecutor } from "../src/expert-platform/gitlab-chang
 import type { WorkPublicationRecord } from "../src/expert-platform/work-publication-store.js";
 import { WorkChangeRequestStore } from "../src/expert-platform/work-change-request-store.js";
 
+import { WorkspaceDeliveryBatchStore } from "../src/expert-platform/workspace-delivery-batch-store.js";
+
 function requestInput(repositoryUrl = "https://gitlab.example.test/group/project.git") {
   return {
     workItemId: "work-1",
@@ -304,5 +306,74 @@ test("Hub executor supports http origin override for scp GitLab URL across claim
     store.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hub reconciles a lost frozen GitLab create only against a marked MR", async () => {
+  const store = new WorkChangeRequestStore(":memory:");
+  const batches = new WorkspaceDeliveryBatchStore(":memory:");
+  try {
+    const input = requestInput();
+    const request = store.createOrReuse(input, 1000);
+    const batch = batches.freeze({
+      workItemId: input.workItemId,
+      workAttemptId: input.workAttemptId,
+      subjectRevision: `workspace:${"a".repeat(64)}`,
+      members: [
+        {
+          repositoryId: "repo-1",
+          targetProject: input.repositoryUrl,
+          targetBranch: "main",
+          approvalRequired: false,
+          policyRevision: 7,
+          changeSummary: {
+            baseCommit: "b".repeat(40),
+            contentRevision: "c".repeat(64),
+            changedFiles: ["file.c"],
+            addedFiles: [],
+            deletedFiles: [],
+            diffStat: { filesChanged: 1, insertions: 1, deletions: 0 },
+          },
+        },
+      ],
+    });
+    let posted = 0;
+    let description = "";
+    let marked = false;
+    const executor = new GitLabChangeRequestExecutor(store, {
+      instanceOrigin: "https://gitlab.example.test",
+      apiToken: "fixture",
+      deliveryBatches: batches,
+      fetchImpl: async (_url, req) => {
+        if (req?.method === "POST") {
+          posted++;
+          description = JSON.parse(String(req.body)).description;
+          throw new Error("response lost");
+        }
+        return Response.json([
+          {
+            iid: 23,
+            web_url: "https://gitlab.example.test/group/project/-/merge_requests/23",
+            state: "opened",
+            sha: input.headCommit,
+            source_branch: input.headBranch,
+            target_branch: input.baseBranch,
+            description: marked ? description : "other",
+          },
+        ]);
+      },
+    });
+    await executor.runOnce();
+    assert.equal(store.get(request.changeRequestId).lastErrorCode, "CHANGE_REQUEST_OUTCOME_UNKNOWN");
+    await executor.runOnce();
+    assert.equal(store.get(request.changeRequestId).state, "blocked");
+    marked = true;
+    await executor.runOnce();
+    assert.equal(store.get(request.changeRequestId).state, "created");
+    assert.equal(posted, 1);
+    assert.ok(description.includes(`delivery-batch:${batch.batchId}:start`));
+  } finally {
+    store.close();
+    batches.close();
   }
 });

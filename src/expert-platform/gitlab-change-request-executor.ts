@@ -8,12 +8,27 @@ import type { ChangeRequestResult } from "./change-request-provider.js";
 import type { WorkPublicationRecord, WorkPublicationStore } from "./work-publication-store.js";
 import type { WorkChangeRequestRecord, WorkChangeRequestStore } from "./work-change-request-store.js";
 import type { WorkspaceDeliveryBatchStore } from "./workspace-delivery-batch-store.js";
-import { syncBatchDescriptions } from "./workspace-delivery-coordinator.js";
-import { renderManagedDeliveryDescription } from "./workspace-delivery-description.js";
+import {
+  buildDeliveryBatchEvidenceSummary,
+  syncBatchDescriptions,
+  type DeliveryBatchEvidenceWorkStore,
+} from "./workspace-delivery-coordinator.js";
+import { managedRegionMarkers, renderManagedDeliveryDescription } from "./workspace-delivery-description.js";
+
+function managedRegionFromBody(body: string, batchId: string): string | undefined {
+  const { start, end } = managedRegionMarkers(batchId);
+  const startIndex = body.indexOf(start);
+  const endIndex = body.indexOf(end);
+  if (startIndex < 0 && endIndex < 0) return undefined;
+  if (startIndex < 0 || endIndex < startIndex || body.split(start).length !== 2 || body.split(end).length !== 2) {
+    return undefined;
+  }
+  return body.slice(startIndex, endIndex + end.length);
+}
 
 type FetchLike = typeof fetch;
 type ChangeRequestStore = Pick<WorkChangeRequestStore, "claimForHubGitLab" | "complete"> &
-  Partial<Pick<WorkChangeRequestStore, "listReconcilableUnknown" | "reconcileUnknown">>;
+  Partial<Pick<WorkChangeRequestStore, "get" | "listReconcilableUnknown" | "reconcileUnknown">>;
 
 export interface GitLabChangeRequestExecutorOptions {
   instanceOrigin: string;
@@ -132,11 +147,53 @@ export class GitLabChangeRequestExecutor {
     return undefined;
   }
 
+  private frozenBatchId(record: WorkChangeRequestRecord): string | undefined {
+    const batch = this.deliveryBatches?.get(record.workAttemptId);
+    if (!batch) return undefined;
+    if (
+      batch.workItemId !== record.workItemId ||
+      !batch.members.some(
+        (member) =>
+          record.repositoryIdentity.startsWith(`${member.repositoryId}@`) &&
+          member.targetProject === record.repositoryUrl &&
+          member.targetBranch === record.baseBranch,
+      )
+    )
+      throw new Error("CHANGE_REQUEST_RECONCILIATION_REQUIRED");
+    return batch.batchId;
+  }
+
   async reconcileUnknownOnce(now = Date.now()): Promise<boolean> {
     if (!this.store.listReconcilableUnknown || !this.store.reconcileUnknown) return false;
     const candidates = this.store.listReconcilableUnknown(now, 10);
     for (const record of candidates) {
       const explicitProvider = this.explicitProviderFor(record.repositoryUrl, record.targetProvider);
+      try {
+        const batchId = this.frozenBatchId(record);
+        if (batchId) {
+          const provider = createHubGitLabChangeRequestProvider(
+            record.repositoryUrl,
+            this.instanceOrigin,
+            this.apiToken,
+            this.fetchImpl,
+            this.requestTimeoutMs,
+            explicitProvider,
+            this.originOverride,
+          );
+          const match = await provider.reconcileFrozen(record, batchId);
+          this.store.reconcileUnknown(
+            record.changeRequestId,
+            match ? { outcome: "created", ...match } : { outcome: "not_created" },
+            now,
+            explicitProvider,
+            this.originOverride,
+          );
+          if (match) await this.syncDeliveryBatchDescriptionsIfReady(record.workItemId).catch(() => {});
+          return true;
+        }
+      } catch {
+        continue; // Unknown outcome remains blocked unless the remote evidence is definitive.
+      }
       const repoPathMatch = record.repositoryUrl.replace(/\.git$/i, "").match(/^https?:\/\/[^/]+\/(.+)$/i);
       if (!repoPathMatch) continue;
       const apiBase = this.originOverride ?? this.instanceOrigin;
@@ -240,16 +297,21 @@ export class GitLabChangeRequestExecutor {
         explicitProvider,
         this.originOverride,
       );
-      result = await provider.create({
-        repositoryIdentity: claim.repositoryIdentity,
-        headBranch: claim.headBranch,
-        headCommit: claim.headCommit,
-        baseBranch: claim.baseBranch,
-        title: claim.title,
-        body: claim.body,
-        idempotencyKey: claim.idempotencyKey,
-        credentialGrantRef: claim.credentialGrantRef,
-      });
+      const record = this.store.get?.(claim.changeRequestId);
+      const batchId = record && this.frozenBatchId(record);
+      result = await provider.create(
+        {
+          repositoryIdentity: claim.repositoryIdentity,
+          headBranch: claim.headBranch,
+          headCommit: claim.headCommit,
+          baseBranch: claim.baseBranch,
+          title: claim.title,
+          body: claim.body,
+          idempotencyKey: claim.idempotencyKey,
+          credentialGrantRef: claim.credentialGrantRef,
+        },
+        batchId,
+      );
     } catch (error) {
       const raw = error instanceof Error ? error.message : "CHANGE_REQUEST_CREATE_FAILED";
       const errorCode = /^[A-Z][A-Z0-9_]{0,79}$/.test(raw) ? raw : "CHANGE_REQUEST_CREATE_FAILED";
@@ -327,95 +389,12 @@ export class GitLabChangeRequestExecutor {
       if (!cr?.url) return false;
       crByRepo.set(member.repositoryId, cr);
     }
-    const dagExecutions = this.workStore?.listDagExecutions?.(workItemId) ?? [];
-    const executionAttempts = new Map<string, string | null>();
-    if (this.workStore?.getDeliveryExecutionAttempt || this.workStore?.getDagRevision) {
-      for (const execution of dagExecutions) {
-        try {
-          executionAttempts.set(
-            execution.nodeExecutionId,
-            this.workStore.getDeliveryExecutionAttempt
-              ? this.workStore.getDeliveryExecutionAttempt(workItemId, execution.nodeExecutionId)
-              : (this.workStore.getDagRevision?.(workItemId, execution.createdDagRevision).attemptId ?? null),
-          );
-        } catch {
-          executionAttempts.set(execution.nodeExecutionId, null);
-        }
-      }
-    }
-    const currentDagEvidence = this.workStore?.getDagContext?.(workItemId).evidence ?? [];
-    const evidenceKey = (
-      execution: string | undefined,
-      type: string,
-      subject: string | null | undefined,
-      resource: string | null | undefined,
-      passed: boolean,
-    ) => JSON.stringify([execution, type, subject, resource ?? null, passed]);
-    const currentEvidenceKeys = new Set(
-      currentDagEvidence
-        .filter((e) => !e.stale && e.sourceExecutionId)
-        .map((e) => e.evidenceId ?? evidenceKey(e.sourceExecutionId, e.type, e.subject, e.resource, e.passed)),
-    );
-    const evidenceFromDag = (this.workStore?.listDagEvidence?.(workItemId) ?? []).filter(
-      (e) =>
-        e.subjectRevision === batch.subjectRevision &&
-        e.sourceExecutionId &&
-        executionAttempts.get(e.sourceExecutionId) === batch.workAttemptId &&
-        currentEvidenceKeys.has(
-          e.evidenceId ?? evidenceKey(e.sourceExecutionId, e.type, e.subjectRevision, e.resourceIdentity, e.passed),
-        ),
-    );
-    const evidenceFromWork = (this.workStore?.listEvidence?.(workItemId) ?? []).filter(
-      (e) =>
-        e.workAttemptId === batch.workAttemptId &&
-        e.subjectRevision === batch.subjectRevision &&
-        e.stale === false &&
-        e.source !== "agent_reported" &&
-        Boolean(e.source),
-    );
-    const buildItems = [
-      ...evidenceFromDag
-        .filter((e) => e.type === "build")
-        .map((e) => `${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
-      ...evidenceFromWork
-        .filter((e) => e.type === "build")
-        .map((e) => `${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
-    ];
-    const testItems = [
-      ...evidenceFromDag
-        .filter((e) => e.type === "unit_test" || e.type === "integration_test")
-        .map((e) => `${e.type}@${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
-      ...evidenceFromWork
-        .filter((e) => e.type === "unit_test" || e.type === "integration_test")
-        .map((e) => `${e.type}:${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
-    ];
-    const reviews = (this.workStore?.listReviewDecisions?.(workItemId) ?? []).filter((review) => {
-      if (review.subjectRevision !== batch.subjectRevision || !review.nodeExecutionId) return false;
-      return executionAttempts.get(review.nodeExecutionId) === batch.workAttemptId;
-    });
-    const acceptedReview = reviews.filter((r) => r.decision === "accepted").at(-1);
-    const workspaces = (this.workStore?.listWorkspaces?.(workItemId) ?? []).filter(
-      (workspace) => workspace.workAttemptId === batch.workAttemptId,
-    );
-    const freeze = workspaces[0] ? this.workStore?.getWorkspaceBaseFreeze?.(workspaces[0].workspaceKey) : null;
-    const dirtyBaselineRepos = (freeze?.repositories ?? [])
-      .filter((r) => Number(r.baseline?.initialSummary?.diffStat?.filesChanged ?? 0) > 0)
-      .map((r) => `${r.repositoryId ?? "repo"}(${r.baseline?.initialSummary?.diffStat?.filesChanged} dirty)`);
-    const jointBuildSummary =
-      buildItems.length > 0
-        ? `Joint workspace build evidence: ${[...new Set(buildItems)].join(", ")}`
-        : "Build evidence not provided for this attempt and joint version";
-    const jointTestSummary =
-      testItems.length > 0
-        ? `Joint workspace test evidence: ${[...new Set(testItems)].join(", ")}`
-        : "Test evidence not provided for this attempt and joint version";
-    const reviewSummary = acceptedReview
-      ? `Shared cross-repository review accepted (${acceptedReview.subjectRevision})${acceptedReview.reason ? `: ${acceptedReview.reason.slice(0, 120)}` : ""}`
-      : "Review evidence not provided for this attempt and joint version";
-    const preexistingImpactSummary =
-      dirtyBaselineRepos.length > 0
-        ? `Pre-existing dirty baseline preserved and excluded from MR commits: ${dirtyBaselineRepos.join(", ")}`
-        : "Baseline evidence not provided for this attempt (not isolated per-MR build)";
+    const { jointBuildSummary, jointTestSummary, reviewSummary, preexistingImpactSummary } =
+      buildDeliveryBatchEvidenceSummary(
+        this.workStore as DeliveryBatchEvidenceWorkStore | undefined,
+        workItemId,
+        batch,
+      );
     const targets = batch.members.map((member) => {
       const cr = crByRepo.get(member.repositoryId)!;
       const relatedMrUrls = batch.members
@@ -440,6 +419,7 @@ export class GitLabChangeRequestExecutor {
         changeRequestUrl: cr.url!,
         managedBlock: rendered.managedBlock,
         desiredDigest: rendered.desiredDigest,
+        frozenManagedBlock: typeof cr.body === "string" ? managedRegionFromBody(cr.body, batch.batchId) : undefined,
       };
     });
     const synced = await syncBatchDescriptions({

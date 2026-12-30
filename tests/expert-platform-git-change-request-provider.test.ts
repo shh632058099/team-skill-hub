@@ -475,7 +475,10 @@ test("explicit provider enables self-hosted GitLab hosts without gitlab in hostn
       "https://bstcd.stuffs.biz",
       "hub-api-token",
       async (url) => {
-        assert.match(String(url), /^https:\/\/bstcd\.stuffs\.biz\/api\/v4\/projects\/middleware%2Fota%2Flibota\/merge_requests/);
+        assert.match(
+          String(url),
+          /^https:\/\/bstcd\.stuffs\.biz\/api\/v4\/projects\/middleware%2Fota%2Flibota\/merge_requests/,
+        );
         return new Response(
           JSON.stringify({
             iid: 99,
@@ -534,4 +537,78 @@ test("createGitChangeRequestProvider passes explicitProvider=github to GitHubCha
     if (previous === undefined) delete process.env.TEST_CHANGE_REQUEST_TOKEN;
     else process.env.TEST_CHANGE_REQUEST_TOKEN = previous;
   }
+});
+
+const frozenMarker = "<!-- team-skill-hub:delivery-batch:batch-1:start -->";
+const frozenMr = {
+  iid: 7,
+  web_url: "https://gitlab.example.com/team/project/-/merge_requests/7",
+  state: "opened",
+  sha: "c".repeat(40),
+  source_branch: "tsh/work-a1",
+  target_branch: "main",
+  description: frozenMarker + "\n<!-- team-skill-hub:delivery-batch:batch-1:end -->",
+};
+
+for (const [name, candidates] of [
+  ["closed", [{ ...frozenMr, state: "closed" }]],
+  ["merged", [{ ...frozenMr, state: "merged" }]],
+  ["ambiguous", [frozenMr, { ...frozenMr, iid: 8, web_url: frozenMr.web_url.replace(/7$/, "8") }]],
+  ["unmarked", [{ ...frozenMr, description: "another delivery" }]],
+  ["wrong source", [{ ...frozenMr, source_branch: undefined }]],
+] as const) {
+  test(`frozen GitLab MR conflict blocks ${name} candidate without reopening`, async () => {
+    const methods: string[] = [];
+    const provider = new GitLabChangeRequestProvider(
+      "https://gitlab.example.com/team/project.git",
+      "fixture",
+      async (_url, req) => {
+        methods.push(req!.method!);
+        if (req!.method === "POST") return new Response(null, { status: 409 });
+        return Response.json(req!.method === "PUT" ? frozenMr : candidates);
+      },
+    );
+    await assert.rejects(provider.create(input(), "batch-1"), /CHANGE_REQUEST_RECONCILIATION_REQUIRED/);
+    assert.deepEqual(methods, ["POST", "GET"]);
+  });
+}
+
+test("frozen GitLab create sends the batch marker and verifies incomplete POST with exact readback", async () => {
+  const calls: string[] = [];
+  let postedDescription: string | undefined;
+  const provider = new GitLabChangeRequestProvider(
+    "https://gitlab.example.com/team/project.git",
+    "fixture",
+    async (url, req) => {
+      calls.push(`${req!.method} ${new URL(String(url)).pathname}`);
+      if (req!.method === "POST") {
+        postedDescription = JSON.parse(String(req!.body)).description;
+        return Response.json(
+          { iid: 7, web_url: frozenMr.web_url, sha: frozenMr.sha, target_branch: frozenMr.target_branch },
+          { status: 201 },
+        );
+      }
+      return Response.json(frozenMr);
+    },
+  );
+  assert.equal((await provider.create(input(), "batch-1")).externalId, "7");
+  assert.ok(postedDescription?.includes(frozenMarker));
+  assert.deepEqual(calls, [
+    "POST /api/v4/projects/team%2Fproject/merge_requests",
+    "GET /api/v4/projects/team%2Fproject/merge_requests/7",
+  ]);
+});
+
+test("a frozen GitLab auth rejection is not treated as a duplicate-create conflict", async () => {
+  const methods: string[] = [];
+  const provider = new GitLabChangeRequestProvider(
+    "https://gitlab.example.com/team/project.git",
+    "fixture",
+    async (_url, req) => {
+      methods.push(req!.method!);
+      return req!.method === "POST" ? new Response(null, { status: 403 }) : Response.json([frozenMr]);
+    },
+  );
+  await assert.rejects(provider.create(input(), "batch-1"), /CHANGE_REQUEST_CREATE_FAILED/);
+  assert.deepEqual(methods, ["POST"]);
 });

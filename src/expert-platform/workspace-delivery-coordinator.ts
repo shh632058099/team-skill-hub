@@ -9,12 +9,194 @@ import {
   verifyDeliveryIssueComment,
 } from "./workspace-delivery-description.js";
 
+/**
+ * Unified eligibility rule for whether a read-only continuation attempt may inherit
+ * its parent attempt's frozen delivery batch (used by completion gate, Admin view,
+ * and Issue comment sync). Never allows rework attempts to borrow a prior batch.
+ */
+export function isEligibleParentDeliveryContinuation(input: {
+  workStatus: string;
+  attemptReason: string;
+  parentWorkAttemptId: string | null | undefined;
+}): boolean {
+  if (input.workStatus === "rework") return false;
+  if (!input.parentWorkAttemptId) return false;
+  return input.attemptReason === "initial" || input.attemptReason === "policy_replan";
+}
+
+export interface DeliveryBatchEvidenceWorkStore {
+  listDagEvidence?: (workItemId: string) => Array<{
+    evidenceId?: string;
+    type: string;
+    passed: boolean;
+    summary?: string | null;
+    resourceIdentity?: string | null;
+    subjectRevision?: string | null;
+    sourceExecutionId?: string;
+  }>;
+  getDagContext?: (workItemId: string) => {
+    evidence: ReadonlyArray<{
+      evidenceId?: string;
+      stale: boolean;
+      sourceExecutionId?: string;
+      type: string;
+      subject: string | null;
+      resource?: string | null;
+      passed: boolean;
+    }>;
+  };
+  listDagExecutions?: (workItemId: string) => Array<{ nodeExecutionId: string; createdDagRevision: number }>;
+  getDagRevision?: (workItemId: string, revision?: number) => { attemptId: string | null };
+  getDeliveryExecutionAttempt?: (workItemId: string, executionId: string) => string | null;
+  listEvidence?: (workItemId: string) => Array<{
+    type: string;
+    status: string;
+    source?: string;
+    summary?: string | null;
+    workAttemptId?: string;
+    subjectRevision?: string;
+    stale?: boolean;
+  }>;
+  listReviewDecisions?: (workItemId: string) => Array<{
+    decision: string;
+    reason?: string | null;
+    subjectRevision?: string | null;
+    nodeExecutionId?: string | null;
+  }>;
+  listWorkspaces?: (workItemId: string) => Array<{ workAttemptId: string; workspaceKey: string }>;
+  getWorkspaceBaseFreeze?: (workspaceKey: string) => {
+    repositories?: Array<{
+      repositoryId?: string;
+      baseline?: {
+        initialSummary?: { diffStat?: { filesChanged?: number } };
+        initialDirtyDigests?: Record<string, string>;
+      };
+    }>;
+  } | null;
+}
+
+export interface DeliveryBatchEvidenceSummary {
+  jointBuildSummary: string;
+  jointTestSummary: string;
+  reviewSummary: string;
+  preexistingImpactSummary: string;
+}
+
+export function buildDeliveryBatchEvidenceSummary(
+  workStore: DeliveryBatchEvidenceWorkStore | undefined,
+  workItemId: string,
+  batch: Pick<FrozenDeliveryBatch, "workAttemptId" | "subjectRevision">,
+): DeliveryBatchEvidenceSummary {
+  const executionAttempts = new Map<string, string | null>();
+  if (workStore?.listDagExecutions) {
+    const revisionAttempts = new Map<number, string | null>();
+    for (const execution of workStore.listDagExecutions(workItemId)) {
+      if (workStore.getDeliveryExecutionAttempt) {
+        executionAttempts.set(
+          execution.nodeExecutionId,
+          workStore.getDeliveryExecutionAttempt(workItemId, execution.nodeExecutionId),
+        );
+      } else if (workStore.getDagRevision) {
+        let attemptId = revisionAttempts.get(execution.createdDagRevision);
+        if (attemptId === undefined) {
+          try {
+            attemptId = workStore.getDagRevision(workItemId, execution.createdDagRevision).attemptId ?? null;
+          } catch {
+            attemptId = null;
+          }
+          revisionAttempts.set(execution.createdDagRevision, attemptId);
+        }
+        executionAttempts.set(execution.nodeExecutionId, attemptId);
+      }
+    }
+  }
+  const currentDagEvidence = workStore?.getDagContext?.(workItemId).evidence ?? [];
+  const evidenceKey = (
+    execution: string | undefined,
+    type: string,
+    subject: string | null | undefined,
+    resource: string | null | undefined,
+    passed: boolean,
+  ) => JSON.stringify([execution, type, subject, resource ?? null, passed]);
+  const currentEvidenceKeys = new Set(
+    currentDagEvidence
+      .filter((e) => !e.stale && e.sourceExecutionId)
+      .map((e) => e.evidenceId ?? evidenceKey(e.sourceExecutionId, e.type, e.subject, e.resource, e.passed)),
+  );
+  const evidenceFromDag = (workStore?.listDagEvidence?.(workItemId) ?? []).filter(
+    (e) =>
+      e.subjectRevision === batch.subjectRevision &&
+      e.sourceExecutionId &&
+      executionAttempts.get(e.sourceExecutionId) === batch.workAttemptId &&
+      currentEvidenceKeys.has(
+        e.evidenceId ?? evidenceKey(e.sourceExecutionId, e.type, e.subjectRevision, e.resourceIdentity, e.passed),
+      ),
+  );
+  const evidenceFromWork = (workStore?.listEvidence?.(workItemId) ?? []).filter(
+    (e) =>
+      e.workAttemptId === batch.workAttemptId &&
+      e.subjectRevision === batch.subjectRevision &&
+      e.stale === false &&
+      e.source !== "agent_reported" &&
+      Boolean(e.source),
+  );
+  const buildItems = [
+    ...evidenceFromDag
+      .filter((e) => e.type === "build")
+      .map((e) => `${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
+    ...evidenceFromWork
+      .filter((e) => e.type === "build")
+      .map((e) => `${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
+  ];
+  const testItems = [
+    ...evidenceFromDag
+      .filter((e) => e.type === "unit_test" || e.type === "integration_test")
+      .map((e) => `${e.type}@${e.resourceIdentity ?? "workspace"}:${e.passed ? "passed" : "failed"}`),
+    ...evidenceFromWork
+      .filter((e) => e.type === "unit_test" || e.type === "integration_test")
+      .map((e) => `${e.type}:${e.status}${e.summary ? ` (${e.summary.slice(0, 80)})` : ""}`),
+  ];
+  const reviews = (workStore?.listReviewDecisions?.(workItemId) ?? []).filter((review) => {
+    if (review.subjectRevision !== batch.subjectRevision) return false;
+    if (!review.nodeExecutionId) return true;
+    return executionAttempts.get(review.nodeExecutionId) === batch.workAttemptId;
+  });
+  const acceptedReview = reviews.filter((r) => r.decision === "accepted").at(-1);
+  const workspaces = (workStore?.listWorkspaces?.(workItemId) ?? []).filter(
+    (workspace) => workspace.workAttemptId === batch.workAttemptId,
+  );
+  const freeze = workspaces[0] ? workStore?.getWorkspaceBaseFreeze?.(workspaces[0].workspaceKey) : null;
+  const dirtyBaselineRepos = (freeze?.repositories ?? [])
+    .filter((r) => Number(r.baseline?.initialSummary?.diffStat?.filesChanged ?? 0) > 0)
+    .map((r) => `${r.repositoryId ?? "repo"}(${r.baseline?.initialSummary?.diffStat?.filesChanged} dirty)`);
+
+  return {
+    jointBuildSummary:
+      buildItems.length > 0
+        ? `Joint workspace build evidence: ${[...new Set(buildItems)].join(", ")}`
+        : "Build evidence not provided for this attempt and joint version",
+    jointTestSummary:
+      testItems.length > 0
+        ? `Joint workspace test evidence: ${[...new Set(testItems)].join(", ")}`
+        : "Test evidence not provided for this attempt and joint version",
+    reviewSummary: acceptedReview
+      ? `Shared cross-repository review accepted (${acceptedReview.subjectRevision})${acceptedReview.reason ? `: ${acceptedReview.reason.slice(0, 120)}` : ""}`
+      : "Review evidence not provided for this attempt and joint version",
+    preexistingImpactSummary:
+      dirtyBaselineRepos.length > 0
+        ? `Pre-existing dirty baseline preserved and excluded from MR commits: ${dirtyBaselineRepos.join(", ")}`
+        : "Baseline evidence not provided for this attempt (not isolated per-MR build)",
+  };
+}
+
 export interface DeliveryDescriptionTarget {
   repositoryId: string;
   changeRequestId: string;
   changeRequestUrl: string;
   managedBlock: string;
   desiredDigest: string;
+  /** Exact managed block persisted in the initial change-request body; absent only for legacy rows. */
+  frozenManagedBlock?: string;
 }
 
 export interface DeliveryDescriptionAdapter {
@@ -65,11 +247,20 @@ export async function syncBatchDescriptions(input: {
         throw new Error("MR_DESCRIPTION_INVALID_MANAGED_BLOCK");
       }
       const current = await input.adapter.readDescription(target);
+      const frozenManagedBlock = target.frozenManagedBlock;
+      const frozenDigest = frozenManagedBlock ? digestManagedRegion(frozenManagedBlock) : undefined;
+      if (frozenManagedBlock && (!frozenManagedBlock.startsWith(start) || !frozenManagedBlock.endsWith(end))) {
+        throw new Error("MR_DESCRIPTION_INVALID_FROZEN_MANAGED_BLOCK");
+      }
+      if (frozenDigest && (!current.includes(start) || !current.includes(end))) {
+        throw new Error("MR_DESCRIPTION_MANUAL_EDIT_CONFLICT");
+      }
       const merged = mergeManagedDeliveryDescription({
         currentDescription: current,
         batchId: input.batch.batchId,
         managedBlock: target.managedBlock,
         ...(prev?.appliedDigest ? { expectedAppliedDigest: prev.appliedDigest } : {}),
+        ...(!prev && frozenDigest ? { expectedAppliedDigest: frozenDigest } : {}),
       });
       if (merged.changed) {
         await input.adapter.updateDescription(target, merged.description);
@@ -144,8 +335,11 @@ export async function syncBatchIssueComment(input: {
   expectedMrUrls: readonly string[];
   adapter?: DeliveryIssueAdapter;
   now?: number;
+  isCurrent?: () => boolean;
 }): Promise<{ synced: boolean; status: "synced" | "exempt" | "blocked" | "failed"; commentId: string | null }> {
   const now = input.now ?? Date.now();
+  const superseded = () => input.isCurrent?.() === false;
+  if (superseded()) return { synced: false, status: "failed", commentId: null };
   if (input.source.kind === "non-issue") {
     input.store.upsertIssueSync({
       batchId: input.batch.batchId,
@@ -191,7 +385,7 @@ export async function syncBatchIssueComment(input: {
   let createUnresolved = input.store.getIssueSync(input.batch.batchId)?.lastError === "DELIVERY_ISSUE_CREATE_IN_FLIGHT";
   try {
     const existing = await input.adapter.findCommentByMarker(marker);
-    if (!input.store.ownsIssueSyncClaim(input.batch.batchId, ownerId)) {
+    if (superseded() || !input.store.ownsIssueSyncClaim(input.batch.batchId, ownerId)) {
       return { synced: false, status: "failed", commentId: null };
     }
     if (existing.length > 1) {
@@ -244,6 +438,7 @@ export async function syncBatchIssueComment(input: {
       commentId = created.id;
     }
     const readback = await input.adapter.readComment(commentId);
+    if (superseded()) return { synced: false, status: "failed", commentId };
     if (
       !verifyDeliveryIssueComment({
         body: readback.body,
