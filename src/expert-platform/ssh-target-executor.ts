@@ -23,6 +23,10 @@ import {
 } from "./ssh-target-config.js";
 import { normalizeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./workspace-change-summary.js";
 import { resolveWorkspaceRepositoryScopes } from "./workspace-repository-set.js";
+import {
+  buildSshUnshareSandboxCommand,
+  type SshUnshareSandboxSpec,
+} from "./workspace-role-isolation.js";
 import { captureReadOnlyIndexDigest } from "./ssh-read-only-guard.js";
 import { captureRawWorkspaceIndex } from "./workspace-index-delta.js";
 import { verifyPublicationRemote } from "./workspace-publication-remote.js";
@@ -124,6 +128,7 @@ export class SshTargetExecutor implements ExecutionBackend {
   private readonly configRevision: string;
   private readonly onRegisterRunRecord?: (record: RemoteRunRecord) => void | Promise<void>;
   private readonly onUpdateRunRecord?: (record: RemoteRunRecord) => void | Promise<void>;
+  private mountSandbox: SshUnshareSandboxSpec | null = null;
 
   constructor(options: SshTargetExecutorOptions) {
     this.target = options.target;
@@ -131,6 +136,10 @@ export class SshTargetExecutor implements ExecutionBackend {
     this.configRevision = computeSshTargetConfigRevision(options.target);
     this.onRegisterRunRecord = options.onRegisterRunRecord;
     this.onUpdateRunRecord = options.onUpdateRunRecord;
+  }
+
+  setMountSandbox(spec: SshUnshareSandboxSpec | null): void {
+    this.mountSandbox = spec;
   }
 
   private assertBinding(binding: WorkspaceExecutionBinding): void {
@@ -432,7 +441,10 @@ export class SshTargetExecutor implements ExecutionBackend {
     this.assertBinding(binding);
     const lock = this.lockPath();
     const lockDir = path.posix.dirname(lock);
-    const innerCmd = `cd ${shellQuote(req.cwd)} && exec ${req.argv.map(shellQuote).join(" ")}`;
+    const baseInnerCmd = `cd ${shellQuote(req.cwd)} && exec ${req.argv.map(shellQuote).join(" ")}`;
+    const innerCmd = this.mountSandbox
+      ? buildSshUnshareSandboxCommand(this.mountSandbox, baseInnerCmd)
+      : baseInnerCmd;
     let sessionScript = innerCmd;
     if (req.runId) {
       const metaPath = this.runMetaPath(binding.workspaceKey, req.runId);

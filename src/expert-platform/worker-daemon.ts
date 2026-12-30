@@ -71,7 +71,13 @@ import {
   type WorkspaceRepositoryCheckpointState,
 } from "./workspace-checkpoint-store.js";
 import { WorkspacePhysicalLeaseStore } from "./workspace-physical-lease.js";
-import { verifySshRoleWriteBoundary, type WorkspaceExecutionRole } from "./workspace-role-isolation.js";
+import {
+  buildSshUnshareSandboxCommand,
+  SSH_UNSHARE_SANDBOX_PROBE_SCRIPT,
+  verifySshRoleWriteBoundary,
+  type SshUnshareSandboxSpec,
+  type WorkspaceExecutionRole,
+} from "./workspace-role-isolation.js";
 import type { WorkspaceChangeSummary } from "./workspace-change-summary.js";
 import {
   cleanupExecutionEnvironmentImages,
@@ -1460,6 +1466,7 @@ os.symlink(tgt,os.fsencode(p))`;
                 : claim.executionWorkspaceAccess === "read-only"
                   ? "reviewer"
                   : "developer";
+            let activeMountSandbox: SshUnshareSandboxSpec | null = null;
             if (isMultiRepoTask || target?.editablePaths !== undefined) {
               if (dependencies.verifySshRoleIsolation) {
                 await dependencies.verifySshRoleIsolation({
@@ -1477,25 +1484,79 @@ os.symlink(tgt,os.fsencode(p))`;
                 if (role === "developer") {
                   probePaths.add(target.workspacePath);
                 }
+                const editableAbsPaths = new Set<string>();
+                const readOnlyOverlayPaths = new Set<string>([
+                  `${target.workspacePath}/.git`,
+                  `${path.posix.dirname(target.workspacePath)}/.repo`,
+                ]);
+                if (multiRepoAuth?.repositories?.length) {
+                  for (const authRepo of multiRepoAuth.repositories) {
+                    const repoAbs =
+                      authRepo.repositoryPath === "."
+                        ? target.workspacePath
+                        : path.posix.join(target.workspacePath, authRepo.repositoryPath);
+                    probePaths.add(`${repoAbs}/.git`);
+                    readOnlyOverlayPaths.add(`${repoAbs}/.git`);
+                    for (const editable of authRepo.editablePaths) {
+                      editableAbsPaths.add(
+                        editable === "." ? repoAbs : path.posix.join(repoAbs, editable),
+                      );
+                    }
+                  }
+                } else {
+                  for (const editable of target.editablePaths ?? []) {
+                    editableAbsPaths.add(path.posix.join(target.workspacePath, editable));
+                  }
+                }
+
+                const sandboxMode = target.sandboxMode ?? "auto";
+                if (sandboxMode !== "os-account") {
+                  const unshareProbe = await probeTransport.exec({
+                    argv: ["bash", "-c", SSH_UNSHARE_SANDBOX_PROBE_SCRIPT],
+                    timeoutMs: 10_000,
+                  });
+                  if (unshareProbe.exitCode === 0) {
+                    activeMountSandbox = {
+                      role,
+                      workspacePath: target.workspacePath,
+                      editableAbsPaths: [...editableAbsPaths],
+                      writableBuildDirs: [
+                        ...(target.buildDir ? [target.buildDir] : []),
+                        ...(target.sharedCacheDir ? [target.sharedCacheDir] : []),
+                      ],
+                      readOnlyOverlayPaths: [...readOnlyOverlayPaths],
+                    };
+                  } else if (sandboxMode === "unshare") {
+                    throw new Error("MULTI_REPO_ISOLATION_UNAVAILABLE");
+                  }
+                }
+
                 const enforceReadOnlyLayerProbes =
                   (role === "build" || role === "reviewer") &&
-                  (config.strictSshRoleReadOnlyProbes === true || Boolean(target.roleUsers?.[role]));
-                for (const authRepo of multiRepoAuth?.repositories ?? []) {
-                  const repoAbs =
-                    authRepo.repositoryPath === "."
-                      ? target.workspacePath
-                      : path.posix.join(target.workspacePath, authRepo.repositoryPath);
-                  probePaths.add(`${repoAbs}/.git`);
-                  if (enforceReadOnlyLayerProbes) {
-                    for (const editable of authRepo.editablePaths) {
-                      probePaths.add(path.posix.join(repoAbs, editable));
-                    }
+                  (Boolean(activeMountSandbox) ||
+                    config.strictSshRoleReadOnlyProbes === true ||
+                    Boolean(target.roleUsers?.[role]));
+                if (enforceReadOnlyLayerProbes) {
+                  for (const editableAbs of editableAbsPaths) {
+                    probePaths.add(editableAbs);
                   }
                 }
                 await verifySshRoleWriteBoundary({
                   role,
                   unauthorizedProbePaths: [...probePaths],
                   execProbe: async (probePath) => {
+                    if (activeMountSandbox) {
+                      const quoted = `'${probePath.replace(/'/g, `'\\''`)}'`;
+                      const wrapped = buildSshUnshareSandboxCommand(
+                        activeMountSandbox,
+                        `if test -w ${quoted}; then exit 0; else exit 42; fi`,
+                      );
+                      const res = await probeTransport.exec({ argv: ["bash", "-c", wrapped], timeoutMs: 10_000 });
+                      if (res.exitCode !== 0 && res.exitCode !== 42) {
+                        throw new Error("MULTI_REPO_ISOLATION_UNAVAILABLE");
+                      }
+                      return { writable: res.exitCode === 0 };
+                    }
                     const res = await probeTransport.exec({ argv: ["test", "-w", probePath], timeoutMs: 10_000 });
                     return { writable: res.exitCode === 0 };
                   },
@@ -1505,6 +1566,9 @@ os.symlink(tgt,os.fsencode(p))`;
               }
             }
             const sshExecutor = dependencies.createSshExecutor?.(binding) ?? resolveSshTargetExecutor(config, binding);
+            if (typeof (sshExecutor as { setMountSandbox?: (s: SshUnshareSandboxSpec | null) => void }).setMountSandbox === "function") {
+              (sshExecutor as { setMountSandbox: (s: SshUnshareSandboxSpec | null) => void }).setMountSandbox(activeMountSandbox);
+            }
             const resolvedRemoteWorkspacePath = target?.workspacePath
               ? ((await sshExecutor.resolveCanonicalWorkspacePath?.().catch(() => null)) ??
                 canonicalWorkspacePath(target.workspacePath))

@@ -150,3 +150,76 @@ export async function verifySshRoleWriteBoundary(input: {
     }
   }
 }
+
+export interface SshUnshareSandboxSpec {
+  role: WorkspaceExecutionRole;
+  workspacePath: string;
+  editableAbsPaths?: readonly string[];
+  writableBuildDirs?: readonly string[];
+  readOnlyOverlayPaths?: readonly string[];
+}
+
+function posixShellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export const SSH_UNSHARE_SANDBOX_PROBE_SCRIPT =
+  'ORIG_UID=$(id -u) && ORIG_GID=$(id -g) && [ "$ORIG_UID" -ne 0 ] && ' +
+  'unshare -r -m bash -c \'mount --make-rprivate / 2>/dev/null || true; exec unshare -U --map-user="$1" --map-group="$2" true\' _ "$ORIG_UID" "$ORIG_GID"';
+
+/**
+ * Wraps a remote shell command in a two-stage unprivileged Linux user+mount namespace (`unshare`)
+ * so an existing non-root SSH user (e.g. a Yocto developer account) can run Agent/Build/Test/Reviewer
+ * with kernel-enforced read-only isolation (EROFS) on `workspacePath`, `.git`, `.repo`, and unauthorized
+ * directories, while keeping the original non-root UID/GID (required by Yocto bitbake) and blocking
+ * `mount -o remount,rw` escapes.
+ */
+export function buildSshUnshareSandboxCommand(spec: SshUnshareSandboxSpec, innerCommand: string): string {
+  if (!spec.workspacePath || !spec.workspacePath.startsWith("/")) {
+    throw new Error("MULTI_REPO_MOUNT_PATH_INVALID");
+  }
+  const setupLines: string[] = [
+    "set -e",
+    "mount --make-rprivate / 2>/dev/null || true",
+    `mount --bind ${posixShellQuote(spec.workspacePath)} ${posixShellQuote(spec.workspacePath)}`,
+    `mount -o remount,ro,bind ${posixShellQuote(spec.workspacePath)}`,
+  ];
+
+  const rwPaths = new Set<string>();
+  if (spec.role === "developer") {
+    for (const p of spec.editableAbsPaths ?? []) {
+      if (p && p.startsWith("/") && !containsGitOrRepoSegment(p)) {
+        rwPaths.add(p);
+      }
+    }
+  }
+  if (spec.role === "developer" || spec.role === "build" || spec.role === "test") {
+    for (const p of spec.writableBuildDirs ?? []) {
+      if (p && p.startsWith("/") && !containsGitOrRepoSegment(p)) {
+        rwPaths.add(p);
+      }
+    }
+  }
+  for (const rw of rwPaths) {
+    const q = posixShellQuote(rw);
+    setupLines.push(`if [ -d ${q} ]; then mount --bind ${q} ${q} && mount -o remount,rw,bind ${q}; fi`);
+  }
+
+  const roOverlays = new Set<string>(spec.readOnlyOverlayPaths ?? []);
+  roOverlays.add(path.posix.join(spec.workspacePath, ".git"));
+  roOverlays.add(path.posix.join(path.posix.dirname(spec.workspacePath), ".repo"));
+  for (const ro of roOverlays) {
+    if (!ro || !ro.startsWith("/")) continue;
+    const q = posixShellQuote(ro);
+    setupLines.push(`if [ -e ${q} ]; then mount --bind ${q} ${q} && mount -o remount,ro,bind ${q}; fi`);
+  }
+
+  setupLines.push(
+    `exec unshare -U --map-user="$1" --map-group="$2" bash -c ${posixShellQuote(innerCommand)}`,
+  );
+  const outerScript = setupLines.join("\n");
+  return (
+    `ORIG_UID=$(id -u) && ORIG_GID=$(id -g) && ` +
+    `exec unshare -r -m bash -c ${posixShellQuote(outerScript)} _ "$ORIG_UID" "$ORIG_GID"`
+  );
+}

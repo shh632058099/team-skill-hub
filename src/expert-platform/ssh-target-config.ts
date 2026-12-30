@@ -59,6 +59,7 @@ export interface SshTargetConfig {
   port: number;
   user: string;
   roleUsers?: Partial<Record<"developer" | "build" | "test" | "reviewer" | "publisher", string>>;
+  sandboxMode?: "auto" | "unshare" | "os-account";
   privateKeyPath: string;
   knownHostsPath: string;
   workspacePath: string;
@@ -306,12 +307,18 @@ export function parseSshTargetsJson(rawJson: string): SshTargetConfig[] {
     }
     const commands = normalizeSshTargetCommands(r.commands);
     const allowRoot = r.allowRoot === true;
+    const rawSandboxMode = typeof r.sandboxMode === "string" ? r.sandboxMode.trim() : undefined;
+    if (rawSandboxMode !== undefined && rawSandboxMode !== "auto" && rawSandboxMode !== "unshare" && rawSandboxMode !== "os-account") {
+      throw new Error(`INVALID_SSH_TARGET_CONFIG: targets[${r.targetRef}].sandboxMode must be auto, unshare, or os-account`);
+    }
+    const sandboxMode = rawSandboxMode as "auto" | "unshare" | "os-account" | undefined;
 
     targets.push({
       targetRef: r.targetRef,
       host,
       port,
       user,
+      ...(sandboxMode ? { sandboxMode } : {}),
       privateKeyPath,
       knownHostsPath,
       workspacePath,

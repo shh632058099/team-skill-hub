@@ -890,22 +890,48 @@ Worker 启动时会先扫描并补清本地恢复日志 `ssh-recovery-records.js
 
 - `editablePaths` 必须是非空数组，元素均为相对于 `workspacePath` 的规范子目录路径；**禁止**绝对路径、`..`、不存在的目录、符号链接逃逸工作区、或指向 `.git`/`.repo`。
 - `editablePaths` 与 `repositoryPath` **互斥**，同一目标不能同时填写。
+- `sandboxMode`（可选，默认 `"auto"`）：控制 SSH 多仓库隔离方式：
+  - `"auto"`（默认推荐）：优先自动探测目标机是否支持无特权 Linux `unshare` 挂载命名空间沙箱；支持则直接启用内置零配置沙箱，不支持时自动回退到 OS 账号 / ACL 探针。
+  - `"unshare"`：强制启用内置 `unshare` 挂载命名空间沙箱；若目标机内核禁用 unprivileged userns，则直接 `MULTI_REPO_ISOLATION_UNAVAILABLE` 拦截，不回退。
+  - `"os-account"`：跳过 `unshare` 探测，始终使用宿主机 OS 账号 / POSIX ACL 权限边界。
 - 平台通过 `realpath` 与 `git rev-parse --show-toplevel` 自动把每个目录归属到对应的 Git 仓库根；父目录授权**不会**渗透到内部独立嵌套仓库（例如未授权的 `vendor/` 只读嵌套仓会被自动识别并排除出父仓 untracked 枚举，不会触发 `UNSUPPORTED_WORKSPACE_CHANGE_TYPE`）。
 - 同一 Git 仓库下多个 Layer 目录会自动合并为同一仓库的可写范围，最终只生成一个 MR。
 
-### 8.6.3 步骤 2：配置目标机 OS 权限隔离（SSH 入口）
+### 8.6.3 步骤 2：目标机权限隔离（SSH 入口）
 
-在启动任何写任务前，Worker 会执行 `verifySshRoleWriteBoundary` 对未授权路径做 `test -w` 探测（fail-close）：
+#### 默认零配置方案（推荐）：内置 Linux `unshare` 挂载命名空间沙箱（`sandboxMode: "auto"`）
+
+只要目标 Linux 主机支持无特权 user namespace（Ubuntu / Debian / WSL2 / 大多数现代 Linux 默认开启），**无需新建 Linux 账号，无需执行任何 `setfacl` / `chown` / `chmod`**，直接使用你日常编译 Yocto 的**普通非 root 开发账号**作为 `ssh-targets-multi-repo.json` 的 `user` 即可：
+
+- **工作原理（两级嵌套非特权 `unshare`）**：
+  1. 外层 `unshare -r -m` 在当前命令专属的挂载命名空间内，将整个 `workspacePath` 以只读（`ro,bind`）挂载；
+  2. 按角色仅将本次授权的目录重新挂载为可写（`rw,bind`）：`developer` 可写 `editablePaths` 与 `buildDir`，`build`/`test` 仅可写 `buildDir`，`reviewer` 全程只读；
+  3. 最后将 `.git`、上层 `.repo` 及各独立子仓 `.git`（如 `meta-common/.git`）再次叠加只读挂载（`EROFS`），彻底阻断对 Git 元数据的修改；
+  4. 通过 `exec unshare -U --map-user=<原UID> --map-group=<原GID>` 降权回原普通账号 UID/GID 后再执行实际命令——既满足 **Yocto `bitbake` 禁止 root 运行** 的要求，又阻止子进程通过 `mount -o remount,rw` 逃逸，且不影响目标机上其他任何终端会话。
+- **角色自动隔离**：`build` 与 `reviewer` 自动将 `editablePaths` 锁定为只读，**无需**配置额外只读账号 `roleUsers`。
+- **`build/` 位于 `workspacePath` 下**：直接配置 `"buildDir": "/srv/yocto/demo/build"`（确保该目录已 `mkdir -p` 存在，且若根目录是 Git 仓则已加入 `.gitignore`），沙箱会自动把 `buildDir` 单独挂为可写；同样支持通过 `sharedCacheDir` 指定工作区外或工作区内的 Yocto `sstate-cache`/`downloads`。
+
+可在目标机用普通账号执行一行命令确认内核是否支持：
+
+```bash
+unshare -r -m bash -c 'mount --make-rprivate / && exec unshare -U --map-user="$(id -u)" --map-group="$(id -g)" id -u'
+```
+
+输出当前普通用户的非零 UID 即表示支持（`sandboxMode: "auto"` 会自动启用，无需额外配置）。
+
+---
+
+#### 备选方案：目标机禁用 userns 时使用专用 SSH 账号 + POSIX ACL（`sandboxMode: "os-account"`）
+
+如果目标机内核禁用了无特权 user namespace（例如受限容器或 `kernel.unprivileged_userns_clone=0`），Worker 在 `sandboxMode: "auto"` 下会自动回退到 OS 账号探针（也可显式设置 `"sandboxMode": "os-account"`）。此时在启动任何写任务前，Worker 会执行 `verifySshRoleWriteBoundary` 对未授权路径做 `test -w` 探测（fail-close）：
 - `<workspacePath>`（工作区根目录，仅 `developer` 角色）
 - `<workspacePath>/.git` 与 `<workspacePath 上级>/.repo`
 - 每个授权仓库的 `<repoRoot>/.git`
 - 若配置了 `roleUsers.<role>` 或开启 `EXPERT_SSH_STRICT_READONLY_PROBES=true`，`build`/`reviewer` 还会额外校验 `editablePaths` 不可写。
 
-> **重要**：切勿直接使用拥有整棵 Yocto 源码树写权限的日常开发账号作为 SSH target 的 `user`，否则上述探针会检测到 `.git`/根目录可写并直接以 `MULTI_REPO_ISOLATION_UNAVAILABLE` 拦截。
+> **注意**：在 `os-account` 回退模式下，切勿直接使用拥有整棵 Yocto 源码树写权限的日常开发账号作为 SSH target 的 `user`，否则上述探针会检测到 `.git`/根目录可写并直接以 `MULTI_REPO_ISOLATION_UNAVAILABLE` 拦截。
 
-#### 推荐做法：接入已有 Yocto 工程（专用 SSH 账号 + POSIX ACL，不改原工程属主）
-
-无需改动原工程 `owner`，也不影响你平时用原开发账号编译或 `repo sync`（假设原开发账号为 `devuser`，新专用账号为 `skillhub_dev`）：
+接入已有 Yocto 工程（不改原工程属主，假设原开发账号为 `devuser`，新专用账号为 `skillhub_dev`）：
 
 1. **在目标机创建专用 SSH 账号** `skillhub_dev`（非 root，配置公钥登录），将 `ssh-targets-multi-repo.json` 中的 `"user"` 设为 `"skillhub_dev"`，`"allowRoot": false`。
 2. **保证只读遍历，但不给根目录、`.git`、`.repo` 写权限**：确保从父目录到 `workspacePath`、`workspacePath/.git`、`../.repo` 与各子仓 `.git` 对 `skillhub_dev` 仅可读不可写（常规 `0755` 即可满足）。

@@ -7,6 +7,7 @@ import { buildAgentDockerArgs } from "../src/expert-platform/agent-container-exe
 import { buildVerificationDockerArgs } from "../src/expert-platform/verification-runner.js";
 import {
   buildMultiRepoDockerMounts,
+  buildSshUnshareSandboxCommand,
   verifySshRoleWriteBoundary,
 } from "../src/expert-platform/workspace-role-isolation.js";
 import {
@@ -184,4 +185,52 @@ test("composite verification subject rejects single-commit fallback and detects 
       }),
     /INVALID_WORKSPACE_SUBJECT/,
   );
+});
+
+test("buildSshUnshareSandboxCommand enforces per-role ro/rw bind mounts, preserves non-root UID, and keeps .git/.repo read-only", () => {
+  const devCmd = buildSshUnshareSandboxCommand(
+    {
+      role: "developer",
+      workspacePath: "/home/dev/yocto/ws",
+      editableAbsPaths: ["/home/dev/yocto/ws/meta-app", "/home/dev/yocto/ws/meta-common"],
+      writableBuildDirs: ["/home/dev/yocto/ws/build"],
+      readOnlyOverlayPaths: ["/home/dev/yocto/ws/meta-common/.git"],
+    },
+    "claude --print",
+  );
+  assert.match(devCmd, /unshare -r -m bash -c/);
+  assert.match(devCmd, /unshare -U --map-user="\$1" --map-group="\$2"/);
+  assert.match(devCmd, /remount,ro,bind.*\/home\/dev\/yocto\/ws/);
+  assert.match(devCmd, /remount,rw,bind.*\/home\/dev\/yocto\/ws\/meta-app/);
+  assert.match(devCmd, /remount,rw,bind.*\/home\/dev\/yocto\/ws\/build/);
+  // .git overlay must appear AFTER rw bind mounts so standalone repo .git stays read-only
+  const rwIdx = devCmd.search(/remount,rw,bind[^;\n]*\/home\/dev\/yocto\/ws\/meta-common(?!\/\.git)/);
+  const gitRoIdx = devCmd.search(/remount,ro,bind[^;\n]*\/home\/dev\/yocto\/ws\/meta-common\/\.git/);
+  assert.ok(rwIdx > 0 && gitRoIdx > rwIdx, ".git read-only overlay must be applied after editablePath rw bind");
+  assert.match(devCmd, /remount,ro,bind.*\/home\/dev\/yocto\/\.repo/);
+
+  // Build role mounts buildDir rw but NEVER mounts editable source rw
+  const buildCmd = buildSshUnshareSandboxCommand(
+    {
+      role: "build",
+      workspacePath: "/home/dev/yocto/ws",
+      editableAbsPaths: ["/home/dev/yocto/ws/meta-app"],
+      writableBuildDirs: ["/home/dev/yocto/ws/build"],
+    },
+    "make all",
+  );
+  assert.match(buildCmd, /remount,rw,bind.*\/home\/dev\/yocto\/ws\/build/);
+  assert.doesNotMatch(buildCmd, /remount,rw,bind.*\/home\/dev\/yocto\/ws\/meta-app/);
+
+  // Reviewer role mounts NEITHER editable source NOR buildDir rw
+  const reviewerCmd = buildSshUnshareSandboxCommand(
+    {
+      role: "reviewer",
+      workspacePath: "/home/dev/yocto/ws",
+      editableAbsPaths: ["/home/dev/yocto/ws/meta-app"],
+      writableBuildDirs: ["/home/dev/yocto/ws/build"],
+    },
+    "claude review",
+  );
+  assert.doesNotMatch(reviewerCmd, /remount,rw,bind/);
 });
