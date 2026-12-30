@@ -71,7 +71,11 @@ test("four-stage delivery batch gate enforces all members and sequential stage c
     const subject = "workspace:" + "a".repeat(64);
     workStore.setDagResourceSubject(work.workItemId, "repo:demo-app", subject);
     assert.equal(
-      workStore.evaluateFrozenDeliveryBatchStages(work.workItemId, workStore.getWorkInternal(work.workItemId), attempt.workAttemptId),
+      workStore.evaluateFrozenDeliveryBatchStages(
+        work.workItemId,
+        workStore.getWorkInternal(work.workItemId),
+        attempt.workAttemptId,
+      ),
       null,
     );
     // The batch must be frozen after the canonical primary resource subject is established.
@@ -276,6 +280,62 @@ test("four-stage delivery batch gate enforces all members and sequential stage c
     });
     stages = workStore.evaluateFrozenDeliveryBatchStages(work.workItemId, work, attempt.workAttemptId)!;
     assert.equal(stages.descriptionSynced, true);
+    assert.equal(stages.issueSynced, false);
+
+    // A synced row for a different MR URL must not satisfy this batch's description stage.
+    batchStore.upsertDescriptionSync({
+      batchId: batch.batchId,
+      repositoryId: "demo-app",
+      changeRequestId: crApp.changeRequestId,
+      changeRequestUrl: "http://gitlab.example/group/other/merge_requests/10",
+      desiredDigest: "d1",
+      appliedDigest: "d1",
+      status: "synced",
+      lastError: null,
+      updatedAt: now,
+    });
+    stages = workStore.evaluateFrozenDeliveryBatchStages(work.workItemId, work, attempt.workAttemptId)!;
+    assert.equal(stages.descriptionSynced, false);
+    assert.equal(stages.issueSynced, false);
+
+    // Restore the current MR identity but mismatch the applied and desired content digests.
+    batchStore.upsertDescriptionSync({
+      batchId: batch.batchId,
+      repositoryId: "demo-app",
+      changeRequestId: crApp.changeRequestId,
+      changeRequestUrl: "http://gitlab.example/group/demo-app/merge_requests/10",
+      desiredDigest: "d1",
+      appliedDigest: "stale-digest",
+      status: "synced",
+      lastError: null,
+      updatedAt: now,
+    });
+    stages = workStore.evaluateFrozenDeliveryBatchStages(work.workItemId, work, attempt.workAttemptId)!;
+    assert.equal(stages.descriptionSynced, false);
+
+    batchStore.upsertDescriptionSync({
+      batchId: batch.batchId,
+      repositoryId: "demo-app",
+      changeRequestId: crApp.changeRequestId,
+      changeRequestUrl: "http://gitlab.example/group/demo-app/merge_requests/10",
+      desiredDigest: "d1",
+      appliedDigest: "d1",
+      status: "synced",
+      lastError: null,
+      updatedAt: now,
+    });
+
+    // An Issue-origin batch must not accept a non-Issue-source exemption.
+    batchStore.upsertIssueSync({
+      batchId: batch.batchId,
+      commentKey: "exempt:wrong-source",
+      expectedUrls: [],
+      commentId: null,
+      status: "exempt",
+      lastError: null,
+      updatedAt: now,
+    });
+    stages = workStore.evaluateFrozenDeliveryBatchStages(work.workItemId, work, attempt.workAttemptId)!;
     assert.equal(stages.issueSynced, false);
 
     // Sync issue comment -> Stage 4 satisfied

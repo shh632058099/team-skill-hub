@@ -4982,10 +4982,8 @@ export class WorkOrchestrationStore {
       latestAttempt ? String(latestAttempt.work_attempt_id) : null,
     );
     const hasFrozenDeliveryBatch = Boolean(
-      this.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'")
-        .get() &&
-        this.db.prepare("SELECT 1 FROM workspace_delivery_batches WHERE work_item_id=? LIMIT 1").get(workItemId),
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'").get() &&
+      this.db.prepare("SELECT 1 FROM workspace_delivery_batches WHERE work_item_id=? LIMIT 1").get(workItemId),
     );
     if (frozenBatchState) {
       facts["publication.succeeded"] = frozenBatchState.publicationSucceeded;
@@ -10033,10 +10031,8 @@ export class WorkOrchestrationStore {
       latestAttemptRow?.work_attempt_id ?? null,
     );
     const hasFrozenDeliveryBatch = Boolean(
-      this.db
-        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'")
-        .get() &&
-        this.db.prepare("SELECT 1 FROM workspace_delivery_batches WHERE work_item_id=? LIMIT 1").get(workItemId),
+      this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_batches'").get() &&
+      this.db.prepare("SELECT 1 FROM workspace_delivery_batches WHERE work_item_id=? LIMIT 1").get(workItemId),
     );
     const deliveryStagePending: string[] = [];
     if (work.status !== "cancelled" && hasFrozenDeliveryBatch) {
@@ -10220,8 +10216,11 @@ export class WorkOrchestrationStore {
       return Boolean(pub && pub.state === "pushed" && pub.commit_sha);
     });
     const crRows = this.db
-      .prepare("SELECT publication_id, state, url FROM work_change_requests WHERE work_item_id=? AND work_attempt_id=?")
+      .prepare(
+        "SELECT change_request_id, publication_id, state, url FROM work_change_requests WHERE work_item_id=? AND work_attempt_id=?",
+      )
       .all(workItemId, batchRow.work_attempt_id) as Array<{
+      change_request_id: string;
       publication_id: string;
       state: string;
       url: string | null;
@@ -10241,12 +10240,36 @@ export class WorkOrchestrationStore {
     );
     const descRows = hasDescSyncTable
       ? (this.db
-          .prepare("SELECT repository_id, status FROM workspace_delivery_description_sync WHERE batch_id=?")
-          .all(batchRow.batch_id) as Array<{ repository_id: string; status: string }>)
+          .prepare(
+            `SELECT repository_id, change_request_id, change_request_url, desired_digest, applied_digest, status
+             FROM workspace_delivery_description_sync WHERE batch_id=?`,
+          )
+          .all(batchRow.batch_id) as Array<{
+          repository_id: string;
+          change_request_id: string | null;
+          change_request_url: string | null;
+          desired_digest: string;
+          applied_digest: string | null;
+          status: string;
+        }>)
       : [];
-    const descByRepo = new Map(descRows.map((row) => [row.repository_id, row.status]));
+    const descByRepo = new Map(descRows.map((row) => [row.repository_id, row]));
     const descriptionSynced =
-      changeRequestCreated && memberRepositories.every((repoId) => descByRepo.get(repoId) === "synced");
+      changeRequestCreated &&
+      memberRepositories.every((repoId) => {
+        const pub = pubByRepo.get(repoId);
+        const cr = pub ? crByPub.get(pub.publication_id) : undefined;
+        const sync = descByRepo.get(repoId);
+        return Boolean(
+          cr &&
+          sync &&
+          sync.status === "synced" &&
+          sync.change_request_id === cr.change_request_id &&
+          sync.change_request_url === cr.url &&
+          sync.desired_digest &&
+          sync.applied_digest === sync.desired_digest,
+        );
+      });
     const hasIssueSyncTable = Boolean(
       this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workspace_delivery_issue_sync'").get(),
     );
@@ -10256,8 +10279,7 @@ export class WorkOrchestrationStore {
           .get(batchRow.batch_id) as { status: string } | undefined)
       : undefined;
     const issueRequired = work.sourceType === "gitlab_issue";
-    const issueSynced =
-      descriptionSynced && (!issueRequired || issueRow?.status === "synced" || issueRow?.status === "exempt");
+    const issueSynced = descriptionSynced && (!issueRequired || issueRow?.status === "synced");
     return {
       batchId: batchRow.batch_id,
       memberRepositories,
