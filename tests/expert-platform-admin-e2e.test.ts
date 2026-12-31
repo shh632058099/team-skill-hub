@@ -67,6 +67,8 @@ test("Admin expert configuration UI manages definitions and execution configurat
     const html = await page.text();
     assert.match(html, /专家配置/);
     assert.match(html, /执行配置/);
+    assert.match(html, /任务工作区修改授权默认值/);
+    assert.match(html, /执行权限（Runtime Profile 上限）/);
     assert.match(html, /Worker 管理/);
     assert.match(html, /自动 Reviewer/);
     assert.match(html, /id="sharedReviewerForm"/);
@@ -295,10 +297,15 @@ test("Admin expert configuration UI manages definitions and execution configurat
         repositoryIds: ["product-a-ota"],
         principals: ["team-a"],
         runtimeProfile: "claude-workspace-write",
+        workspaceMutationAuthorization: "allowed",
         active: true,
       }),
     });
     assert.equal(createdDeployment.status, 201);
+    const createdDeploymentBody = (await createdDeployment.json()) as {
+      deployment: { workspaceMutationAuthorization?: string };
+    };
+    assert.equal(createdDeploymentBody.deployment.workspaceMutationAuthorization, "allowed");
 
     const createdReviewerDefinition = await fetch(base + "/admin/api/expert-config/definitions", {
       method: "POST",
@@ -469,22 +476,43 @@ test("Admin expert configuration UI manages definitions and execution configurat
       ["build", "unit_test"],
     );
     const scopedDeploymentBody = {
-      id: "scoped-deployment", expertId: "ota",
+      id: "scoped-deployment",
+      expertId: "ota",
       repositories: [{ url: "https://github.com/example/ota-firmware.git", branch: "main" }],
-      principals: ["team-a"], runtimeProfile: "claude-workspace-write", active: true,
-      executor: { backend: "claude", modelConfig: { providerId: "router", model: "test-model", baseUrl: "https://router.example/v1", wireApi: "anthropic-messages", credentialRef: "bst-router", allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"] } },
-      workspaceRepositories: [{ repositoryId: urlDeploymentBody.deployment.repositoryIds[0], repositoryPath: ".", editablePaths: ["src"] }],
+      principals: ["team-a"],
+      runtimeProfile: "claude-workspace-write",
+      active: true,
+      executor: {
+        backend: "claude",
+        modelConfig: {
+          providerId: "router",
+          model: "test-model",
+          baseUrl: "https://router.example/v1",
+          wireApi: "anthropic-messages",
+          credentialRef: "bst-router",
+          allowedEnvNames: ["ANTHROPIC_AUTH_TOKEN"],
+        },
+      },
+      workspaceRepositories: [
+        { repositoryId: urlDeploymentBody.deployment.repositoryIds[0], repositoryPath: ".", editablePaths: ["src"] },
+      ],
     };
     const scopedDeployment = await fetch(base + "/admin/api/expert-config/deployments", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(scopedDeploymentBody),
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(scopedDeploymentBody),
     });
     assert.equal(scopedDeployment.status, 201);
     const { workspaceRepositories: _scope, ...legacyUpdate } = scopedDeploymentBody;
     const updatedScopedDeployment = await fetch(base + "/admin/api/expert-config/deployments/scoped-deployment", {
-      method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify(legacyUpdate),
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(legacyUpdate),
     });
     assert.equal(updatedScopedDeployment.status, 200);
-    const updatedScopedBody = await updatedScopedDeployment.json() as { deployment: { workspaceRepositories: unknown } };
+    const updatedScopedBody = (await updatedScopedDeployment.json()) as {
+      deployment: { workspaceRepositories: unknown };
+    };
     assert.deepEqual(updatedScopedBody.deployment.workspaceRepositories, scopedDeploymentBody.workspaceRepositories);
 
     const alternateRerunDeployment = await fetch(base + "/admin/api/expert-config/deployments", {
@@ -643,6 +671,8 @@ test("Admin expert configuration UI manages definitions and execution configurat
       }),
     });
     assert.equal(disabled.status, 200);
+    const disabledBody = (await disabled.json()) as { deployment: { workspaceMutationAuthorization?: string } };
+    assert.equal(disabledBody.deployment.workspaceMutationAuthorization, "allowed");
 
     const principalsOnly = await fetch(base + "/admin/api/expert-config/deployments/ota-product-a/principals", {
       method: "PUT",
@@ -1227,7 +1257,9 @@ test("Admin expert configuration UI manages definitions and execution configurat
     });
     assert.equal(deletedMigratedLegacyDeployment.status, 200);
 
-    const deletedScopedDeployment = await fetch(base + "/admin/api/expert-config/deployments/scoped-deployment", { method: "DELETE" });
+    const deletedScopedDeployment = await fetch(base + "/admin/api/expert-config/deployments/scoped-deployment", {
+      method: "DELETE",
+    });
     assert.equal(deletedScopedDeployment.status, 200);
     const deletedDefinition = await fetch(base + "/admin/api/expert-config/definitions/ota", { method: "DELETE" });
     assert.equal(deletedDefinition.status, 200);

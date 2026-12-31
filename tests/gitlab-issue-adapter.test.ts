@@ -51,6 +51,28 @@ test("normalizes GitLab 11.11.8 Issue Hook into stable WorkSource identity and m
   assert.equal(normalized.observation.state, "active");
 });
 
+test("preserves unset workspace authorization and ignores webhook authorization fields", () => {
+  const payload = {
+    ...fixture("issue-hook-opened.json"),
+    workspaceMutationAuthorization: "allowed",
+  } as GitLabIssueHookPayload;
+  const normalized = new GitLabIssueAdapter().normalizeSubmission(
+    payload,
+    { ...context(), mapping: { ...context().mapping, workspaceMutationAuthorization: undefined } },
+    1,
+  );
+  assert.equal("workspaceMutationAuthorization" in normalized, false);
+});
+
+test("preserves explicit forbidden workspace authorization", () => {
+  const normalized = new GitLabIssueAdapter().normalizeSubmission(
+    fixture("issue-hook-opened.json"),
+    { ...context(), mapping: { ...context().mapping, workspaceMutationAuthorization: "forbidden" } },
+    1,
+  );
+  assert.equal(normalized.workspaceMutationAuthorization, "forbidden");
+});
+
 test("normalizes closed Issue as terminal and open/update as active", () => {
   const adapter = new GitLabIssueAdapter();
   const ctx = context();

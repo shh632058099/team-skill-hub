@@ -5,6 +5,21 @@ import path from "node:path";
 import { test } from "node:test";
 import { ExpertStore } from "../src/expert-platform/expert-store.js";
 
+test("deployment workspace mutation authorization validates and persists both values", () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "expert-store-workspace-auth-"));
+  try {
+    const store = new ExpertStore(path.join(dir, "runtime.sqlite"));
+    store.putDefinition({ id: "ota", displayName: "OTA", capabilities: ["ota"], keywords: [], active: true });
+    const deployment = { id: "ota-default", expertId: "ota", repositoryIds: ["repo"], repositories: [], principals: [], runtimeProfile: "readonly", active: true };
+    store.putDeployment({ ...deployment, workspaceMutationAuthorization: "allowed" });
+    assert.equal(store.getDeployment("ota-default").workspaceMutationAuthorization, "allowed");
+    store.putDeployment({ ...deployment, workspaceMutationAuthorization: "forbidden" });
+    assert.equal(store.getDeployment("ota-default").workspaceMutationAuthorization, "forbidden");
+    assert.throws(() => store.putDeployment({ ...deployment, workspaceMutationAuthorization: "sometimes" as "allowed" }), /INVALID_EXPERT_DEPLOYMENT/);
+    store.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("expert definitions and deployments persist across reopen", () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), "expert-store-"));
   const file = path.join(dir, "runtime.sqlite");

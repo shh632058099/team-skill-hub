@@ -7,6 +7,7 @@ import type { ExpertDispatchService, ResolvedDispatch } from "./expert-dispatch-
 import type { ExpertModelConfig, ExpertStore } from "./expert-store.js";
 import type { ExpertTaskStore } from "./task-store.js";
 import type { WorkItemRecord, WorkOrchestrationStore } from "./work-orchestration-store.js";
+import { resolveRuntimeProfilePolicy } from "./runtime-profile-policy.js";
 import { canonicalResourceIdentity, stableDigest, type DagKind, type DagObligation } from "./work-dag.js";
 import {
   DEFAULT_WORK_DAG_RUNTIME_POLICY,
@@ -759,8 +760,8 @@ export class WorkDagPolicyContextResolver {
       }
     }
     const selectedExpertId = rerunDeployment?.expertId ?? work.requestedExpertId;
-    const resolveForProblem = (problem: string) =>
-      this.dispatch.resolve({
+    const resolveForProblem = (problem: string) => {
+      const routing = {
         principalId: work.principalId,
         scope: work.scope,
         problem,
@@ -768,12 +769,24 @@ export class WorkDagPolicyContextResolver {
           ? { expertId: selectedExpertId, selectionMode: "explicit" as const }
           : { selectionMode: "auto" as const }),
         ...(work.repositoryId ? { repositoryId: work.repositoryId } : {}),
-        ...((rerunDeploymentId ?? work.requestedDeploymentId)
-          ? { deploymentId: rerunDeploymentId ?? work.requestedDeploymentId! }
+        ...((rerunDeploymentId ?? work.requestedDeploymentId ?? work.workspaceMutationAuthorizationSnapshot.deploymentId)
+          ? { deploymentId: rerunDeploymentId ?? work.requestedDeploymentId ?? work.workspaceMutationAuthorizationSnapshot.deploymentId! }
           : {}),
         ...(preferredBackend(work) ? { preferredBackend: preferredBackend(work) } : {}),
-        requiredWorkspaceAccess: requiredWorkspaceAccess(work),
-      });
+        ...(work.workspaceMutationAuthorizationSnapshot.deploymentId !== null || work.workspaceMutationAuthorizationSnapshot.explicit
+          ? { requiredWorkspaceAccess: requiredWorkspaceAccess(work) }
+          : {}),
+      };
+      if (work.workspaceMutationAuthorizationSnapshot.deploymentId !== null || work.workspaceMutationAuthorizationSnapshot.explicit) {
+        return this.dispatch.resolve(routing);
+      }
+      try {
+        return this.dispatch.resolve({ ...routing, requiredWorkspaceAccess: "read-only" });
+      } catch (error) {
+        if (boundedCode(error) !== "RUNTIME_PROFILE_UNAVAILABLE") throw error;
+        return this.dispatch.resolve(routing);
+      }
+    };
     let resolved: ResolvedDispatch;
     try {
       resolved = requirementSnapshot
@@ -781,6 +794,33 @@ export class WorkDagPolicyContextResolver {
         : resolveForProblem(work.description);
     } catch (error) {
       return finalize({ ...base, routingIssue: boundedCode(error) });
+    }
+
+    if (work.workspaceMutationAuthorizationSnapshot.deploymentId === null) {
+      const selectedDeployment = this.experts.getDeployment(resolved.deploymentId);
+      const runtimePolicy = resolveRuntimeProfilePolicy(selectedDeployment.runtimeProfile);
+      const intendedAccess = work.workspaceMutationAuthorizationSnapshot.explicit
+        ? work.workspaceMutationAuthorizationSnapshot.requested
+        : selectedDeployment.workspaceMutationAuthorization;
+      if (work.workspaceMutationAuthorizationSnapshot.explicit && intendedAccess === "allowed" && runtimePolicy.workspaceAccess !== "read-write") {
+        return finalize({ ...base, routingIssue: "RUNTIME_PROFILE_MISMATCH" });
+      }
+      const frozen = this.workStore.freezeWorkspaceMutationAuthorization(work.workItemId, {
+        deploymentId: resolved.deploymentId,
+        deploymentConfigVersion: resolved.deploymentConfigVersion,
+        workspaceMutationAuthorization: selectedDeployment.workspaceMutationAuthorization,
+      });
+      work = frozen;
+      base.executionConstraints = {
+        workspaceMutation: frozen.workspaceMutationAuthorization,
+        userWorkspaceMutationAuthorization: frozen.workspaceMutationAuthorization,
+      };
+    } else if (
+      work.workspaceMutationAuthorizationSnapshot.deploymentId !== null &&
+      (work.workspaceMutationAuthorizationSnapshot.deploymentId !== resolved.deploymentId ||
+        work.workspaceMutationAuthorizationSnapshot.deploymentConfigVersion !== resolved.deploymentConfigVersion)
+    ) {
+      return finalize({ ...base, routingIssue: "STALE_DEPLOYMENT_CONFIG" });
     }
 
     let sshTarget: { ownerWorkerId: string; summary: SshTargetCapabilitySummary } | null = null;

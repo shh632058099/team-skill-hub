@@ -201,6 +201,12 @@ export class WorkDagPlannerCoordinator {
       requirementSnapshot.policyContext;
     if (!policyContext) throw new Error("WORK_DAG_POLICY_CONTEXT_REQUIRED");
 
+    // The resolver can freeze inherited authorization onto Work and refresh its
+    // requirement policy context. Re-read both before binding or planning so the
+    // planner receives current authorization and obligations are retained.
+    work = this.store.getWorkInternal(workItemId);
+    requirementSnapshot = this.store.getRequirementSnapshot(workItemId, work.currentRequirementRevision);
+
     if (
       policyContext.digest !== requirementSnapshot.policyContextDigest &&
       (!work.activeWorkAttemptId || !requirementSnapshot.policyContextDigest)

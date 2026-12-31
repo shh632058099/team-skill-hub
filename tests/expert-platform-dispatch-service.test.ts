@@ -1239,6 +1239,55 @@ test("deployment-pinned dispatch selects the configured read-only deployment wit
   }
 });
 
+test("dispatch rejects read-write access on a read-only runtime without creating a task", () => {
+  const fixture = createExpertAvailabilityFixture();
+  try {
+    fixture.experts.putDefinition({
+      id: "ota",
+      displayName: "OTA",
+      capabilities: ["ota"],
+      keywords: [],
+      active: true,
+    });
+    fixture.experts.putDeployment({
+      id: "ota-readonly",
+      expertId: "ota",
+      repositoryIds: ["repo-a"],
+      repositories: [{ id: "repo-a", url: "https://example.test/repo-a.git", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+      active: true,
+    });
+
+    assert.throws(
+      () =>
+        fixture.dispatch.resolve({
+          principalId: "alice",
+          scope: "team-a",
+          problem: "modify the repository",
+          expertId: "ota",
+          deploymentId: "ota-readonly",
+          repositoryId: "repo-a",
+          selectionMode: "explicit",
+          requiredWorkspaceAccess: "read-write",
+        }),
+      /RUNTIME_PROFILE_MISMATCH/,
+    );
+  } finally {
+    fixture.close();
+  }
+});
+
 test("deployment-pinned dispatch rejects inactive, inaccessible, repository-mismatched, and writable deployments", () => {
   const fixture = createExpertAvailabilityFixture();
   try {

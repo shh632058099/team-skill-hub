@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
+import { ExpertDispatchService } from "../src/expert-platform/expert-dispatch-service.js";
+import { ExpertStore } from "../src/expert-platform/expert-store.js";
+import { ExpertTaskStore } from "../src/expert-platform/task-store.js";
+import { WorkDagPolicyContextResolver } from "../src/expert-platform/work-dag-policy-context.js";
 import { genericDagPolicyContext, workDagPolicyContextDigest } from "../src/expert-platform/work-dag-policy-context.js";
 import {
   DagExternalOutcomeUnknownError,
@@ -188,6 +192,89 @@ test("rejected DAG proposal persists the original routing issue in decision code
     assert.ok(proposal.decisionCodes.includes("EXPERT_NOT_FOUND"));
   } finally {
     store.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("planner coordinator refreshes Work and requirement snapshot after inherited authorization freeze", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "work-dag-engine-inherited-auth-"));
+  const file = join(dir, "runtime.db");
+  const store = new WorkOrchestrationStore(file);
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    experts.putDeployment({
+      id: "write-default",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo", branch: "main" }],
+      principals: ["a"],
+      runtimeProfile: "codex-workspace-write",
+      workspaceMutationAuthorization: "allowed",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "a",
+      scope: "s",
+      idempotencyKey: "inherited",
+      sourceType: "mcp",
+      title: "Change",
+      description: "Change source",
+      expertId: "dev",
+      repositoryId: "repo",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const resolver = new WorkDagPolicyContextResolver(store, new ExpertDispatchService(experts, tasks), experts, tasks);
+    let observed = false;
+    const planner: WorkDagPlanner = {
+      identity: "inherited-auth-planner",
+      version: "1",
+      async propose(input) {
+        observed = true;
+        assert.equal(input.work.workspaceMutationAuthorization, "allowed");
+        assert.equal(input.policyContext.executionConstraints?.workspaceMutation, "allowed");
+        assert.equal(input.requirementSnapshot.policyContext?.executionConstraints?.workspaceMutation, "allowed");
+        assert.equal(input.obligations.length > 0, true, "requirements must survive policy snapshot refresh");
+        return {
+          nodes: [
+            {
+              id: "change",
+              kind: "agent",
+              capability: "analysis",
+              subject: null,
+              resource: "workspace",
+              mutates: true,
+              requirements: [],
+            },
+          ],
+          edges: [],
+        };
+      },
+    };
+    const result = await new WorkDagPlannerCoordinator(store, planner, 30_000, resolver).replan(
+      work.workItemId,
+      "a",
+      "s",
+      "initial",
+      100,
+    );
+    assert.equal(observed, true);
+    assert.equal(result?.status, "accepted", JSON.stringify(store.listDagDecisions(work.workItemId)));
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

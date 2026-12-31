@@ -2989,6 +2989,7 @@ export async function startServer(
         .optional(),
       principals: z.array(z.string().trim().min(1).max(200)).max(100),
       runtimeProfile: z.enum(RUNTIME_PROFILE_IDS),
+      workspaceMutationAuthorization: z.enum(["allowed", "forbidden"]).optional(),
       executor: z
         .object({
           backend: z.enum(["claude", "codex"]),
@@ -3405,6 +3406,10 @@ export async function startServer(
             ...parsed.data,
             ...(parsed.data.workspaceRepositories === undefined && current.workspaceRepositories !== undefined
               ? { workspaceRepositories: current.workspaceRepositories }
+              : {}),
+            ...(parsed.data.workspaceMutationAuthorization === undefined &&
+            current.workspaceMutationAuthorization !== undefined
+              ? { workspaceMutationAuthorization: current.workspaceMutationAuthorization }
               : {}),
           });
         });

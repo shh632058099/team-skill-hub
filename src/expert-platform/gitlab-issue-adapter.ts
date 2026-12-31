@@ -114,7 +114,9 @@ export class GitLabIssueAdapter implements WorkSourceAdapter<
       expertId: context.mapping.expertId,
       ...(context.mapping.deploymentId ? { deploymentId: context.mapping.deploymentId } : {}),
       ...(context.mapping.repositoryId ? { repositoryId: context.mapping.repositoryId } : {}),
-      workspaceMutationAuthorization: context.mapping.workspaceMutationAuthorization ?? "forbidden",
+      ...(context.mapping.workspaceMutationAuthorization === undefined
+        ? {}
+        : { workspaceMutationAuthorization: context.mapping.workspaceMutationAuthorization }),
       identity,
       observation: {
         state: "active",

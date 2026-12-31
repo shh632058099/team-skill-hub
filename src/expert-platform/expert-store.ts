@@ -83,6 +83,7 @@ export interface ExpertDeploymentRecord {
   workspaceRepositories?: WorkspaceRepositoryAuthorization[];
   principals: string[];
   runtimeProfile: string;
+  workspaceMutationAuthorization?: "allowed" | "forbidden";
   active: boolean;
   executor?: {
     backend: "claude" | "codex";
@@ -116,6 +117,7 @@ type DeploymentRow = {
   workspace_repositories_json?: string;
   principals_json: string;
   runtime_profile: string;
+  workspace_mutation_authorization?: string | null;
   active: number;
   executor_json?: string;
   mcp_json?: string;
@@ -150,10 +152,13 @@ function normalizeWorkspaceRepositories(
     let root: string;
     let editablePaths: string[];
     try {
-      const hasControl = (value: string) => [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
-      if (hasControl(item.repositoryPath) ||
-          !Array.isArray(item.editablePaths) ||
-          item.editablePaths.some((entry: unknown) => typeof entry !== "string" || hasControl(entry))) {
+      const hasControl = (value: string) =>
+        [...value].some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127);
+      if (
+        hasControl(item.repositoryPath) ||
+        !Array.isArray(item.editablePaths) ||
+        item.editablePaths.some((entry: unknown) => typeof entry !== "string" || hasControl(entry))
+      ) {
         throw new Error("INVALID_EDITABLE_PATH");
       }
       root = normalizeEditablePaths([item.repositoryPath])[0]!.replace(/\/$/, "") || ".";
@@ -254,7 +259,8 @@ export class ExpertStore {
         repositories_json TEXT NOT NULL DEFAULT '[]',
         principals_json TEXT NOT NULL,
         runtime_profile TEXT NOT NULL,
-        active INTEGER NOT NULL CHECK (active IN (0,1))
+        active INTEGER NOT NULL CHECK (active IN (0,1)),
+        workspace_mutation_authorization TEXT
       );
     `);
     this.db.exec(
@@ -278,6 +284,8 @@ export class ExpertStore {
       this.db.exec("ALTER TABLE expert_deployments ADD COLUMN mcp_json TEXT NOT NULL DEFAULT 'null'");
     if (!deploymentColumns.some((column) => column.name === "config_version"))
       this.db.exec("ALTER TABLE expert_deployments ADD COLUMN config_version INTEGER NOT NULL DEFAULT 1");
+    if (!deploymentColumns.some((column) => column.name === "workspace_mutation_authorization"))
+      this.db.exec("ALTER TABLE expert_deployments ADD COLUMN workspace_mutation_authorization TEXT");
   }
 
   putMcpProfile(profile: ExpertMcpProfile): void {
@@ -440,6 +448,9 @@ export class ExpertStore {
       ) ||
       deployment.principals.some((item) => !item.trim()) ||
       !deployment.runtimeProfile.trim() ||
+      (deployment.workspaceMutationAuthorization !== undefined &&
+        deployment.workspaceMutationAuthorization !== "allowed" &&
+        deployment.workspaceMutationAuthorization !== "forbidden") ||
       (deployment.workspaceRepositories !== undefined && deployment.executor === undefined) ||
       (deployment.executor !== undefined &&
         (!deployment.executor.modelConfig ||
@@ -476,8 +487,8 @@ export class ExpertStore {
     this.db
       .prepare(
         `
-      INSERT INTO expert_deployments(id,expert_id,repository_ids_json,repositories_json,principals_json,runtime_profile,active,executor_json,mcp_json,workspace_repositories_json,config_version)
-      VALUES(?,?,?,?,?,?,?,?,?,?,1)
+      INSERT INTO expert_deployments(id,expert_id,repository_ids_json,repositories_json,principals_json,runtime_profile,active,executor_json,mcp_json,workspace_repositories_json,config_version,workspace_mutation_authorization)
+      VALUES(?,?,?,?,?,?,?,?,?,?,1,?)
       ON CONFLICT(id) DO UPDATE SET
         expert_id=excluded.expert_id,
         repository_ids_json=excluded.repository_ids_json,
@@ -488,6 +499,7 @@ export class ExpertStore {
         executor_json=excluded.executor_json,
         mcp_json=excluded.mcp_json,
         workspace_repositories_json=excluded.workspace_repositories_json,
+        workspace_mutation_authorization=excluded.workspace_mutation_authorization,
         config_version=expert_deployments.config_version+1
     `,
       )
@@ -504,6 +516,7 @@ export class ExpertStore {
         JSON.stringify(deployment.executor ?? null),
         JSON.stringify(deployment.mcp ?? null),
         JSON.stringify(workspaceRepositories ?? null),
+        deployment.workspaceMutationAuthorization ?? null,
       );
   }
 
@@ -550,6 +563,9 @@ export class ExpertStore {
         : {}),
       principals: stringArray(row.principals_json),
       runtimeProfile: row.runtime_profile,
+      ...(row.workspace_mutation_authorization === "allowed" || row.workspace_mutation_authorization === "forbidden"
+        ? { workspaceMutationAuthorization: row.workspace_mutation_authorization }
+        : {}),
       active: row.active === 1,
       ...(row.executor_json && row.executor_json !== "null"
         ? { executor: JSON.parse(row.executor_json) as NonNullable<ExpertDeploymentRecord["executor"]> }
@@ -582,6 +598,9 @@ export class ExpertStore {
         : {}),
       principals: stringArray(row.principals_json),
       runtimeProfile: row.runtime_profile,
+      ...(row.workspace_mutation_authorization === "allowed" || row.workspace_mutation_authorization === "forbidden"
+        ? { workspaceMutationAuthorization: row.workspace_mutation_authorization }
+        : {}),
       active: row.active === 1,
       ...(row.executor_json && row.executor_json !== "null"
         ? { executor: JSON.parse(row.executor_json) as NonNullable<ExpertDeploymentRecord["executor"]> }

@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { WorkOrchestrationStore } from "../src/expert-platform/work-orchestration-store.js";
 import { WorkPublicationStore } from "../src/expert-platform/work-publication-store.js";
@@ -393,6 +394,118 @@ test("schema upgrade preserves in-flight Dynamic DAG execution while legacy unbo
     store?.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("authorization snapshot preserves explicitness and freezes inherited default once", () => {
+  withStore((store) => {
+    const inherited = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "inherit",
+      sourceType: "mcp",
+      title: "Change",
+      description: "Change source",
+    });
+    assert.equal(inherited.workspaceMutationAuthorizationSnapshot.explicit, false);
+    const frozen = store.freezeWorkspaceMutationAuthorization(inherited.workItemId, {
+      deploymentId: "dep",
+      deploymentConfigVersion: 3,
+      workspaceMutationAuthorization: "allowed",
+    });
+    assert.equal(frozen.workspaceMutationAuthorization, "allowed");
+    assert.equal(frozen.workspaceMutationAuthorizationSnapshot.deploymentId, "dep");
+    assert.equal(
+      store.freezeWorkspaceMutationAuthorization(inherited.workItemId, {
+        deploymentId: "dep",
+        deploymentConfigVersion: 3,
+        workspaceMutationAuthorization: "forbidden",
+      }).workspaceMutationAuthorization,
+      "allowed",
+    );
+    assert.throws(
+      () =>
+        store.freezeWorkspaceMutationAuthorization(inherited.workItemId, {
+          deploymentId: "other",
+          deploymentConfigVersion: 1,
+        }),
+      /STALE_DEPLOYMENT_CONFIG/,
+    );
+    const explicit = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "explicit",
+      sourceType: "mcp",
+      title: "Inspect",
+      description: "Inspect",
+      workspaceMutationAuthorization: "forbidden",
+    });
+    const pinnedExplicit = store.freezeWorkspaceMutationAuthorization(explicit.workItemId, {
+      deploymentId: "dep",
+      deploymentConfigVersion: 3,
+      workspaceMutationAuthorization: "allowed",
+    });
+    assert.equal(pinnedExplicit.workspaceMutationAuthorization, "forbidden");
+    assert.equal(pinnedExplicit.workspaceMutationAuthorizationSnapshot.deploymentId, null);
+  });
+});
+
+test("idempotency reuse accepts pre-authorization digests only for omitted legacy authorization", () => {
+  withStore((store, file) => {
+    const original = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-digest",
+      sourceType: "mcp",
+      title: "Retry request",
+      description: "Retry the same request",
+    });
+    const legacyDigest = createHash("sha256")
+      .update(
+        JSON.stringify({
+          sourceType: "mcp",
+          sourceScope: null,
+          sourceRef: null,
+          sourceUrl: null,
+          title: "Retry request",
+          description: "Retry the same request",
+          workspaceMutationAuthorization: "forbidden",
+          priority: null,
+          expertId: null,
+          deploymentId: null,
+          repositoryId: null,
+          requirementsDigest: null,
+          requirements: [],
+        }),
+      )
+      .digest("hex");
+    const db = new DatabaseSync(file);
+    db.prepare("UPDATE work_items SET request_digest=? WHERE work_item_id=?").run(legacyDigest, original.workItemId);
+    db.close();
+
+    const reused = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-digest",
+      sourceType: "mcp",
+      title: "Retry request",
+      description: "Retry the same request",
+    });
+    assert.equal(reused.workItemId, original.workItemId);
+    assert.equal(reused.reusedExistingWork, true);
+    assert.throws(
+      () =>
+        store.createOrReuseWork({
+          principalId: "alice",
+          scope: "team-a",
+          idempotencyKey: "legacy-digest",
+          sourceType: "mcp",
+          title: "Retry request",
+          description: "Retry the same request",
+          workspaceMutationAuthorization: "forbidden",
+        }),
+      /WORK_IDEMPOTENCY_CONFLICT/,
+    );
+  });
 });
 
 test("work submission is idempotent and conflicting reuse fails closed", () => {
@@ -1751,18 +1864,25 @@ test("migrated default workspace inherits Work repository identity when re-ensur
       10,
       10,
     );
-    db.prepare("UPDATE work_workspaces SET execution_environment_json=?, base_commit_frozen_json=?, environment_revision=? WHERE workspace_id=?")
-      .run('{"kind":"ssh-target","targetRef":"target"}', '{"freezeId":"preserved"}', 7, "legacy-workspace");
+    db.prepare(
+      "UPDATE work_workspaces SET execution_environment_json=?, base_commit_frozen_json=?, environment_revision=? WHERE workspace_id=?",
+    ).run('{"kind":"ssh-target","targetRef":"target"}', '{"freezeId":"preserved"}', 7, "legacy-workspace");
     db.close();
 
     const migrated = new WorkOrchestrationStore(file);
     const check = new DatabaseSync(file);
     try {
-      const row = check.prepare("SELECT execution_environment_json,base_commit_frozen_json,environment_revision FROM work_workspaces WHERE workspace_id=?").get("legacy-workspace");
+      const row = check
+        .prepare(
+          "SELECT execution_environment_json,base_commit_frozen_json,environment_revision FROM work_workspaces WHERE workspace_id=?",
+        )
+        .get("legacy-workspace");
       assert.equal(row?.execution_environment_json, '{"kind":"ssh-target","targetRef":"target"}');
       assert.equal(row?.base_commit_frozen_json, '{"freezeId":"preserved"}');
       assert.equal(row?.environment_revision, 7);
-    } finally { check.close(); }
+    } finally {
+      check.close();
+    }
     const restored = migrated.ensureWorkspace(work.workItemId, attempt.workAttemptId, {});
     assert.equal(restored.workspaceId, "legacy-workspace");
     assert.equal(restored.resourceKey, "workspace");
@@ -2122,6 +2242,120 @@ test("native source request reuses an active Work across regenerated idempotency
       description: "Same slot in a different native user turn",
     });
     assert.notEqual(nextTurn.workItemId, first.workItemId);
+  });
+});
+
+test("native source request omitted authorization reuses only a pre-upgrade forbidden slot", () => {
+  withStore((store) => {
+    const requestId = "srq_" + "c".repeat(64);
+    const legacy = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-slot",
+      sourceType: "mcp",
+      sourceScope: "claude-code/session-1",
+      sourceRef: "legacy-slot",
+      sourceRequestId: requestId,
+      sourceRequestSlot: JSON.stringify(["auto", "dev", null, "forbidden"]),
+      title: "First attempt",
+      description: "Original wording",
+    });
+    const replay = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "new-slot",
+      sourceType: "mcp",
+      sourceScope: "claude-code/session-1",
+      sourceRef: "new-slot",
+      sourceRequestId: requestId,
+      sourceRequestSlot: JSON.stringify(["auto", "dev", null, "inherit", false]),
+      title: "Rephrased retry",
+      description: "Changed wording",
+    });
+    assert.equal(replay.workItemId, legacy.workItemId);
+    assert.equal(replay.deduplicationReason, "same_source_request");
+
+    const explicitRequestId = "srq_" + "d".repeat(64);
+    const currentExplicitForbidden = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "explicit-forbidden",
+      sourceType: "mcp",
+      sourceScope: "claude-code/session-1",
+      sourceRef: "explicit-forbidden",
+      sourceRequestId: explicitRequestId,
+      sourceRequestSlot: JSON.stringify(["auto", "dev", null, "forbidden", false]),
+      workspaceMutationAuthorization: "forbidden",
+      title: "Explicit forbidden",
+      description: "Explicit authorization stays distinct",
+    });
+    const omittedAfterExplicitForbidden = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "omitted-after-explicit",
+      sourceType: "mcp",
+      sourceScope: "claude-code/session-1",
+      sourceRef: "omitted-after-explicit",
+      sourceRequestId: explicitRequestId,
+      sourceRequestSlot: JSON.stringify(["auto", "dev", null, "inherit", false]),
+      title: "Omitted authorization",
+      description: "Must not alias new explicit forbidden request",
+    });
+    assert.notEqual(omittedAfterExplicitForbidden.workItemId, currentExplicitForbidden.workItemId);
+    const explicitForbiddenWithOmittedMarker = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "legacy-explicit-forbidden-marker",
+      sourceType: "mcp",
+      sourceScope: "claude-code/session-1",
+      sourceRef: "legacy-explicit-forbidden-marker",
+      sourceRequestId: "srq_" + "f".repeat(64),
+      sourceRequestSlot: JSON.stringify(["auto", "dev", null, "forbidden", false]),
+      workspaceMutationAuthorization: "forbidden",
+      title: "Explicit forbidden with marker",
+      description: "Must not be a legacy slot candidate",
+    });
+    const omittedAgainstExplicitWithOmittedMarker = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "omitted-against-marker",
+      sourceType: "mcp",
+      sourceScope: "claude-code/session-1",
+      sourceRef: "omitted-against-marker",
+      sourceRequestId: "srq_" + "f".repeat(64),
+      sourceRequestSlot: JSON.stringify(["auto", "dev", null, "inherit", false]),
+      title: "Omitted retry",
+      description: "Must remain distinct",
+    });
+    assert.notEqual(omittedAgainstExplicitWithOmittedMarker.workItemId, explicitForbiddenWithOmittedMarker.workItemId);
+
+    const omittedRequestId = "srq_" + "e".repeat(64);
+    const currentOmitted = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "current-omitted",
+      sourceType: "mcp",
+      sourceScope: "claude-code/session-1",
+      sourceRef: "current-omitted",
+      sourceRequestId: omittedRequestId,
+      sourceRequestSlot: JSON.stringify(["auto", "dev", null, "inherit", false]),
+      title: "Current omitted",
+      description: "Omitted authorization request",
+    });
+    const explicitAfterOmitted = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team-a",
+      idempotencyKey: "explicit-after-omitted",
+      sourceType: "mcp",
+      sourceScope: "claude-code/session-1",
+      sourceRef: "explicit-after-omitted",
+      sourceRequestId: omittedRequestId,
+      sourceRequestSlot: JSON.stringify(["auto", "dev", null, "forbidden", true]),
+      workspaceMutationAuthorization: "forbidden",
+      title: "Explicit authorization",
+      description: "Must not alias current omitted request",
+    });
+    assert.notEqual(explicitAfterOmitted.workItemId, currentOmitted.workItemId);
   });
 });
 

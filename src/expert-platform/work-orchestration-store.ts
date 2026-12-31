@@ -68,6 +68,7 @@ import {
   workDagPolicyContextRef,
   workDagRelevantPolicyDigest,
   verifyWorkDagPolicyContextSnapshot,
+  workDagPolicyContextDigest,
   type WorkDagPolicyContext,
 } from "./work-dag-policy-context.js";
 import {
@@ -253,6 +254,13 @@ export interface WorkItemRecord {
   requestedDeploymentId: string | null;
   repositoryId: string | null;
   workspaceMutationAuthorization: "allowed" | "forbidden";
+  workspaceMutationAuthorizationSnapshot: {
+    explicit: boolean;
+    requested: "allowed" | "forbidden" | null;
+    effective: "allowed" | "forbidden";
+    deploymentId: string | null;
+    deploymentConfigVersion: number | null;
+  };
   dagRuntimePolicy: WorkDagRuntimePolicySnapshot;
   lifecyclePolicy: WorkLifecyclePolicySnapshot;
   userRequirements: WorkRequirement[];
@@ -599,7 +607,21 @@ function optionalText(value: string | undefined, max: number): string | null {
   return normalized;
 }
 
-function requestDigest(input: WorkSubmission): string {
+function legacySourceRequestSlotCandidates(sourceRequestSlot: string): string[] {
+  try {
+    const slot = JSON.parse(sourceRequestSlot) as unknown;
+    if (!Array.isArray(slot) || slot.at(-1) !== false) return [];
+    const value = slot.at(-2);
+    if (value !== "inherit" && value !== "forbidden") return [];
+    const legacy = slot.slice(0, -2);
+    legacy.push("forbidden");
+    return [JSON.stringify(legacy)];
+  } catch {
+    return [];
+  }
+}
+
+function requestDigest(input: WorkSubmission, includeAuthorizationExplicitness = true): string {
   return createHash("sha256")
     .update(
       JSON.stringify({
@@ -613,6 +635,9 @@ function requestDigest(input: WorkSubmission): string {
         priority: input.priority ?? null,
         expertId: input.expertId?.trim() || null,
         deploymentId: input.deploymentId?.trim() || null,
+        ...(includeAuthorizationExplicitness
+          ? { workspaceMutationAuthorizationExplicit: input.workspaceMutationAuthorization !== undefined }
+          : {}),
         repositoryId: input.repositoryId?.trim() || null,
         requirementsDigest: input.requirementsDigest?.trim() || null,
         requirements: normalizeWorkRequirements(input.requirements ?? []),
@@ -734,6 +759,7 @@ export class WorkOrchestrationStore {
         "  requested_deployment_id TEXT,",
         "  repository_id TEXT,",
         "  workspace_mutation_authorization TEXT NOT NULL DEFAULT 'forbidden' CHECK(workspace_mutation_authorization IN ('allowed','forbidden')),",
+        '  workspace_mutation_authorization_snapshot_json TEXT NOT NULL DEFAULT \'{"explicit":false,"requested":null,"effective":"forbidden","deploymentId":null,"deploymentConfigVersion":null}\',',
         "  blocked_reason TEXT,",
         "  dag_runtime_policy_json TEXT,",
         "  lifecycle_policy_json TEXT,",
@@ -1150,6 +1176,14 @@ export class WorkOrchestrationStore {
     if (!workColumns.has("workspace_mutation_authorization")) {
       this.db.exec(
         "ALTER TABLE work_items ADD COLUMN workspace_mutation_authorization TEXT NOT NULL DEFAULT 'forbidden' CHECK(workspace_mutation_authorization IN ('allowed','forbidden'))",
+      );
+    }
+    if (!workColumns.has("workspace_mutation_authorization_snapshot_json")) {
+      this.db.exec(
+        'ALTER TABLE work_items ADD COLUMN workspace_mutation_authorization_snapshot_json TEXT NOT NULL DEFAULT \'{"explicit":false,"requested":null,"effective":"forbidden","deploymentId":null,"deploymentConfigVersion":null}\'',
+      );
+      this.db.exec(
+        "UPDATE work_items SET workspace_mutation_authorization_snapshot_json=json_object('explicit',1,'requested',workspace_mutation_authorization,'effective',workspace_mutation_authorization,'deploymentId',NULL,'deploymentConfigVersion',NULL)",
       );
     }
     if (!workColumns.has("current_requirement_revision")) {
@@ -2395,6 +2429,77 @@ export class WorkOrchestrationStore {
     return updated;
   }
 
+  freezeWorkspaceMutationAuthorization(
+    workItemId: string,
+    dispatch: {
+      deploymentId: string;
+      deploymentConfigVersion: number;
+      workspaceMutationAuthorization?: "allowed" | "forbidden";
+    },
+    now = Date.now(),
+  ): WorkItemRecord {
+    if (!Number.isSafeInteger(dispatch.deploymentConfigVersion) || dispatch.deploymentConfigVersion < 1)
+      throw new Error("INVALID_DISPATCH_BINDING");
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const current = this.getWorkInternal(workItemId);
+      const existing = current.workspaceMutationAuthorizationSnapshot;
+      if (existing.deploymentId !== null) {
+        if (
+          existing.deploymentId !== dispatch.deploymentId ||
+          existing.deploymentConfigVersion !== dispatch.deploymentConfigVersion
+        )
+          throw new Error("STALE_DEPLOYMENT_CONFIG");
+        this.db.exec("COMMIT");
+        return current;
+      }
+      if (existing.explicit && existing.requested === current.workspaceMutationAuthorization) {
+        this.db.exec("COMMIT");
+        return current;
+      }
+      const effective = existing.explicit
+        ? existing.requested!
+        : (dispatch.workspaceMutationAuthorization ?? "forbidden");
+      const pinDeployment = !existing.explicit;
+      const snapshot = {
+        explicit: existing.explicit,
+        requested: existing.requested,
+        effective,
+        deploymentId: pinDeployment ? dispatch.deploymentId : null,
+        deploymentConfigVersion: pinDeployment ? dispatch.deploymentConfigVersion : null,
+      };
+      const policyContextSeed = {
+        ...current.policyContextSeed,
+        executionConstraints: {
+          ...current.policyContextSeed.executionConstraints,
+          workspaceMutation: effective,
+          userWorkspaceMutationAuthorization: effective,
+        },
+      };
+      policyContextSeed.digest = workDagPolicyContextDigest(policyContextSeed);
+      const changed = this.db
+        .prepare(
+          "UPDATE work_items SET workspace_mutation_authorization=?,workspace_mutation_authorization_snapshot_json=?,policy_context_seed_json=?,updated_at=? WHERE work_item_id=? AND state_revision=? AND current_dag_revision=0 AND active_work_attempt_id IS NULL",
+        )
+        .run(
+          effective,
+          JSON.stringify(snapshot),
+          JSON.stringify(policyContextSeed),
+          now,
+          workItemId,
+          current.stateRevision,
+        );
+      if (changed.changes !== 1) throw new Error("WORK_AUTHORIZATION_ALREADY_CONSUMED");
+      this.db.exec("COMMIT");
+      return this.getWorkInternal(workItemId);
+    } catch (error) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {}
+      throw error;
+    }
+  }
+
   createOrReuseWork(input: WorkSubmission, now = Date.now()): WorkItemRecord {
     const principalId = requiredText(input.principalId, 200);
     const scope = requiredText(input.scope, 200);
@@ -2430,6 +2535,10 @@ export class WorkOrchestrationStore {
       dagRuntimePolicy,
     });
     const digest = requestDigest(input);
+    const sourceSlotFallbacks =
+      input.workspaceMutationAuthorization === undefined && sourceRequestSlot
+        ? legacySourceRequestSlotCandidates(sourceRequestSlot)
+        : [];
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -2437,7 +2546,10 @@ export class WorkOrchestrationStore {
         .prepare("SELECT * FROM work_items WHERE principal_id=? AND scope=? AND idempotency_key=?")
         .get(principalId, scope, idempotencyKey) as Row | undefined;
       if (existing) {
-        if (String(existing.request_digest) !== digest) throw new Error("WORK_IDEMPOTENCY_CONFLICT");
+        const storedDigest = String(existing.request_digest);
+        const legacyOmittedAuthorizationDigest =
+          input.workspaceMutationAuthorization === undefined && requestDigest(input, false) === storedDigest;
+        if (storedDigest !== digest && !legacyOmittedAuthorizationDigest) throw new Error("WORK_IDEMPOTENCY_CONFLICT");
         this.db.exec("COMMIT");
         return {
           ...this.fromWorkRow(existing),
@@ -2447,15 +2559,27 @@ export class WorkOrchestrationStore {
       }
 
       if (sourceScope && sourceRequestId && sourceRequestSlot) {
+        const slotPlaceholders = sourceSlotFallbacks.map(() => "?").join(",");
+        const slotPredicate = sourceSlotFallbacks.length
+          ? `source_request_slot=? OR source_request_slot IN (${slotPlaceholders})`
+          : "source_request_slot=?";
         const requestExisting = this.db
           .prepare(
             `SELECT * FROM work_items
              WHERE principal_id=? AND scope=? AND source_type=? AND source_scope=?
-               AND source_request_id=? AND source_request_slot=?
+               AND source_request_id=? AND (${slotPredicate})
                AND status NOT IN ('completed','failed','cancelled')
              ORDER BY created_at ASC, rowid ASC LIMIT 1`,
           )
-          .get(principalId, scope, sourceType, sourceScope, sourceRequestId, sourceRequestSlot) as Row | undefined;
+          .get(
+            principalId,
+            scope,
+            sourceType,
+            sourceScope,
+            sourceRequestId,
+            sourceRequestSlot,
+            ...sourceSlotFallbacks,
+          ) as Row | undefined;
         if (requestExisting) {
           this.db.exec("COMMIT");
           return {
@@ -2488,8 +2612,8 @@ export class WorkOrchestrationStore {
           [
             "INSERT INTO work_items(",
             "work_item_id,principal_id,scope,idempotency_key,request_digest,source_type,source_scope,source_ref,source_url,source_request_id,source_request_slot," +
-              "title,description,status,state_revision,orchestration_engine,orchestration_epoch,priority,requested_expert_id,requested_deployment_id,repository_id,workspace_mutation_authorization,dag_runtime_policy_json,lifecycle_policy_json,user_requirements_json,pinned_policy_obligations_json,policy_context_seed_json,created_at,updated_at",
-            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',1,'dynamic-dag',1,?,?,?,?,?,?,?,?,?,?,?,?)",
+              "title,description,status,state_revision,orchestration_engine,orchestration_epoch,priority,requested_expert_id,requested_deployment_id,repository_id,workspace_mutation_authorization,workspace_mutation_authorization_snapshot_json,dag_runtime_policy_json,lifecycle_policy_json,user_requirements_json,pinned_policy_obligations_json,policy_context_seed_json,created_at,updated_at",
+            ") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'queued',1,'dynamic-dag',1,?,?,?,?,?,?,?,?,?,?,?,?,?)",
           ].join(" "),
         )
         .run(
@@ -2511,6 +2635,13 @@ export class WorkOrchestrationStore {
           input.deploymentId?.trim() || null,
           input.repositoryId?.trim() || null,
           authorization,
+          JSON.stringify({
+            explicit: input.workspaceMutationAuthorization !== undefined,
+            requested: input.workspaceMutationAuthorization ?? null,
+            effective: authorization,
+            deploymentId: null,
+            deploymentConfigVersion: null,
+          }),
           JSON.stringify(dagRuntimePolicy),
           JSON.stringify(lifecyclePolicy),
           JSON.stringify(normalizeWorkRequirements(input.requirements ?? [])),
@@ -10927,6 +11058,25 @@ export class WorkOrchestrationStore {
       requestedDeploymentId: row.requested_deployment_id == null ? null : String(row.requested_deployment_id),
       repositoryId: row.repository_id == null ? null : String(row.repository_id),
       workspaceMutationAuthorization: row.workspace_mutation_authorization === "allowed" ? "allowed" : "forbidden",
+      workspaceMutationAuthorizationSnapshot: (() => {
+        try {
+          const snapshot = JSON.parse(
+            String(row.workspace_mutation_authorization_snapshot_json ?? "{}"),
+          ) as WorkItemRecord["workspaceMutationAuthorizationSnapshot"];
+          if (
+            (snapshot.effective === "allowed" || snapshot.effective === "forbidden") &&
+            (snapshot.requested === null || snapshot.requested === "allowed" || snapshot.requested === "forbidden")
+          )
+            return snapshot;
+        } catch {}
+        return {
+          explicit: true,
+          requested: row.workspace_mutation_authorization === "allowed" ? "allowed" : "forbidden",
+          effective: row.workspace_mutation_authorization === "allowed" ? "allowed" : "forbidden",
+          deploymentId: null,
+          deploymentConfigVersion: null,
+        };
+      })(),
       dagRuntimePolicy: parsePersistedWorkDagRuntimePolicy(row.dag_runtime_policy_json),
       lifecyclePolicy: parsePersistedWorkLifecyclePolicy(row.lifecycle_policy_json),
       userRequirements: normalizeWorkRequirements(

@@ -57,7 +57,7 @@ export interface GitLabIssuePublicProjectConfig {
   expertId: string;
   deploymentId?: string;
   repositoryId?: string;
-  workspaceMutationAuthorization: "allowed" | "forbidden";
+  workspaceMutationAuthorization?: "allowed" | "forbidden";
   credentialConfigured: boolean;
 }
 
@@ -122,8 +122,12 @@ function parseProject(value: unknown, env: NodeJS.ProcessEnv): Omit<GitLabIssueC
   const expertId = text(input.expertId, 200);
   const deploymentId = text(input.deploymentId, 200);
   const repositoryId = text(input.repositoryId, 200);
-  const workspaceMutationAuthorization = input.workspaceMutationAuthorization ?? "forbidden";
-  if (workspaceMutationAuthorization !== "allowed" && workspaceMutationAuthorization !== "forbidden") {
+  const workspaceMutationAuthorization = input.workspaceMutationAuthorization;
+  if (
+    workspaceMutationAuthorization !== undefined &&
+    workspaceMutationAuthorization !== "allowed" &&
+    workspaceMutationAuthorization !== "forbidden"
+  ) {
     throw new Error("GITLAB_ISSUE_MAPPING_INVALID");
   }
   if (!deploymentId || !repositoryId) throw new Error("repository_mapping_missing");
@@ -273,7 +277,9 @@ export function loadGitLabIssueIntegrationConfig(
           expertId: mapping.expertId,
           ...(mapping.deploymentId ? { deploymentId: mapping.deploymentId } : {}),
           ...(mapping.repositoryId ? { repositoryId: mapping.repositoryId } : {}),
-          workspaceMutationAuthorization: mapping.workspaceMutationAuthorization ?? "forbidden",
+          ...(mapping.workspaceMutationAuthorization === undefined
+            ? {}
+            : { workspaceMutationAuthorization: mapping.workspaceMutationAuthorization }),
           credentialConfigured: Boolean(apiToken),
         })),
         warnings: unique,

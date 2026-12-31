@@ -559,13 +559,15 @@ function workSourceRequestSlot(
         repositoryId ?? null,
         deploymentId ?? null,
         requirementsDigest ?? null,
-        workspaceMutationAuthorization ?? "forbidden",
+        workspaceMutationAuthorization ?? "inherit",
+        workspaceMutationAuthorization !== undefined,
       ])
     : JSON.stringify([
         "auto",
         expertId ?? null,
         requirementsDigest ?? null,
-        workspaceMutationAuthorization ?? "forbidden",
+        workspaceMutationAuthorization ?? "inherit",
+        workspaceMutationAuthorization !== undefined,
       ]);
 }
 export function createSkillHubMcpHandler(appService: SkillHubApplicationService, expertRuntime?: McpExpertRuntime) {
@@ -1966,7 +1968,7 @@ export function createSkillHubMcpHandler(appService: SkillHubApplicationService,
                 .enum(["allowed", "forbidden"])
                 .optional()
                 .describe(
-                  "Explicit user authorization for repository/workspace changes. Omit or set forbidden unless the user clearly authorizes modifications; Planner node intent cannot grant this permission.",
+                  "Task-level authorization for repository/workspace changes. Explicit allowed or forbidden overrides the selected Deployment's task authorization default; if omitted, the Deployment default applies, falling back to forbidden. Set forbidden when the user requires read-only work. This authorization cannot override a read-only runtime profile; Planner node intent cannot grant permission.",
                 ),
               idempotencyKey: z.string().trim().min(1).max(200),
               routingMode: z

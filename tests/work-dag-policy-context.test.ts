@@ -24,6 +24,495 @@ function persistedPolicyContext(workStore: WorkOrchestrationStore, workItemId: s
   return workStore.getRequirementSnapshot(workItemId, work.currentRequirementRevision).policyContext ?? null;
 }
 
+test("policy routing freezes omitted authorization and honors read-only deployments for read-only work", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-auth-freeze-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const store = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    experts.putDeployment({
+      id: "allowed-default",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-workspace-write",
+      workspaceMutationAuthorization: "allowed",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "inherit-default",
+      sourceType: "mcp",
+      title: "Change",
+      description: "change source",
+      expertId: "dev",
+      repositoryId: "repo",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const resolver = new WorkDagPolicyContextResolver(store, new ExpertDispatchService(experts, tasks), experts, tasks);
+    const context = resolver.resolve(
+      store.getWorkInternal(work.workItemId),
+      persistedPolicyContext(store, work.workItemId),
+    );
+    assert.equal(context.executionConstraints?.workspaceMutation, "allowed");
+    assert.equal(store.getWorkInternal(work.workItemId).workspaceMutationAuthorization, "allowed");
+    assert.equal(
+      store.getWorkInternal(work.workItemId).workspaceMutationAuthorizationSnapshot?.deploymentId,
+      "allowed-default",
+    );
+    const readOnlyWork = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "inherit-readonly",
+      sourceType: "mcp",
+      title: "Inspect",
+      description: "inspect source",
+      expertId: "dev",
+      repositoryId: "repo",
+      deploymentId: "readonly-default",
+    });
+    experts.putDeployment({
+      id: "readonly-default",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      workspaceMutationAuthorization: "forbidden",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    store.ensureRequirementSnapshot(readOnlyWork.workItemId);
+    const readOnlyContext = resolver.resolve(
+      store.getWorkInternal(readOnlyWork.workItemId),
+      persistedPolicyContext(store, readOnlyWork.workItemId),
+    );
+    assert.equal(readOnlyContext.routingIssue, undefined);
+    assert.equal(readOnlyContext.executionConstraints?.workspaceMutation, "forbidden");
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit authorization takes precedence while readonly runtime remains a hard cap", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-auth-explicit-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const store = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    experts.putDeployment({
+      id: "readonly",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      workspaceMutationAuthorization: "allowed",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "explicit-allow",
+      sourceType: "mcp",
+      title: "Change",
+      description: "change source",
+      expertId: "dev",
+      repositoryId: "repo",
+      workspaceMutationAuthorization: "allowed",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const context = new WorkDagPolicyContextResolver(
+      store,
+      new ExpertDispatchService(experts, tasks),
+      experts,
+      tasks,
+    ).resolve(store.getWorkInternal(work.workItemId), persistedPolicyContext(store, work.workItemId));
+    assert.equal(context.routingIssue, "RUNTIME_PROFILE_UNAVAILABLE");
+    assert.equal(store.getWorkInternal(work.workItemId).workspaceMutationAuthorizationSnapshot.deploymentId, null);
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("explicit forbidden authorization overrides an allowed deployment default", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-auth-forbidden-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const store = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    experts.putDeployment({
+      id: "write-default",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-workspace-write",
+      workspaceMutationAuthorization: "allowed",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "explicit-forbid",
+      sourceType: "mcp",
+      title: "Inspect",
+      description: "inspect source",
+      expertId: "dev",
+      repositoryId: "repo",
+      workspaceMutationAuthorization: "forbidden",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const context = new WorkDagPolicyContextResolver(
+      store,
+      new ExpertDispatchService(experts, tasks),
+      experts,
+      tasks,
+    ).resolve(store.getWorkInternal(work.workItemId), persistedPolicyContext(store, work.workItemId));
+    assert.equal(context.routingIssue, undefined);
+    assert.equal(context.executionConstraints?.workspaceMutation, "forbidden");
+    assert.equal(store.getWorkInternal(work.workItemId).workspaceMutationAuthorizationSnapshot.explicit, true);
+    assert.equal(store.getWorkInternal(work.workItemId).workspaceMutationAuthorizationSnapshot.deploymentId, null);
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("omitted authorization freezes allowed from a readonly deployment without a runtime mismatch", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-auth-readonly-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const store = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    experts.putDeployment({
+      id: "readonly-allowed",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      workspaceMutationAuthorization: "allowed",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "readonly-allowed-default",
+      sourceType: "mcp",
+      title: "Change",
+      description: "change source",
+      expertId: "dev",
+      repositoryId: "repo",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const context = new WorkDagPolicyContextResolver(
+      store,
+      new ExpertDispatchService(experts, tasks),
+      experts,
+      tasks,
+    ).resolve(store.getWorkInternal(work.workItemId), persistedPolicyContext(store, work.workItemId));
+    const frozen = store.getWorkInternal(work.workItemId);
+    assert.equal(context.routingIssue, undefined);
+    assert.equal(context.executionConstraints?.workspaceMutation, "allowed");
+    assert.equal(frozen.workspaceMutationAuthorizationSnapshot.deploymentId, "readonly-allowed");
+    assert.equal(frozen.workspaceMutationAuthorizationSnapshot.effective, "allowed");
+    assert.throws(
+      () =>
+        new ExpertDispatchService(experts, tasks).resolve({
+          principalId: frozen.principalId,
+          scope: frozen.scope,
+          problem: "mutate the repository",
+          expertId: frozen.requestedExpertId ?? "dev",
+          deploymentId: frozen.workspaceMutationAuthorizationSnapshot.deploymentId!,
+          repositoryId: frozen.repositoryId ?? "repo",
+          selectionMode: "explicit",
+          requiredWorkspaceAccess: "read-write",
+        }),
+      /RUNTIME_PROFILE_MISMATCH/,
+    );
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("omitted authorization freezes forbidden when the selected deployment default is unset", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-auth-unset-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const store = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    experts.putDeployment({
+      id: "unset-default",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "unset-default",
+      sourceType: "mcp",
+      title: "Inspect",
+      description: "inspect source",
+      expertId: "dev",
+      repositoryId: "repo",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const context = new WorkDagPolicyContextResolver(
+      store,
+      new ExpertDispatchService(experts, tasks),
+      experts,
+      tasks,
+    ).resolve(store.getWorkInternal(work.workItemId), persistedPolicyContext(store, work.workItemId));
+    const frozen = store.getWorkInternal(work.workItemId);
+    assert.equal(context.routingIssue, undefined);
+    assert.equal(context.executionConstraints?.workspaceMutation, "forbidden");
+    assert.equal(frozen.workspaceMutationAuthorizationSnapshot.deploymentId, "unset-default");
+    assert.equal(frozen.workspaceMutationAuthorizationSnapshot.effective, "forbidden");
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("omitted authorization prefers read-only among same-backend candidates and freezes selection", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-auth-auto-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const store = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    const repository = [{ id: "repo", url: "https://example.test/repo", branch: "main" }];
+    experts.putDeployment({
+      id: "ota-default",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: repository,
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      workspaceMutationAuthorization: "forbidden",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    experts.putDeployment({
+      id: "ota-agent-write",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: repository,
+      principals: ["alice"],
+      runtimeProfile: "codex-workspace-write",
+      workspaceMutationAuthorization: "allowed",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    });
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "omitted-auto-backend",
+      sourceType: "mcp",
+      sourceScope: "claude-cli/session-1",
+      sourceRef: "request-1",
+      title: "Inspect",
+      description: "inspect source",
+      expertId: "dev",
+      repositoryId: "repo",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const resolver = new WorkDagPolicyContextResolver(store, new ExpertDispatchService(experts, tasks), experts, tasks);
+    const context = resolver.resolve(
+      store.getWorkInternal(work.workItemId),
+      persistedPolicyContext(store, work.workItemId),
+    );
+    const frozen = store.getWorkInternal(work.workItemId);
+    assert.equal(context.routingIssue, undefined);
+    assert.equal(context.deployment?.deploymentId, "ota-default");
+    assert.equal(context.executionConstraints?.workspaceMutation, "forbidden");
+    assert.equal(frozen.workspaceMutationAuthorizationSnapshot.deploymentId, "ota-default");
+    assert.equal(frozen.workspaceMutationAuthorizationSnapshot.effective, "forbidden");
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("frozen omitted authorization rejects deployment config changes", () => {
+  const dir = mkdtempSync(join(tmpdir(), "dag-policy-auth-stale-"));
+  const file = join(dir, "runtime.db");
+  const experts = new ExpertStore(file);
+  const tasks = new ExpertTaskStore(file);
+  const store = new WorkOrchestrationStore(file);
+  try {
+    experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
+    const deployment = {
+      id: "frozen-default",
+      expertId: "dev",
+      repositoryIds: ["repo"],
+      repositories: [{ id: "repo", url: "https://example.test/repo", branch: "main" }],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      workspaceMutationAuthorization: "forbidden" as const,
+      active: true,
+      executor: {
+        backend: "codex" as const,
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses" as const,
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+    };
+    experts.putDeployment(deployment);
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "frozen-default-config",
+      sourceType: "mcp",
+      title: "Inspect",
+      description: "inspect source",
+      expertId: "dev",
+      repositoryId: "repo",
+    });
+    store.ensureRequirementSnapshot(work.workItemId);
+    const resolver = new WorkDagPolicyContextResolver(store, new ExpertDispatchService(experts, tasks), experts, tasks);
+    const first = resolver.resolve(
+      store.getWorkInternal(work.workItemId),
+      persistedPolicyContext(store, work.workItemId),
+    );
+    assert.equal(first.routingIssue, undefined);
+    assert.equal(
+      store.getWorkInternal(work.workItemId).workspaceMutationAuthorizationSnapshot.deploymentConfigVersion,
+      1,
+    );
+    experts.putDeployment({
+      ...deployment,
+      runtimeProfile: "codex-workspace-write",
+      workspaceMutationAuthorization: "allowed",
+    });
+    const stale = resolver.resolve(
+      store.getWorkInternal(work.workItemId),
+      persistedPolicyContext(store, work.workItemId),
+    );
+    assert.equal(stale.routingIssue, "STALE_DEPLOYMENT_CONFIG");
+    assert.equal(store.getWorkInternal(work.workItemId).workspaceMutationAuthorization, "forbidden");
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("generic policy context identity excludes Workflow catalog ids and fields", () => {
   const first = genericDagPolicyContext();
   const second = genericDagPolicyContext({ usage: { replansUsed: 2, reworksUsed: 1, continuationTurns: 3 } });
@@ -41,21 +530,83 @@ test("multi-repository policy context includes verification steps from both auth
   const store = new WorkOrchestrationStore(file);
   try {
     experts.putDefinition({ id: "dev", displayName: "Dev", capabilities: ["dev"], keywords: [], active: true });
-    experts.putDeployment({ id: "multi", expertId: "dev", repositoryIds: ["a", "b"], repositories: [
-      { id: "a", url: "https://example.test/a", branch: "main", verificationPolicy: { version: 1, required: [{ id: "build-a", type: "command", argv: ["build-a"], timeoutMs: 1000, evidenceType: "build" }] } },
-      { id: "b", url: "https://example.test/b", branch: "main", verificationPolicy: { version: 1, required: [{ id: "test-b", type: "command", argv: ["test-b"], timeoutMs: 1000, evidenceType: "unit_test" }] } },
-    ], principals: ["alice"], runtimeProfile: "codex-readonly", active: true,
-      executor: { backend: "codex", modelConfig: { providerId: "router", model: "test", baseUrl: "https://example.test/v1", wireApi: "responses", allowedEnvNames: ["OPENAI_API_KEY"] } },
-      workspaceRepositories: [{ repositoryId: "a", repositoryPath: ".", editablePaths: ["src"] }, { repositoryId: "b", repositoryPath: "b", editablePaths: ["src"] }],
+    experts.putDeployment({
+      id: "multi",
+      expertId: "dev",
+      repositoryIds: ["a", "b"],
+      repositories: [
+        {
+          id: "a",
+          url: "https://example.test/a",
+          branch: "main",
+          verificationPolicy: {
+            version: 1,
+            required: [{ id: "build-a", type: "command", argv: ["build-a"], timeoutMs: 1000, evidenceType: "build" }],
+          },
+        },
+        {
+          id: "b",
+          url: "https://example.test/b",
+          branch: "main",
+          verificationPolicy: {
+            version: 1,
+            required: [{ id: "test-b", type: "command", argv: ["test-b"], timeoutMs: 1000, evidenceType: "unit_test" }],
+          },
+        },
+      ],
+      principals: ["alice"],
+      runtimeProfile: "codex-readonly",
+      active: true,
+      executor: {
+        backend: "codex",
+        modelConfig: {
+          providerId: "router",
+          model: "test",
+          baseUrl: "https://example.test/v1",
+          wireApi: "responses",
+          allowedEnvNames: ["OPENAI_API_KEY"],
+        },
+      },
+      workspaceRepositories: [
+        { repositoryId: "a", repositoryPath: ".", editablePaths: ["src"] },
+        { repositoryId: "b", repositoryPath: "b", editablePaths: ["src"] },
+      ],
     });
-    const work = store.createOrReuseWork({ principalId: "alice", scope: "team", idempotencyKey: "multi-policy", sourceType: "mcp", title: "Inspect", description: "Inspect", expertId: "dev", repositoryId: "a", deploymentId: "multi", workspaceMutationAuthorization: "forbidden" });
-    const context = new WorkDagPolicyContextResolver(store, new ExpertDispatchService(experts, tasks), experts, tasks).resolve(work, persistedPolicyContext(store, work.workItemId));
+    const work = store.createOrReuseWork({
+      principalId: "alice",
+      scope: "team",
+      idempotencyKey: "multi-policy",
+      sourceType: "mcp",
+      title: "Inspect",
+      description: "Inspect",
+      expertId: "dev",
+      repositoryId: "a",
+      deploymentId: "multi",
+      workspaceMutationAuthorization: "forbidden",
+    });
+    const context = new WorkDagPolicyContextResolver(
+      store,
+      new ExpertDispatchService(experts, tasks),
+      experts,
+      tasks,
+    ).resolve(work, persistedPolicyContext(store, work.workItemId));
     assert.equal(context.routingIssue, undefined);
     assert.deepEqual(context.repository?.verificationSteps?.map((step) => step.id).sort(), ["build-a", "test-b"]);
-    assert.deepEqual(context.resourcePolicies?.["repo:a"]?.repository?.verificationSteps?.map((step) => step.id), ["build-a"]);
-    assert.deepEqual(context.resourcePolicies?.["repo:b"]?.repository?.verificationSteps?.map((step) => step.id), ["test-b"]);
+    assert.deepEqual(
+      context.resourcePolicies?.["repo:a"]?.repository?.verificationSteps?.map((step) => step.id),
+      ["build-a"],
+    );
+    assert.deepEqual(
+      context.resourcePolicies?.["repo:b"]?.repository?.verificationSteps?.map((step) => step.id),
+      ["test-b"],
+    );
     assert.deepEqual(context.verificationSteps?.map((step) => step.id).sort(), ["build-a", "test-b"]);
-  } finally { store.close(); tasks.close(); experts.close(); rmSync(dir, { recursive: true, force: true }); }
+  } finally {
+    store.close();
+    tasks.close();
+    experts.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("policy context is derived from pinned deployment and repository capabilities", () => {

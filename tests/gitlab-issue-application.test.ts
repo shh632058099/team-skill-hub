@@ -65,6 +65,13 @@ test("loads multiple project mappings from Hub config and exposes only redacted 
   assert.equal(encoded.includes("GITLAB_TOKEN"), false);
 });
 
+test("preserves unset workspace authorization in private and public project mappings", () => {
+  const config = loadConfig(envFor([{ ...mapping(42), workspaceMutationAuthorization: undefined }]));
+  assert.equal(config.enabled, true);
+  assert.equal(config.projects[0]?.mapping.workspaceMutationAuthorization, undefined);
+  assert.equal("workspaceMutationAuthorization" in (config.toPublicConfig().projects[0] ?? {}), false);
+});
+
 test("disables integration for missing credentials and rejects duplicate or malformed mappings", () => {
   const missing = loadConfig({
     GITLAB_WEBHOOK_TOKEN: "repository-webhook-token",
