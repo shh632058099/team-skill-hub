@@ -22,6 +22,46 @@ test("JSONL fails closed on malformed, oversized lines and overall limits", () =
   assert.throws(() => new JsonlReader(() => {}).push(Buffer.from('"not an object"\n')), /EXPERT_INVALID_STREAM_EVENT/);
 });
 
+test("JSONL ignoreInvalidLines skips non-JSON noise (e.g. envSetupCommand/bitbake) while preserving limits and fail-closed result collection", () => {
+  const collector = new StreamResultCollector("claude");
+  const skipped: string[] = [];
+  const reader = new JsonlReader((event) => collector.accept(event), 256 * 1024, 64 * 1024 * 1024, {
+    ignoreInvalidLines: true,
+    onInvalidLine: (line) => skipped.push(line),
+  });
+  reader.push(
+    Buffer.from(
+      [
+        "You can now run 'bitbake core-image-minimal'",
+        '{"type":"system","subtype":"init","session_id":"sess-yocto-1"}',
+        "WARNING: Host distribution load high; bitbake server busy",
+        '"primitive-json-line"',
+        "[1, 2, 3]",
+        '{"type":"result","is_error":false,"subtype":"success","result":"BUILD_OK"}',
+      ].join("\n") + "\n",
+    ),
+  );
+  reader.finish();
+  assert.equal(collector.result(), "BUILD_OK");
+  assert.equal(collector.sessionId(), "sess-yocto-1");
+  assert.equal(skipped.length, 4);
+
+  // Still enforces line/total size bounds even when ignoreInvalidLines is enabled
+  assert.throws(
+    () => new JsonlReader(() => {}, 8, 1024, { ignoreInvalidLines: true }).push(Buffer.from("too-long-noise\n")),
+    /EXPERT_STREAM_LINE_LIMIT/,
+  );
+
+  // Still fails closed if stream contains only noise and no valid result event
+  const emptyCollector = new StreamResultCollector("claude");
+  const noiseOnly = new JsonlReader((event) => emptyCollector.accept(event), undefined, undefined, {
+    ignoreInvalidLines: true,
+  });
+  noiseOnly.push(Buffer.from("only noise\nanother warning\n"));
+  noiseOnly.finish();
+  assert.throws(() => emptyCollector.result(), /CLAUDE_RESULT_MISSING/);
+});
+
 test("Claude activity exposes bounded visible model text without tool arguments or thinking blocks", () => {
   const raw = {
     type: "assistant",

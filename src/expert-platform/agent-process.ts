@@ -168,22 +168,27 @@ export async function runAgentProcess(options: AgentProcessOptions): Promise<str
     let structuredDiagnostic: ExecutorFailureDiagnostic | undefined;
     const collector = options.streamingBackend ? new StreamResultCollector(options.streamingBackend) : undefined;
     const reader = collector
-      ? new JsonlReader((event) => {
-          collector.accept(event);
-          if (!structuredErrorCode) {
-            structuredErrorCode = classifyModelFailureEvent(event) ?? undefined;
-            if (structuredErrorCode) {
-              structuredDiagnostic = modelFailureDiagnostic(event, options.streamingBackend!, structuredErrorCode);
+      ? new JsonlReader(
+          (event) => {
+            collector.accept(event);
+            if (!structuredErrorCode) {
+              structuredErrorCode = classifyModelFailureEvent(event) ?? undefined;
+              if (structuredErrorCode) {
+                structuredDiagnostic = modelFailureDiagnostic(event, options.streamingBackend!, structuredErrorCode);
+              }
             }
-          }
-          for (const activity of mapExecutionActivity(options.streamingBackend!, event)) {
-            try {
-              options.onActivity?.(activity);
-            } catch {
-              /* Observability cannot disrupt execution. */
+            for (const activity of mapExecutionActivity(options.streamingBackend!, event)) {
+              try {
+                options.onActivity?.(activity);
+              } catch {
+                /* Observability cannot disrupt execution. */
+              }
             }
-          }
-        })
+          },
+          undefined,
+          undefined,
+          { ignoreInvalidLines: true },
+        )
       : undefined;
     let bytes = 0;
     let stderrOutput = "";

@@ -1,15 +1,27 @@
 import { StringDecoder } from "node:string_decoder";
 
+export interface JsonlReaderOptions {
+  /** Skip non-JSON or non-object stdout lines (e.g. envSetupCommand banners or bitbake noise) instead of throwing. */
+  ignoreInvalidLines?: boolean;
+  onInvalidLine?: (line: string) => void;
+}
+
 /** Incremental, bounded UTF-8 JSONL reader. Never buffers the full model stream. */
 export class JsonlReader {
   private decoder = new StringDecoder("utf8");
   private pending = "";
   private totalBytes = 0;
+  private readonly ignoreInvalidLines: boolean;
+  private readonly onInvalidLine?: (line: string) => void;
   constructor(
     private readonly onEvent: (event: unknown) => void,
     private readonly maxLineBytes = 256 * 1024,
     private readonly maxTotalBytes = 64 * 1024 * 1024,
-  ) {}
+    options?: JsonlReaderOptions,
+  ) {
+    this.ignoreInvalidLines = options?.ignoreInvalidLines === true;
+    this.onInvalidLine = options?.onInvalidLine;
+  }
 
   push(chunk: Buffer): void {
     this.totalBytes += chunk.length;
@@ -37,9 +49,19 @@ export class JsonlReader {
     try {
       event = JSON.parse(line);
     } catch {
+      if (this.ignoreInvalidLines) {
+        this.onInvalidLine?.(line);
+        return;
+      }
       throw new Error("EXPERT_INVALID_STREAM_EVENT");
     }
-    if (!event || typeof event !== "object" || Array.isArray(event)) throw new Error("EXPERT_INVALID_STREAM_EVENT");
+    if (!event || typeof event !== "object" || Array.isArray(event)) {
+      if (this.ignoreInvalidLines) {
+        this.onInvalidLine?.(line);
+        return;
+      }
+      throw new Error("EXPERT_INVALID_STREAM_EVENT");
+    }
     this.onEvent(event);
   }
 }

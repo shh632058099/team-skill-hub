@@ -2179,24 +2179,29 @@ os.symlink(tgt,os.fsencode(p))`;
                 let sequence = 0;
                 let structuredErrorCode: string | undefined;
                 const pendingActivities: Promise<void>[] = [];
-                const reader = new JsonlReader((event) => {
-                  collector.accept(event);
-                  if (!structuredErrorCode) {
-                    structuredErrorCode = classifyModelFailureEvent(event) ?? undefined;
-                  }
-                  for (const activity of mapExecutionActivity("claude", event)) {
-                    const seq = ++sequence;
-                    const p = onActivity(
-                      claim,
-                      activity.kind,
-                      seq,
-                      activity.tool,
-                      activity.count,
-                      activity.details,
-                    ).catch(() => {});
-                    pendingActivities.push(p);
-                  }
-                });
+                const reader = new JsonlReader(
+                  (event) => {
+                    collector.accept(event);
+                    if (!structuredErrorCode) {
+                      structuredErrorCode = classifyModelFailureEvent(event) ?? undefined;
+                    }
+                    for (const activity of mapExecutionActivity("claude", event)) {
+                      const seq = ++sequence;
+                      const p = onActivity(
+                        claim,
+                        activity.kind,
+                        seq,
+                        activity.tool,
+                        activity.count,
+                        activity.details,
+                      ).catch(() => {});
+                      pendingActivities.push(p);
+                    }
+                  },
+                  undefined,
+                  undefined,
+                  { ignoreInvalidLines: true },
+                );
                 let streamParseError: unknown;
                 const execRes = await sshExecutor.exec(binding, {
                   cwd: base.workspacePath,
