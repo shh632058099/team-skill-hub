@@ -1440,9 +1440,30 @@ export class WorkOrchestrator {
         }
         let frozenBatch = this.deliveryBatches?.get(attempt.workAttemptId) ?? null;
         if (!frozenBatch && this.deliveryBatches && target.repositoryId) {
+          const dagContext = work.orchestrationEngine === "dynamic-dag" ? this.workStore.getDagContext(workItemId) : null;
+          const nonStaleReviewFacts = (dagContext?.factRecords ?? []).filter(
+            (fact) =>
+              !fact.stale &&
+              fact.key === "review.accepted" &&
+              fact.value === true &&
+              (fact.subject === null || fact.subject === subjectRevision),
+          );
+          const reviewedResources = new Set(
+            nonStaleReviewFacts.map((fact) => fact.resource ?? dagContext?.primaryResource ?? "workspace"),
+          );
+          const primaryRes = dagContext?.primaryResource ?? "workspace";
+          const changedRepoIds = multiRepoAuth.repositories
+            .filter((entry) => allReviewedChangedPaths.some((p) => repoOwnsChangedPath(entry.repositoryPath, p)))
+            .map((entry) => entry.repository.id);
           const reviewedDag =
             work.orchestrationEngine === "dynamic-dag" &&
-            this.workStore.getDagContext(workItemId).facts["review.accepted"] === true;
+            (dagContext?.facts["review.accepted"] === true ||
+              (changedRepoIds.length > 0 &&
+                changedRepoIds.every(
+                  (repoId) =>
+                    reviewedResources.has(`repo:${repoId}`) ||
+                    (repoId === multiRepoAuth.repositories[0]?.repository.id && reviewedResources.has(primaryRes)),
+                )));
           const reviewedLegacy = this.workStore
             .listReviewDecisions(workItemId)
             .some((r) => r.decision === "accepted" && r.subjectRevision === subjectRevision);

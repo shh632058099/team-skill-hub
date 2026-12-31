@@ -743,7 +743,7 @@ export function validateDagProposal(
 
   for (const publication of graph.nodes.filter((node) => node.kind === "publication")) {
     const upstream = ancestors(graph, publication.id);
-    if (requiresReview && ![...reviewIds].some((id) => upstream.has(id))) {
+    if (requiresReview && (reviewIds.size === 0 || ![...reviewIds].every((id) => upstream.has(id)))) {
       codes.add("PLAN_PUBLICATION_WITHOUT_REVIEW");
     }
     if (publication.capability === "push" && ![...prepareIds].some((id) => upstream.has(id))) {

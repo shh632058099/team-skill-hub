@@ -225,3 +225,69 @@ test("WorkDagSeedPlanner excludes unchanged repositories when workspace.changed_
   );
   assert.deepEqual([...deliveryResources].sort(), ["repo:mr-e2e-demo-app", "repo:mr-e2e-demo-bsp"]);
 });
+
+test("validateDagProposal rejects multi-repo prepare node that does not depend on all review nodes", async () => {
+  const subject = `workspace:${"d".repeat(64)}`;
+  const ctx = multiRepoPlannerContext(subject);
+  ctx.runtime = {
+    ...ctx.runtime,
+    facts: { ...ctx.runtime.facts, "workspace.changed_repositories": "mr-e2e-demo-app,mr-e2e-demo-bsp" },
+  };
+  const planner = new WorkDagSeedPlanner();
+  const baseGraph = await planner.propose(ctx, "replan");
+  const baseReview = baseGraph.nodes.find((n) => n.kind === "review")!;
+  assert.ok(baseReview);
+
+  // Split into two parallel per-repo review nodes where prepare-bsp only depends on review-bsp
+  const reviewApp = { ...baseReview, id: "review-app", resource: "workspace" };
+  const reviewBsp = { ...baseReview, id: "review-bsp", resource: "repo:mr-e2e-demo-bsp" };
+  const nonReviewNodes = baseGraph.nodes.filter((n) => n.id !== baseReview.id);
+  const incomingToReview = baseGraph.edges.filter((e) => e.to === baseReview.id);
+  const otherEdges = baseGraph.edges.filter((e) => e.from !== baseReview.id && e.to !== baseReview.id);
+  const prepares = nonReviewNodes.filter((n) => n.kind === "publication" && n.capability === "prepare");
+  const prepApp = prepares.find((n) => n.resource === "repo:mr-e2e-demo-app")!;
+  const prepBsp = prepares.find((n) => n.resource === "repo:mr-e2e-demo-bsp")!;
+
+  const partialBarrierGraph = {
+    ...baseGraph,
+    nodes: [...nonReviewNodes, reviewApp, reviewBsp],
+    edges: [
+      ...otherEdges,
+      ...incomingToReview.map((e) => ({ from: e.from, to: reviewApp.id })),
+      ...incomingToReview.map((e) => ({ from: e.from, to: reviewBsp.id })),
+      { from: reviewApp.id, to: prepApp.id },
+      { from: reviewBsp.id, to: prepBsp.id },
+    ],
+  };
+
+  const invalidResult = validateDagProposal(partialBarrierGraph, ctx.obligations, {
+    runtime: ctx.runtime,
+    executions: [],
+    policyContext: ctx.policyContext,
+    outstandingOnly: true,
+    reasonCode: "replan",
+  });
+  assert.equal(invalidResult.accepted, false);
+  assert.ok(
+    invalidResult.codes.includes("PLAN_PUBLICATION_WITHOUT_REVIEW"),
+    `Expected PLAN_PUBLICATION_WITHOUT_REVIEW, got: ${JSON.stringify(invalidResult.codes)}`,
+  );
+
+  // Connecting ALL review nodes to ALL prepare nodes satisfies the joint review barrier.
+  const fullBarrierGraph = {
+    ...partialBarrierGraph,
+    edges: [
+      ...partialBarrierGraph.edges,
+      { from: reviewApp.id, to: prepBsp.id },
+      { from: reviewBsp.id, to: prepApp.id },
+    ],
+  };
+  const validResult = validateDagProposal(fullBarrierGraph, ctx.obligations, {
+    runtime: ctx.runtime,
+    executions: [],
+    policyContext: ctx.policyContext,
+    outstandingOnly: true,
+    reasonCode: "replan",
+  });
+  assert.equal(validResult.accepted, true, `Expected full barrier DAG valid, got: ${JSON.stringify(validResult)}`);
+});
