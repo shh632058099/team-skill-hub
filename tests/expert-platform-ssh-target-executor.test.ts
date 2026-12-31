@@ -612,3 +612,42 @@ test("SshTargetExecutor cancelRemoteRun refuses mismatched process start time (s
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("SshTargetExecutor.exec forwards cwd to transport.exec so envSetupCommand runs in workspace directory", async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "ssh-exec-cwd-"));
+  const state = path.join(root, "state");
+  try {
+    execFileSync("mkdir", ["-p", state]);
+    let capturedReq: TransportExecRequest | undefined;
+    const mock: RemoteCommandTransport = {
+      async exec(request) {
+        capturedReq = request;
+        return { exitCode: 0, stdout: "ok\n", stderr: "", durationMs: 1, timedOut: false, cancelled: false };
+      },
+      async writeSecretFile() {},
+      async removeFile() {},
+    };
+    const target = makeTarget(root, state, { envSetupCommand: "source ./envsetup.sh" });
+    const executor = new SshTargetExecutor({ target, transport: mock });
+    await executor.exec(makeBinding(target, "ws-cwd"), {
+      cwd: root,
+      argv: ["echo", "hello"],
+      timeoutMs: 5000,
+    });
+    assert.ok(capturedReq, "transport.exec should be called");
+    assert.equal(capturedReq.cwd, root);
+    assert.equal(capturedReq.envSetupCommand, "source ./envsetup.sh");
+
+    const remoteShell = buildRemoteShellCommand({
+      cwd: capturedReq.cwd,
+      argv: capturedReq.argv,
+      env: capturedReq.env,
+      envSetupCommand: capturedReq.envSetupCommand,
+    });
+    const cdIdx = remoteShell.indexOf("cd ");
+    const setupIdx = remoteShell.indexOf("source ./envsetup.sh");
+    assert.ok(cdIdx > 0 && setupIdx > cdIdx, `Expected cd before envSetupCommand, got: ${remoteShell}`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

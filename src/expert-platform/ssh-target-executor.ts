@@ -461,6 +461,7 @@ export class SshTargetExecutor implements ExecutionBackend {
       `mkdir -p ${shellQuote(lockDir)} && exec flock -x ${shellQuote(lock)} setsid bash -c ${shellQuote(sessionScript)}`,
     ];
     const res = await this.transport.exec({
+      cwd: req.cwd,
       argv: wrappedArgv,
       env: req.env,
       envSetupCommand: req.envSetupCommand ?? this.target.envSetupCommand,
