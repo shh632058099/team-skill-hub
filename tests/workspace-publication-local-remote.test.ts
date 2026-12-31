@@ -100,6 +100,50 @@ test("pushGitPublication supports authorized non-origin remote (local) and block
       allowedPushRemote: "local",
     });
     assert.equal(retried.status, "already_pushed");
+
+    // Auto-resolution when allowedPushRemote is omitted or "auto"
+    const autoBranch = "skillhub/demo-auto";
+    git(workDir, ["update-ref", `refs/heads/${autoBranch}`, commitSha]);
+    const autoPushed = await pushGitPublication({
+      workspacePath: workDir,
+      repositoryUrl: bareDir,
+      branchName: autoBranch,
+      branchPrefix: "skillhub/",
+      defaultBranch: "main",
+      protectedBranches: ["main"],
+      commitSha,
+    });
+    assert.equal(autoPushed.status, "pushed");
+    assert.equal(git(bareDir, ["rev-parse", `refs/heads/${autoBranch}`]), commitSha);
+
+    const autoExplicit = await pushGitPublication({
+      workspacePath: workDir,
+      repositoryUrl: bareDir,
+      branchName: autoBranch,
+      branchPrefix: "skillhub/",
+      defaultBranch: "main",
+      protectedBranches: ["main"],
+      commitSha,
+      allowedPushRemote: "auto",
+    });
+    assert.equal(autoExplicit.status, "already_pushed");
+
+    // Ambiguous remotes pointing to the same authorized URL must fail closed
+    git(workDir, ["remote", "add", "mirror", bareDir]);
+    await assert.rejects(
+      () =>
+        pushGitPublication({
+          workspacePath: workDir,
+          repositoryUrl: bareDir,
+          branchName: autoBranch,
+          branchPrefix: "skillhub/",
+          defaultBranch: "main",
+          protectedBranches: ["main"],
+          commitSha,
+          allowedPushRemote: "auto",
+        }),
+      /PUBLICATION_REPOSITORY_MISMATCH/,
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

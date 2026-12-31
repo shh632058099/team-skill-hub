@@ -45,7 +45,7 @@ export interface RepositoryPublicationPolicy {
   permissions: Array<"prepare-commit" | "push-work-branch" | "create-change-request">;
   branchPrefix: string;
   protectedBranches: string[];
-  allowedPushRemote: string;
+  allowedPushRemote?: string;
   credentialRef?: string;
   allowForcePush: false;
   allowDeleteRef: false;
@@ -403,9 +403,10 @@ export class ExpertStore {
     )
       return false;
     if (
-      typeof policy.allowedPushRemote !== "string" ||
-      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(policy.allowedPushRemote) ||
-      policy.allowedPushRemote.includes("..") ||
+      (policy.allowedPushRemote !== undefined &&
+        (typeof policy.allowedPushRemote !== "string" ||
+          !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(policy.allowedPushRemote) ||
+          policy.allowedPushRemote.includes(".."))) ||
       policy.allowForcePush !== false ||
       policy.allowDeleteRef !== false
     )

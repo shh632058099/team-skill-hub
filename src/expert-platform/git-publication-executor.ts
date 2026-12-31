@@ -17,7 +17,7 @@ import { computeWorkspaceChangeSummary, type WorkspaceChangeSummary } from "./wo
 import { validatePublicationBranch } from "./publication-policy.js";
 import type { GitCredentialConfig } from "./repository-workspace.js";
 import { isLocalHttpGitRepositoryUrl } from "./source-repository.js";
-import { verifyPublicationRemote } from "./workspace-publication-remote.js";
+import { resolvePublicationRemote } from "./workspace-publication-remote.js";
 
 export interface PublicationCommitMetadata {
   authorName: string;
@@ -59,7 +59,7 @@ export interface PushGitPublicationInput {
   defaultBranch: string;
   protectedBranches: readonly string[];
   commitSha: string;
-  allowedPushRemote: string;
+  allowedPushRemote?: string;
   credentialRef?: string;
   credentials?: Readonly<Record<string, GitCredentialConfig>>;
   runGit?: (
@@ -193,8 +193,14 @@ function parseRemoteHead(stdout: string, expectedRef: string): string | null {
 }
 
 export async function pushGitPublication(input: PushGitPublicationInput): Promise<PushGitPublicationResult> {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(input.allowedPushRemote)) throw new Error("PUBLICATION_NOT_ALLOWED");
-  const remoteName = input.allowedPushRemote;
+  const requestedRemote = input.allowedPushRemote?.trim();
+  if (
+    requestedRemote !== undefined &&
+    requestedRemote !== "" &&
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(requestedRemote)
+  ) {
+    throw new Error("PUBLICATION_NOT_ALLOWED");
+  }
   const branchName = validatePublicationBranch({
     branchName: input.branchName,
     branchPrefix: input.branchPrefix,
@@ -255,6 +261,7 @@ export async function pushGitPublication(input: PushGitPublicationInput): Promis
       throw new Error("PUBLICATION_CREDENTIAL_UNAVAILABLE");
     }
 
+    let remoteName = requestedRemote && requestedRemote !== "auto" ? requestedRemote : "origin";
     if (!input.skipLocalRepositoryValidationForTest) {
       const remotes = await runPushGit(input, ["remote"], env);
       if (remotes.code !== 0) throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
@@ -262,15 +269,19 @@ export async function pushGitPublication(input: PushGitPublicationInput): Promis
         .split(/\r?\n/)
         .map((item) => item.trim())
         .filter(Boolean);
+      if (requestedRemote === "origin" && (remoteNames.length !== 1 || remoteNames[0] !== "origin")) {
+        throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
+      }
       if (
-        remoteName === "origin"
-          ? remoteNames.length !== 1 || remoteNames[0] !== "origin"
-          : !remoteNames.includes(remoteName)
+        requestedRemote &&
+        requestedRemote !== "auto" &&
+        requestedRemote !== "origin" &&
+        !remoteNames.includes(requestedRemote)
       ) {
         throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
       }
-      await verifyPublicationRemote({
-        remoteName,
+      remoteName = await resolvePublicationRemote({
+        remoteName: requestedRemote,
         authorizedUrl: input.repositoryUrl,
         run: (args) => runPushGit(input, args, env),
       });
@@ -401,17 +412,31 @@ export async function prepareGitPublication(input: PrepareGitPublicationInput): 
   }
   if (effectivePaths.length === 0) throw new Error("PUBLICATION_CONTENT_MISMATCH");
 
-  const remoteName = input.remoteName ?? "origin";
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(remoteName)) throw new Error("PUBLICATION_NOT_ALLOWED");
+  const requestedPrepareRemote = input.remoteName?.trim();
+  if (
+    requestedPrepareRemote !== undefined &&
+    requestedPrepareRemote !== "" &&
+    !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(requestedPrepareRemote)
+  ) {
+    throw new Error("PUBLICATION_NOT_ALLOWED");
+  }
   const remotes = (await runGit(repoPath, ["remote"])).stdout
     .split(/\r?\n/)
     .map((item) => item.trim())
     .filter(Boolean);
-  if (remoteName === "origin" ? remotes.length !== 1 || remotes[0] !== "origin" : !remotes.includes(remoteName)) {
+  if (requestedPrepareRemote === "origin" && (remotes.length !== 1 || remotes[0] !== "origin")) {
     throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
   }
-  await verifyPublicationRemote({
-    remoteName,
+  if (
+    requestedPrepareRemote &&
+    requestedPrepareRemote !== "auto" &&
+    requestedPrepareRemote !== "origin" &&
+    !remotes.includes(requestedPrepareRemote)
+  ) {
+    throw new Error("PUBLICATION_REPOSITORY_MISMATCH");
+  }
+  await resolvePublicationRemote({
+    remoteName: requestedPrepareRemote,
     authorizedUrl: input.repositoryUrl,
     run: (args) => runGit(repoPath, args),
   });

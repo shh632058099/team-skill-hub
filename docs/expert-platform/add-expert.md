@@ -1023,7 +1023,7 @@ EXPERT_GIT_CREDENTIALS_JSON='{"gitlab-multi-repo":{"type":"https-token","tokenEn
 在 Hub 中为该多仓库专家配置 Deployment 时，需要同时声明：
 
 1. **`repositories[]`**：列出所有参与授权的 Git 仓库（每个仓库独立的 `id`、`url`、`branch`、`credentialRef`、`provider` 和 `publicationPolicy`）。
-   - 支持非 `origin` 远端（如 `repo` 工程常见的 `"allowedPushRemote": "local"`）；发布前会校验有效 fetch URL 与全部 push URL 均匹配授权仓库项目，拒绝未授权 `pushurl` 或多推送目的地。
+   - `allowedPushRemote` 为**可选**（默认自动匹配，也可显式填 `"auto"` 或具体远端名如 `"local"`）：未显式指定时，发布前会自动枚举仓库 `git remote` 并要求恰好有 1 个 remote 的全部 fetch URL 与 push URL 均精确匹配授权 `repository.url`（0 个或多个均直接 `PUBLICATION_REPOSITORY_MISMATCH` 拦截），无需逐仓手动填写 `origin` / `local`。
 2. **`workspaceRepositories[]`**：显式将每个 `repositoryId` 绑定到工作区内的 `repositoryPath` 与仓库内可写子目录 `editablePaths`。
 
 完整 Deployment 结构示例（可通过 Admin API `PUT /admin/api/expert-config/deployments/<id>` 管理）：

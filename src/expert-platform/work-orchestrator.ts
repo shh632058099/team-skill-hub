@@ -1639,7 +1639,7 @@ export class WorkOrchestrator {
           repositoryIdentityRevision: task.deploymentConfigVersion ?? attempt.deploymentConfigVersion,
           publicationPolicyRevision: policy.version,
           branchName,
-          pushRemoteName: policy.allowedPushRemote || "origin",
+          pushRemoteName: policy.allowedPushRemote || "auto",
           ownerWorkerId: workspace.ownerWorkerId,
           commitTimestamp: commitMetadata.timestamp,
           commitAuthorName: commitMetadata.authorName,
@@ -1684,7 +1684,7 @@ export class WorkOrchestrator {
             defaultBranch: repository.branch,
             branchPrefix: policy.branchPrefix,
             protectedBranches: [...policy.protectedBranches],
-            allowedPushRemote: policy.allowedPushRemote,
+            allowedPushRemote: policy.allowedPushRemote || "auto",
             ...((policy.credentialRef ?? repository.credentialRef)
               ? { credentialRef: policy.credentialRef ?? repository.credentialRef }
               : {}),
@@ -1775,7 +1775,7 @@ export class WorkOrchestrator {
         repositoryIdentityRevision: resolved.deploymentConfigVersion,
         publicationPolicyRevision: policy.version,
         branchName,
-        pushRemoteName: policy.allowedPushRemote || "origin",
+        pushRemoteName: policy.allowedPushRemote || "auto",
         ownerWorkerId: workspace.ownerWorkerId,
         commitTimestamp: commitMetadata.timestamp,
         commitAuthorName: commitMetadata.authorName,
@@ -1813,7 +1813,7 @@ export class WorkOrchestrator {
           defaultBranch: repository.branch,
           branchPrefix: policy.branchPrefix,
           protectedBranches: [...policy.protectedBranches],
-          allowedPushRemote: policy.allowedPushRemote,
+          allowedPushRemote: policy.allowedPushRemote || "auto",
           // The repository credential is the safe default for template-based publication.
           // An explicit publication credential can still override it.
           ...((policy.credentialRef ?? repository.credentialRef)

@@ -29,7 +29,7 @@ import {
 } from "./workspace-role-isolation.js";
 import { captureReadOnlyIndexDigest } from "./ssh-read-only-guard.js";
 import { captureRawWorkspaceIndex } from "./workspace-index-delta.js";
-import { verifyPublicationRemote } from "./workspace-publication-remote.js";
+import { resolvePublicationRemote } from "./workspace-publication-remote.js";
 
 export interface SshTargetExecutorOptions {
   target: SshTargetConfig;
@@ -950,9 +950,8 @@ export class SshTargetExecutor implements ExecutionBackend {
       throw new Error("PUBLICATION_FORBIDDEN_REFSPEC");
     }
     const remoteRef = parts[1]!;
-    const remoteName = req.remoteName ?? "origin";
-    await verifyPublicationRemote({
-      remoteName,
+    const remoteName = await resolvePublicationRemote({
+      remoteName: req.remoteName,
       authorizedUrl: req.remoteUrl,
       run: async (args) => {
         const result = await this.transport.exec({
@@ -1000,7 +999,7 @@ export class SshTargetExecutor implements ExecutionBackend {
         workspaceKey: req.workspaceKey,
         repositoryPath: req.repositoryPath,
         remoteUrl: req.remoteUrl,
-        ...(req.remoteName ? { remoteName: req.remoteName } : {}),
+        remoteName,
         targetRef: remoteRef,
         expectedCommitSha: req.commitSha,
         askpassToken: req.askpassToken,
@@ -1085,9 +1084,8 @@ export class SshTargetExecutor implements ExecutionBackend {
     this.assertBinding(binding);
     const { workspaceRealPath, repoRealPath: defaultRepoPath } = await this.resolveAndVerifyPaths();
     const repoRealPath = this.resolvePublicationRepoPath(workspaceRealPath, defaultRepoPath, req.repositoryPath);
-    const remoteName = req.remoteName ?? "origin";
-    await verifyPublicationRemote({
-      remoteName,
+    const remoteName = await resolvePublicationRemote({
+      remoteName: req.remoteName,
       authorizedUrl: req.remoteUrl,
       run: async (args) => {
         const result = await this.transport.exec({
